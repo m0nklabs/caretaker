@@ -1,4 +1,4 @@
-# HANDOFF — caretaker-llamacpp
+# HANDOFF — caretaker
 
 > Cold file (niet in de prompt-cache): actuele status + sessie-overdracht. Nieuwe blokken **bovenaan** appen.
 > Werkwijze → `~/.dsh/AGENTS.md` ("AGENTS.md maintenance discipline") + repo `AGENTS.md`.
