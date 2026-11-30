@@ -1,4 +1,4 @@
-# AGENT_JOURNAL — caretaker-llamacpp
+# AGENT_JOURNAL — caretaker
 
 > Append-only findings-log (cold file): feiten die moesten worden opgegraven, live-testresultaten, lessons.
 > Nieuwe entries **onderaan** appen; niets herschrijven.

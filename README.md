@@ -1,4 +1,4 @@
-# caretaker-llamacpp
+# caretaker
 
 Caretaker's mission is to become an exceptional **cross-platform resource and
 service manager/controller**, complementary to Guardian. Caretaker owns host

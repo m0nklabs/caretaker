@@ -1,4 +1,13 @@
-# AGENTS.md — caretaker-llamacpp (repo: `caretaker-llamacpp`)
+# AGENTS.md — caretaker (repo: `caretaker`, formerly `caretaker-llamacpp`)
+
+> **One controller, many engines.** This repo is the single lifecycle/resource
+> controller for every onboarded engine — llama.cpp today, with sglang, colibri
+> and strata planned as adapters (`ServerProcess`), not as separate repositories.
+> Per-engine repositories are explicitly not created: they would duplicate the
+> generic core and put a second controller next to this one, which `PLAN.md` R3
+> forbids. Engine adapters stay additive; the local checkout
+> (`/home/flip/caretaker-llamacpp`), the systemd unit `caretaker-llamacpp.service`
+> and the Windows NSSM service keep their names — host facts, not repo facts.
 
 > Canonical AI-agent context voor dit repo. **Eerst lezen.**
 > Claude Code: `CLAUDE.md` → hier. Goose: `.goosehints` → hier.
