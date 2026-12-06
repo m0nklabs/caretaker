@@ -56,8 +56,13 @@ DEFAULT_MODEL="$MODELS_DIR/Qwen3.6-35B-A3B-Uncensored-Aggressive.i1-Q4_K_M.gguf"
 ARGS="-m $DEFAULT_MODEL -c 262144 -ngl 99 -ctk q4_0 -ctv q4_0 --host 127.0.0.1 --port 11440 --slot-save-path $SLOTS_DIR --no-mmap --tensor-split 0.57,0.43 -nkvo --parallel 4"
 
 if [ -f "$CONFIG_FILE" ]; then
-    # Read args from file (expecting single line)
-    IFS= read -r ARGS < "$CONFIG_FILE"
+    # Read the WHOLE file, not just its first line: ``read`` stops at the first
+    # newline, so every argument after it was silently dropped before it could
+    # reach llama-server — including --slot-save-path, which then left the
+    # pre-flight guard below creating the fallback directory instead. Trailing
+    # newlines are stripped by the substitution; the unquoted ``$BINARY $ARGS``
+    # expansion splits the remaining newlines and tabs exactly like spaces.
+    ARGS="$(<"$CONFIG_FILE")"
     echo "Starting Llama Server with dynamic args: $ARGS"
 else
     echo "Config file not found, using default: $ARGS"
@@ -88,12 +93,18 @@ fi
 # ---------------------------------------------------------------------------
 _slots_dir_from_args() {
     # Split the args string into the SAME tokens the unquoted ``$BINARY $ARGS``
-    # expansion below produces (default IFS: space, tab, newline) and look for
-    # the flag. A helper that only recognised literal spaces would create a
-    # different directory than the one llama-server is actually told about.
+    # expansion below produces (default IFS: space, tab, newline, plus pathname
+    # expansion) and look for the flag. A helper that only recognised literal
+    # spaces would create a different directory than the one llama-server is
+    # actually told about.
     local -a tokens
     local i
-    read -r -a tokens <<< "$1"
+    # Unquoted on purpose: this assignment is the only form whose word
+    # splitting and glob expansion match ``$BINARY $ARGS`` exactly. ``read -a``
+    # stops at the first newline, so a flag on a later line of the args file
+    # would be missed and the fallback directory created instead.
+    # shellcheck disable=SC2206
+    tokens=($1)
     for ((i = 0; i < ${#tokens[@]}; i++)); do
         case "${tokens[$i]}" in
             --slot-save-path)

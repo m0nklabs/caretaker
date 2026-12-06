@@ -345,6 +345,43 @@ def test_launcher_creates_the_slots_dir_from_a_tab_separated_args_file(
     assert argv[argv.index("--slot-save-path") + 1] == str(from_args)
 
 
+def test_launcher_creates_the_slots_dir_from_a_newline_separated_args_file(
+    tmp_path: Path, run_launcher
+) -> None:
+    """A newline before the flag must not fall back to a different directory.
+
+    ``read`` stops at the first newline, so the launcher used to hand BOTH the
+    helper and ``llama-server`` only the first line: the requested
+    ``--slot-save-path`` never reached the server, and the pre-flight guard
+    created its fallback directory instead — a fresh host then started
+    llama-server against a path it was never told about. Reading the whole file
+    and tokenising it the way the unquoted ``$BINARY $ARGS`` expansion splits
+    (default IFS, newline included) keeps both sides on the same path.
+    """
+    from_args = tmp_path / "from-args-newline"
+    from_env = tmp_path / "from-env-newline"
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    (config_dir / "current_model.args").write_text(
+        f"-m {tmp_path / 'model.gguf'}\n--slot-save-path {from_args}\n", encoding="utf-8"
+    )
+    argv_file = tmp_path / "argv.txt"
+    stub = _write_stub_binary(tmp_path / "bin" / "llama-server", argv_file)
+    env = {
+        **_base_env(tmp_path),
+        "CARETAKER_LLAMA_SLOTS_DIR": str(from_env),
+        "LLAMA_SERVER_BINARY": str(stub),
+    }
+
+    result = run_launcher(env)
+
+    assert result.returncode == 0, result.stderr
+    assert from_args.is_dir(), "the path on llama-server's own command line must be created"
+    assert not from_env.exists(), "the launcher must not create a path llama-server never sees"
+    argv = _argv_of(argv_file)
+    assert argv[argv.index("--slot-save-path") + 1] == str(from_args)
+
+
 def test_launcher_refuses_a_slots_path_that_is_a_file(tmp_path: Path, run_launcher) -> None:
     """Uncreatable path → non-zero exit naming the path and the reason."""
     blocked = tmp_path / "blocked"
@@ -494,6 +531,48 @@ def test_crash_extraction_keeps_a_prefixed_launcher_reason() -> None:
 
     assert "/srv/slots" in message
     assert "permission denied" in message
+    assert "Unknown error" not in message
+
+
+def test_crash_extraction_keeps_an_unprefixed_error_with_a_bracket_in_the_path() -> None:
+    """A ``]:`` inside a PATH is not journald's ``process[pid]:`` prefix.
+
+    The launcher's fatal pre-flight lines carry no prefix at all when the stream
+    was not journal-prefixed. Splitting on the first ``]:`` anywhere in the line
+    mistook ``/opt/x]:y/llama-server`` for a prefix, cut the message start off,
+    lost its ``ERROR:`` classification — and this launcher line matches no
+    keyword, so the whole cause disappeared into "Unknown error".
+    """
+    lines = [
+        "ERROR: llama-server binary does not exist: /opt/x]:y/llama-server",
+        "ERROR: no fallback: the effective binary and the default binary are the same path",
+    ]
+
+    message = SystemdServerProcess._extract_crash_error_from_lines(lines)
+
+    assert "/opt/x]:y/llama-server" in message, "the bracketed path must survive verbatim"
+    assert "no fallback" in message, "the separate reason line must not be lost"
+    assert "Unknown error" not in message
+
+
+def test_crash_extraction_keeps_a_bracketed_slots_path_and_its_reason() -> None:
+    """The slots pre-flight pair keeps both lines when the path contains ``]:``.
+
+    Same defect, on the pair the launcher actually emits for an uncreatable
+    slots directory: the path-bearing line must stay classified and the
+    filesystem reason that follows it must stay attached.
+    """
+    lines = [
+        "ERROR: cannot create the llama-server slots directory: /tmp/slots]:x/slots",
+        "ERROR: read-only filesystem - the path must live on a writable mount",
+        "ERROR: refusing to start llama-server without a usable --slot-save-path",
+    ]
+
+    message = SystemdServerProcess._extract_crash_error_from_lines(lines)
+
+    assert "/tmp/slots]:x/slots" in message
+    assert "read-only filesystem" in message
+    assert "refusing to start llama-server" in message
     assert "Unknown error" not in message
 
 

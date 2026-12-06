@@ -18,6 +18,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shlex
 import signal
 import subprocess
@@ -99,6 +100,13 @@ def classify_oom(error_text: str) -> tuple[bool, str | None]:
 # systemd also reports). Used to turn a bare exit status into a signal name so
 # Guardian's ``last_death.cause`` can distinguish ``signal`` from ``exit_code``.
 _SIGNAL_EXIT_BASE = 128
+
+# journald's own line prefix: ``process[pid]: ``, always at the start of the
+# line. Anchored and pid-shaped on purpose — an unprefixed message can contain
+# ``]:`` in its payload (a path such as ``/tmp/slots]:x/``), and splitting on
+# that cut the message start off, dropped its ``ERROR:`` classification and lost
+# the line entirely.
+_JOURNALD_PREFIX = re.compile(r"^[^\[\]:]+\[\d+\]:\s*")
 
 
 async def _service_signal(process: object) -> str | None:
@@ -460,8 +468,12 @@ class SystemdServerProcess(ServerProcess):
             # they must not be filtered out as noise (issue #30). Strip
             # journald's ``process[pid]:`` prefix first: otherwise only the
             # path-bearing line matches a keyword and the separate reason line
-            # ("permission denied ...") is dropped.
-            message = line.split("]:", 1)[1].lstrip() if "]:" in line else line
+            # ("permission denied ...") is dropped. Only a real, line-leading
+            # prefix counts: matching ``]:`` anywhere in the line mistook a
+            # bracketed path (``/tmp/slots]:x/``) for one and silently dropped
+            # the message's ``ERROR:`` classification.
+            journald_prefix = _JOURNALD_PREFIX.match(line)
+            message = line[journald_prefix.end() :] if journald_prefix else line
             fatal_prefix = message.lower().startswith("error:")
             if (fatal_prefix or any(keyword in lower for keyword in error_keywords)) and (
                 not error_lines or error_lines[-1] != line
