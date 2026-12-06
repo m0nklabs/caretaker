@@ -90,6 +90,11 @@ fi
 # caretaker.service and llama-server.service have separate environments, so
 # "this script's resolution" and "what llama-server is told" can diverge. The
 # command line wins here because that is the path llama-server validates.
+#
+# That rule cuts both ways: when the effective args name NO --slot-save-path,
+# slot saving is simply off and there is nothing to preflight. The env/default
+# directory is then never touched by llama-server either, so creating or
+# validating it here would abort a start over a path the backend never sees.
 # ---------------------------------------------------------------------------
 _slots_dir_from_args() {
     # Split the args string into the SAME tokens the unquoted ``$BINARY $ARGS``
@@ -162,14 +167,20 @@ _ensure_slots_dir() {
 }
 
 ARG_SLOTS_DIR="$(_slots_dir_from_args "$ARGS")"
-SLOTS_DIR_TO_CREATE="${ARG_SLOTS_DIR:-$SLOTS_DIR}"
-if [ -n "$ARG_SLOTS_DIR" ] && [ "$ARG_SLOTS_DIR" != "$SLOTS_DIR" ]; then
-    echo "Slots directory from $CONFIG_FILE: $ARG_SLOTS_DIR"
+if [ -n "$ARG_SLOTS_DIR" ]; then
+    if [ "$ARG_SLOTS_DIR" != "$SLOTS_DIR" ]; then
+        echo "Slots directory from $CONFIG_FILE: $ARG_SLOTS_DIR"
+    fi
+    if ! _ensure_slots_dir "$ARG_SLOTS_DIR"; then
+        exit 1
+    fi
+    echo "Slots directory ready: $ARG_SLOTS_DIR"
+else
+    # No flag on the command line: llama-server keeps context slot saving
+    # disabled and never reads $SLOTS_DIR, so preflighting it could only break
+    # a start that is otherwise fine.
+    echo "No --slot-save-path in the effective args: context slot saving is disabled"
 fi
-if ! _ensure_slots_dir "$SLOTS_DIR_TO_CREATE"; then
-    exit 1
-fi
-echo "Slots directory ready: $SLOTS_DIR_TO_CREATE"
 
 # ---------------------------------------------------------------------------
 # Pre-flight 2/2: a runnable llama-server binary.

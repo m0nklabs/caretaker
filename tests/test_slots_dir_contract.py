@@ -403,6 +403,43 @@ def test_launcher_refuses_a_slots_path_that_is_a_file(tmp_path: Path, run_launch
     assert not argv_file.exists(), "llama-server must not be exec'd without a slots dir"
 
 
+def test_launcher_preflights_nothing_when_the_args_name_no_slots_dir(
+    tmp_path: Path, run_launcher
+) -> None:
+    """An unused slots directory must never decide whether the start succeeds.
+
+    ``--slot-save-path`` is optional: an args file that leaves it out turns
+    context slot saving off, and llama-server never resolves
+    ``CARETAKER_LLAMA_SLOTS_DIR`` at all. Preflighting that env/default path
+    anyway aborted the start over a directory the backend was never told about
+    — here the whole start failed because the unused path happens to be a file.
+    """
+    never_used = tmp_path / "never-used"
+    never_used.write_text("not a directory", encoding="utf-8")
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    (config_dir / "current_model.args").write_text(
+        f"-m {tmp_path / 'model.gguf'} -c 4096\n", encoding="utf-8"
+    )
+    argv_file = tmp_path / "argv.txt"
+    stub = _write_stub_binary(tmp_path / "bin" / "llama-server", argv_file)
+    env = {
+        **_base_env(tmp_path),
+        "CARETAKER_LLAMA_SLOTS_DIR": str(never_used),
+        "LLAMA_SERVER_BINARY": str(stub),
+    }
+
+    result = run_launcher(env)
+
+    assert result.returncode == 0, result.stderr
+    argv = _argv_of(argv_file)
+    assert "--slot-save-path" not in argv, "the launcher must not add an argument of its own"
+    output = (result.stdout + result.stderr).lower()
+    assert "slot saving is disabled" in output, "the operator must see that slot saving is off"
+    assert "slots directory ready" not in output, "no directory was prepared, so none is 'ready'"
+    assert never_used.is_file(), "the unused path must be left exactly as it was"
+
+
 @pytest.mark.skipif(
     getattr(os, "geteuid", lambda: 1)() == 0, reason="root bypasses directory permissions"
 )
