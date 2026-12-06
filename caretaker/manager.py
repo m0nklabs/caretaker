@@ -457,8 +457,12 @@ class SystemdServerProcess(ServerProcess):
             # pre-flight failures as "ERROR: ..." on stderr — a missing
             # --slot-save-path directory or an unrunnable binary. When
             # llama-server is never exec'd those lines are the entire cause, so
-            # they must not be filtered out as noise (issue #30).
-            fatal_prefix = lower.startswith("error:")
+            # they must not be filtered out as noise (issue #30). Strip
+            # journald's ``process[pid]:`` prefix first: otherwise only the
+            # path-bearing line matches a keyword and the separate reason line
+            # ("permission denied ...") is dropped.
+            message = line.split("]:", 1)[1].lstrip() if "]:" in line else line
+            fatal_prefix = message.lower().startswith("error:")
             if (fatal_prefix or any(keyword in lower for keyword in error_keywords)) and (
                 not error_lines or error_lines[-1] != line
             ):

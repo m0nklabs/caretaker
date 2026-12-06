@@ -87,18 +87,26 @@ fi
 # command line wins here because that is the path llama-server validates.
 # ---------------------------------------------------------------------------
 _slots_dir_from_args() {
-    # First --slot-save-path value in the args string, in either the
-    # "--flag value" or "--flag=value" form. Unquoted match: the args builder
-    # writes the path unquoted too, so a path with spaces is unsupported
-    # upstream as well.
-    local args="$1" rest
-    case " $args " in
-        *" --slot-save-path="*) rest="${args#*--slot-save-path=}" ;;
-        *" --slot-save-path "*) rest="${args#*--slot-save-path }" ;;
-        *) return 0 ;;
-    esac
-    rest="${rest%% *}"
-    [ -n "$rest" ] && printf '%s' "$rest"
+    # Split the args string into the SAME tokens the unquoted ``$BINARY $ARGS``
+    # expansion below produces (default IFS: space, tab, newline) and look for
+    # the flag. A helper that only recognised literal spaces would create a
+    # different directory than the one llama-server is actually told about.
+    local -a tokens
+    local i
+    read -r -a tokens <<< "$1"
+    for ((i = 0; i < ${#tokens[@]}; i++)); do
+        case "${tokens[$i]}" in
+            --slot-save-path)
+                [ $((i + 1)) -lt ${#tokens[@]} ] || return 0
+                printf '%s' "${tokens[$((i + 1))]}"
+                return 0
+                ;;
+            --slot-save-path=*)
+                printf '%s' "${tokens[$i]#--slot-save-path=}"
+                return 0
+                ;;
+        esac
+    done
 }
 
 _describe_mkdir_failure() {

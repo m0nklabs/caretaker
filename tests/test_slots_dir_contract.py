@@ -51,6 +51,15 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 LAUNCHER = REPO_ROOT / "scripts" / "start_llama.sh"
 AUTH = {"Authorization": "Bearer test-secret"}
 
+# POSIX-only module: the launcher is a bash script, and the permission negative
+# case needs POSIX mode bits. Skip at import (not via a decorator) so a Windows
+# collection cannot trip over os.geteuid, which does not exist there.
+if os.name != "posix" or not os.access("/bin/bash", os.X_OK):
+    pytest.skip(
+        "POSIX-only: the launcher is a bash script and needs POSIX permissions",
+        allow_module_level=True,
+    )
+
 # Captured before the autouse I/O guard replaces them (same pattern as the
 # Guardian parity bridge in conftest.py).
 _REAL_POPEN = subprocess.Popen
@@ -81,11 +90,34 @@ def _base_env(tmp_path: Path) -> dict[str, str]:
 
 
 def _write_stub_binary(path: Path, argv_file: Path) -> Path:
-    """An executable stand-in for llama-server that records its argv."""
+    """An executable stand-in for llama-server that records its argv.
+
+    It also asserts, **at exec time**, that the ``--slot-save-path`` directory
+    already exists — the same check llama-server performs during argument
+    parsing. Without that, a launcher that created the directory *after*
+    starting the binary would still pass a "does the dir exist afterwards?"
+    assertion.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         "#!/bin/bash\n"
         f'printf "%s\\n" "$@" > {shlex.quote(str(argv_file))}\n'
+        'slots=""\n'
+        "while [ $# -gt 0 ]; do\n"
+        '    if [ "$1" = "--slot-save-path" ]; then\n'
+        '        [ $# -ge 2 ] && slots="$2"\n'
+        "        shift\n"
+        "    else\n"
+        '        case "$1" in\n'
+        '            --slot-save-path=*) slots="${1#--slot-save-path=}" ;;\n'
+        "        esac\n"
+        "    fi\n"
+        "    shift\n"
+        "done\n"
+        'if [ -n "$slots" ] && [ ! -d "$slots" ]; then\n'
+        '    printf "stub: slots directory missing at exec time: %s\\n" "$slots" >&2\n'
+        "    exit 9\n"
+        "fi\n"
         "exit 0\n",
         encoding="utf-8",
     )
@@ -279,6 +311,40 @@ def test_launcher_creates_the_slots_dir_named_in_the_args_file(
     assert argv[argv.index("--slot-save-path") + 1] == str(from_args)
 
 
+def test_launcher_creates_the_slots_dir_from_a_tab_separated_args_file(
+    tmp_path: Path, run_launcher
+) -> None:
+    """The helper must tokenise ARGS the way the unquoted ``$ARGS`` exec does.
+
+    A tab between flag and value still reaches llama-server as two argv tokens;
+    a space-only match would create the launcher's fallback directory while
+    llama-server was told a different path — the very failure this issue is
+    about, in a different separator.
+    """
+    from_args = tmp_path / "from-args-tab"
+    from_env = tmp_path / "from-env-tab"
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    (config_dir / "current_model.args").write_text(
+        f"-m {tmp_path / 'model.gguf'} --slot-save-path\t{from_args}\n", encoding="utf-8"
+    )
+    argv_file = tmp_path / "argv.txt"
+    stub = _write_stub_binary(tmp_path / "bin" / "llama-server", argv_file)
+    env = {
+        **_base_env(tmp_path),
+        "CARETAKER_LLAMA_SLOTS_DIR": str(from_env),
+        "LLAMA_SERVER_BINARY": str(stub),
+    }
+
+    result = run_launcher(env)
+
+    assert result.returncode == 0, result.stderr
+    assert from_args.is_dir()
+    assert not from_env.exists()
+    argv = _argv_of(argv_file)
+    assert argv[argv.index("--slot-save-path") + 1] == str(from_args)
+
+
 def test_launcher_refuses_a_slots_path_that_is_a_file(tmp_path: Path, run_launcher) -> None:
     """Uncreatable path → non-zero exit naming the path and the reason."""
     blocked = tmp_path / "blocked"
@@ -300,7 +366,9 @@ def test_launcher_refuses_a_slots_path_that_is_a_file(tmp_path: Path, run_launch
     assert not argv_file.exists(), "llama-server must not be exec'd without a slots dir"
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses directory permissions")
+@pytest.mark.skipif(
+    getattr(os, "geteuid", lambda: 1)() == 0, reason="root bypasses directory permissions"
+)
 def test_launcher_names_a_permission_failure(tmp_path: Path, run_launcher) -> None:
     """Read-only parent → the typed reason says permission denied, with the path."""
     parent = tmp_path / "readonly"
@@ -404,6 +472,28 @@ def test_crash_extraction_surfaces_the_llama_server_argument_error() -> None:
 
     assert "error while handling argument" in message
     assert "/home/flip/llama_slots" in message
+    assert "Unknown error" not in message
+
+
+def test_crash_extraction_keeps_a_prefixed_launcher_reason() -> None:
+    """journald's ``process[pid]:`` prefix must not hide the reason line.
+
+    The path-bearing ERROR line matches a keyword; the permission/read-only
+    reason line does not, so a prefix-blind check would report the path without
+    the reason the operator needs.
+    """
+    lines = [
+        "start_llama.sh[1234]: ERROR: cannot create the llama-server slots directory: /srv/slots",
+        (
+            "start_llama.sh[1234]: ERROR: permission denied - the launcher user "
+            "cannot write the parent directory"
+        ),
+    ]
+
+    message = SystemdServerProcess._extract_crash_error_from_lines(lines)
+
+    assert "/srv/slots" in message
+    assert "permission denied" in message
     assert "Unknown error" not in message
 
 
