@@ -21,6 +21,9 @@ CONFIG_DIR="${CARETAKER_CONFIG_DIR:-$ROOT_DIR/config}"
 OFFICIAL_ROOT="${LLAMA_CPP_OFFICIAL_ROOT:-$ROOT_DIR/../llama_cpp_official}"
 MODELS_DIR="${MODELS_DIR:-$ROOT_DIR/../models}"
 SLOTS_DIR="${CARETAKER_LLAMA_SLOTS_DIR:-${GUARDIAN_LLMPROVIDER_GATEWAY_SLOTS_DIR:-$HOME/llama_slots}}"
+# NOTE: the slots directory is NOT created here yet. The directory that must
+# exist is the one llama-server actually receives, and that can come from the
+# caretaker-written args file (see the pre-flight guard below).
 
 CONFIG_FILE="$CONFIG_DIR/current_model.args"
 ENV_FILE="$CONFIG_DIR/current_model.env"
@@ -60,13 +63,128 @@ else
     echo "Config file not found, using default: $ARGS"
 fi
 
-echo "Using official llama.cpp binary: $BINARY"
+# ---------------------------------------------------------------------------
+# Pre-flight 1/2: the --slot-save-path directory.
+#
+# OWNER: this launcher, and nothing else. It is the one process that must
+# guarantee the path exists before llama-server parses its arguments, and it
+# covers every start (systemd ExecStart, a manual run, any future caller) —
+# a Python-side mkdir in caretaker/manager.py would duplicate the same env
+# precedence and cover only the /ensure path. caretaker/paths.py resolves the
+# identical value and deliberately does not create it: one owner, one creation
+# path.
+#
+# Without this, llama-server dies during argument parsing and Caretaker can
+# only report a dead unit (reproduced 2026-12-06 09:54:04 UTC on aikvm3):
+#   llama-server: error while handling argument "--slot-save-path":
+#                 not a directory: /home/flip/llama_slots
+# A failure below is fatal and typed — the path plus the reason — so those
+# lines reach Caretaker's crash extraction instead of "Unknown error".
+#
+# The effective directory is the one named in the args file when present:
+# caretaker.service and llama-server.service have separate environments, so
+# "this script's resolution" and "what llama-server is told" can diverge. The
+# command line wins here because that is the path llama-server validates.
+# ---------------------------------------------------------------------------
+_slots_dir_from_args() {
+    # First --slot-save-path value in the args string, in either the
+    # "--flag value" or "--flag=value" form. Unquoted match: the args builder
+    # writes the path unquoted too, so a path with spaces is unsupported
+    # upstream as well.
+    local args="$1" rest
+    case " $args " in
+        *" --slot-save-path="*) rest="${args#*--slot-save-path=}" ;;
+        *" --slot-save-path "*) rest="${args#*--slot-save-path }" ;;
+        *) return 0 ;;
+    esac
+    rest="${rest%% *}"
+    [ -n "$rest" ] && printf '%s' "$rest"
+}
 
-# Verify binary exists
+_describe_mkdir_failure() {
+    # Typed reason for the operator: the mode/mount problem, not just errno.
+    case "$1" in
+        *"Permission denied"*)     printf '%s' "permission denied - the launcher user cannot write the parent directory (check ownership and mode)" ;;
+        *"Read-only file system"*) printf '%s' "read-only filesystem - the path must live on a writable mount" ;;
+        *"File exists"*)           printf '%s' "the path exists but is not a directory" ;;
+        *"Not a directory"*)       printf '%s' "a parent path component is not a directory" ;;
+        *"No space left"*)         printf '%s' "no space left on the device" ;;
+        *)                         printf '%s' "$1" ;;
+    esac
+}
+
+_ensure_slots_dir() {
+    local dir="$1" mkdir_err
+    if [ -d "$dir" ]; then
+        # mkdir -p is a no-op on an existing directory, so it cannot tell a
+        # writable slots dir from a read-only one. Surface that instead of
+        # letting it turn into a silent auto-save failure after a successful
+        # load (llama-server only validates that the path IS a directory).
+        if [ ! -w "$dir" ]; then
+            echo "WARNING: slots directory is not writable: $dir" >&2
+            echo "WARNING: llama-server will load, but context slot saves will fail" >&2
+        fi
+        return 0
+    fi
+    if [ -e "$dir" ]; then
+        # Exists but is not a directory (regular file, device, ...). Checked
+        # here rather than inferred from mkdir's message: that wording differs
+        # between coreutils versions and locales.
+        echo "ERROR: cannot use the llama-server slots directory: $dir" >&2
+        echo "ERROR: the path exists but is not a directory" >&2
+        echo "ERROR: refusing to start llama-server without a usable --slot-save-path" >&2
+        return 1
+    fi
+    mkdir_err=$(mkdir -p -- "$dir" 2>&1) && return 0
+    echo "ERROR: cannot create the llama-server slots directory: $dir" >&2
+    echo "ERROR: $(_describe_mkdir_failure "$mkdir_err")" >&2
+    echo "ERROR: refusing to start llama-server without a usable --slot-save-path" >&2
+    return 1
+}
+
+ARG_SLOTS_DIR="$(_slots_dir_from_args "$ARGS")"
+SLOTS_DIR_TO_CREATE="${ARG_SLOTS_DIR:-$SLOTS_DIR}"
+if [ -n "$ARG_SLOTS_DIR" ] && [ "$ARG_SLOTS_DIR" != "$SLOTS_DIR" ]; then
+    echo "Slots directory from $CONFIG_FILE: $ARG_SLOTS_DIR"
+fi
+if ! _ensure_slots_dir "$SLOTS_DIR_TO_CREATE"; then
+    exit 1
+fi
+echo "Slots directory ready: $SLOTS_DIR_TO_CREATE"
+
+# ---------------------------------------------------------------------------
+# Pre-flight 2/2: a runnable llama-server binary.
+#
+# LLAMA_SERVER_BINARY normally IS $DEFAULT_BINARY (the unit drop-in pins the
+# official build). The old "fallback" re-assigned exactly that value and then
+# exec'd the path that had just failed its check — a message that claimed a
+# recovery which did not exist, which is worse than no check at all.
+#
+# A fallback is only a fallback when it names a DIFFERENT, executable path.
+# When it does not, the launcher fails loudly and non-zero, naming the path
+# and the problem, so Caretaker reports the cause instead of an exec failure.
+# ---------------------------------------------------------------------------
+echo "Using official llama.cpp binary: $BINARY"
 if [ ! -x "$BINARY" ]; then
-    echo "ERROR: Binary not found or not executable: $BINARY"
-    echo "Falling back to default: $DEFAULT_BINARY"
-    BINARY="$DEFAULT_BINARY"
+    if [ -e "$BINARY" ]; then
+        BINARY_PROBLEM="exists but is not executable"
+    else
+        BINARY_PROBLEM="does not exist"
+    fi
+    if [ "$BINARY" = "$DEFAULT_BINARY" ]; then
+        echo "ERROR: llama-server binary $BINARY_PROBLEM: $BINARY" >&2
+        echo "ERROR: no fallback: the effective binary and the default binary are the same path" >&2
+        echo "ERROR: install llama-server there, or point LLAMA_SERVER_BINARY (or LLAMA_CPP_OFFICIAL_ROOT) at a different, working binary" >&2
+        exit 127
+    elif [ -x "$DEFAULT_BINARY" ]; then
+        echo "WARNING: llama-server binary $BINARY_PROBLEM: $BINARY" >&2
+        echo "WARNING: falling back to a different binary: $DEFAULT_BINARY" >&2
+        BINARY="$DEFAULT_BINARY"
+    else
+        echo "ERROR: llama-server binary $BINARY_PROBLEM: $BINARY" >&2
+        echo "ERROR: the fallback binary is unusable too: $DEFAULT_BINARY" >&2
+        exit 127
+    fi
 fi
 
 # Need to run llama-server explicitly

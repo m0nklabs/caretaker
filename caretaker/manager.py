@@ -431,6 +431,20 @@ class SystemdServerProcess(ServerProcess):
             "segmentation fault",
             "core dumped",
             "exiting due to",
+            # Argument rejection happens *before* any model work, so these lines
+            # are the whole cause of a failed start. llama-server prints
+            # ``error while handling argument "--slot-save-path": not a
+            # directory: /home/flip/llama_slots`` and exits 1 (issue #30); none
+            # of the patterns above matched it, so /ensure reported the useless
+            # "Unknown error (no recognizable error pattern in logs)".
+            "error while handling argument",
+            "unrecognized argument",
+            "not a directory:",
+            # The launcher's own fatal pre-flight lines. Substring form (not
+            # only the "ERROR:" prefix rule below) so they still match when the
+            # journal format prefixes them with ``process[pid]:``.
+            "cannot create the llama-server slots directory",
+            "cannot use the llama-server slots directory",
         ]
 
         error_lines: list[str] = []
@@ -439,7 +453,13 @@ class SystemdServerProcess(ServerProcess):
             if not line:
                 continue
             lower = line.lower()
-            if any(keyword in lower for keyword in error_keywords) and (
+            # The launcher (scripts/start_llama.sh) reports its own fatal
+            # pre-flight failures as "ERROR: ..." on stderr — a missing
+            # --slot-save-path directory or an unrunnable binary. When
+            # llama-server is never exec'd those lines are the entire cause, so
+            # they must not be filtered out as noise (issue #30).
+            fatal_prefix = lower.startswith("error:")
+            if (fatal_prefix or any(keyword in lower for keyword in error_keywords)) and (
                 not error_lines or error_lines[-1] != line
             ):
                 error_lines.append(line)
@@ -1464,6 +1484,52 @@ class Caretaker:
             return actual != expected
         return actual_resolved != expected_resolved
 
+    async def _start_backend(
+        self,
+        model_name: str,
+        *,
+        target_config: dict[str, Any],
+        desired_vision: bool,
+    ) -> None:
+        """Start llama-server, reporting a launcher failure as a typed load error.
+
+        ``systemctl start`` reports an ExecStart that dies during exec
+        (``Type=exec``/``notify``) as a ``RuntimeError``. Left unwrapped, that
+        exception leaves ``/ensure`` as an opaque HTTP 500 and the real cause —
+        llama-server's rejected argument, or the launcher's own ``ERROR:`` line
+        — stays in journald only, which is exactly the operator complaint in
+        issue #30.
+
+        The crash-log summary is the authoritative message (it names the path
+        and the reason). The start exception is the fallback when the backend
+        exposes no log source at all (``DirectServerProcess``) or the journal is
+        unreadable: an ``Unknown error`` placeholder must never be the answer.
+
+        Raises :class:`ModelLoadError` with the recorded crash; the active-model
+        bookkeeping is cleared because nothing of this model is running.
+        """
+        try:
+            await self.server_process.start()
+        except Exception as exc:  # converted below, never swallowed
+            self.current_model = None
+            self.current_vision_enabled = False
+            crash = await self._detect_crash(
+                model_name,
+                config_snapshot=self._build_crash_config_snapshot(
+                    model_name,
+                    runtime_config=target_config,
+                    vision_enabled=desired_vision,
+                ),
+            )
+            detail = crash.error_message
+            if not detail or detail.startswith("Unknown error"):
+                detail = f"launcher failed ({type(exc).__name__}): {exc}"
+                crash.error_message = detail
+            raise ModelLoadError(
+                f"Model '{model_name}' failed to load: {detail}",
+                crash_record=crash,
+            ) from exc
+
     async def _retry_verified_start(
         self,
         model_name: str,
@@ -1484,7 +1550,9 @@ class Caretaker:
         verified-loaded) when the second verification also fails.
         """
         await self.server_process.stop()
-        await self.server_process.start()
+        await self._start_backend(
+            model_name, target_config=target_config, desired_vision=desired_vision
+        )
         if not await self._wait_for_health(model_name):
             # The old model is no longer running: clear the "active model"
             # bookkeeping so a later same-model ensure/switch actually
@@ -1777,8 +1845,13 @@ class Caretaker:
             # 4. Free GPU memory
             await self._free_gpu_memory()
 
-            # 5. Start llama-server
-            await self.server_process.start()
+            # 5. Start llama-server. A start that fails *synchronously* (the
+            #    launcher's pre-flight guard, or llama-server rejecting an
+            #    argument) becomes a typed ModelLoadError carrying the journal
+            #    cause instead of an opaque 500 (issue #30).
+            await self._start_backend(
+                model_name, target_config=target_config, desired_vision=desired_vision
+            )
 
             # 6. Wait for health with crash detection
             healthy = await self._wait_for_health(model_name)
