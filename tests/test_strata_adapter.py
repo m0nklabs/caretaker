@@ -35,7 +35,11 @@ import httpx
 import pytest
 from caretaker import manager_strata
 from caretaker.manager import DirectServerProcess, SystemdServerProcess
-from caretaker.manager_strata import StrataConfigError, StrataServerProcess
+from caretaker.manager_strata import (
+    StrataAlreadyRunningError,
+    StrataConfigError,
+    StrataServerProcess,
+)
 
 # Captured before any test patches the module, so fakes can still build a real
 # client with a MockTransport (the same pattern as ``tests/test_backend_auth.py``).
@@ -794,6 +798,66 @@ async def test_sweep_escalates_only_when_the_shared_budget_is_spent(
     assert kill_at - started >= budget * 0.9, "the sweep escalated before the budget"
     assert elapsed < budget + 2.0, "the sweep invented a longer grace than the budget"
     assert recorder.group_alive is False
+
+
+async def test_a_second_start_is_refused_while_the_first_is_alive(
+    clean_strata_env, tmp_path
+):
+    """Overwriting the handle would orphan the group; the start must be refused."""
+    ready = tmp_path / "strata.ready.json"
+    ready.write_text(json.dumps(READY_PAYLOAD), encoding="utf-8")
+    clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", str(ready))
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    calls, _ = _capture_spawn(clean_strata_env)
+
+    process = StrataServerProcess()
+    first = _FakeChild(pid=5100)                 # alive: returncode is None
+    process._proc = first
+
+    with pytest.raises(StrataAlreadyRunningError, match="still tracked"):
+        await process.start()
+
+    assert calls == [], "a refused start must not spawn"
+    assert process._proc is first, "the running handle must survive the refusal"
+    assert ready.exists(), "a refused start must not touch the running engine's files"
+
+
+async def test_a_second_start_is_refused_while_workers_of_an_exited_leader_live(
+    clean_strata_env, monkeypatch
+):
+    """An exited leader is not an exited group: its workers still cannot be overwritten."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    calls, _ = _capture_spawn(clean_strata_env)
+    process = StrataServerProcess()
+    first = _FakeChild(pid=5101, returncode=0)
+    process._proc = first
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: None)   # group still alive
+
+    with pytest.raises(StrataAlreadyRunningError, match="still tracked"):
+        await process.start()
+
+    assert calls == []
+    assert process._proc is first
+
+
+async def test_a_second_start_is_allowed_once_the_group_is_gone(
+    clean_strata_env, monkeypatch
+):
+    """A crashed leader whose group is empty leaks nothing: a restart may proceed."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    calls, spawned = _capture_spawn(clean_strata_env)
+    process = StrataServerProcess()
+    process._proc = _FakeChild(pid=5102, returncode=1)
+
+    def killpg(pgid: int, sig: int) -> None:
+        raise ProcessLookupError("the group is empty")
+
+    monkeypatch.setattr(os, "killpg", killpg)
+
+    await process.start()
+
+    assert len(calls) == 1
+    assert process._proc is spawned
 
 
 async def test_start_discards_a_previous_instances_ready_file(clean_strata_env, tmp_path):

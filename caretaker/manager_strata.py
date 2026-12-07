@@ -72,6 +72,16 @@ SIGKILL_REAP_TIMEOUT = 5.0
 GROUP_POLL_INTERVAL = 0.05
 
 
+class StrataAlreadyRunningError(RuntimeError):
+    """A start was refused because a previous process group may still be running.
+
+    Overwriting the handle would orphan that group: the second launch can fail on
+    the port the first one owns, and every later ``stop()`` would then target the
+    dead one — leaving the engine nobody tracks. Stop first; that is what the
+    handle is for.
+    """
+
+
 class StrataConfigError(ValueError):
     """A required Strata launch value is missing or unusable.
 
@@ -271,6 +281,10 @@ class StrataServerProcess(ServerProcess):
         # not stop (every stop() would raise on the bad value) is worse than no
         # engine at all.
         _stop_timeout()
+        # Never overwrite a handle that may still own a running group — and do it
+        # before the cleanup below, so a refused start leaves the running engine's
+        # ready file alone.
+        self._guard_single_instance()
         # A ready file left by a previous instance still reports THAT instance's
         # api_state/model_state. Until the replacement rewrites it, the probe
         # would read it as the replacement's own readiness — so it must go, and
@@ -388,6 +402,19 @@ class StrataServerProcess(ServerProcess):
         raise TimeoutError(
             f"strata: process group {proc.pid} did not exit after SIGKILL"
         )
+
+    def _guard_single_instance(self) -> None:
+        """Refuse a second start while a previous group may still be running."""
+        proc = self._proc
+        if proc is None:
+            return
+        if proc.returncode is None or self._group_alive(proc.pid):
+            raise StrataAlreadyRunningError(
+                f"strata: pid {proc.pid} is still tracked (group {proc.pid}); "
+                "stop it before starting another instance"
+            )
+        # The tracked child exited and its group is empty: nothing is leaked.
+        self._proc = None
 
     @staticmethod
     def _clear_ready_file(ready_file: str | None, *, strict: bool) -> None:
