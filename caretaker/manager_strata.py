@@ -345,8 +345,12 @@ class StrataServerProcess(ServerProcess):
     cancelled or failed drain leaves the engine down with the handle in place, so
     the next ``stop()`` finishes the job (a second signal is harmless), a
     ``stop()`` on a cleared handle is a no-op, and a cancelled launch is not a
-    way to orphan a process group. ``_launching``/``_stopping`` additionally keep
-    the two operations from interleaving across their awaits.
+    way to orphan a process group. A reaped leader's pid can be reused by a
+    stranger's group, so every group signal is gated on ``_owns_group()``:
+    ownership is certain while the leader is unreaped, and after the reap a pid
+    with no process behind it is our own leftover workers. ``_launching``/
+    ``_stopping`` additionally keep the two operations from interleaving across
+    their awaits.
 
     This adapter pins no GPU, because Strata's placement is not predictable:
     measured, an unlooped run put everything on the 3060 and ``--loop on`` put
@@ -605,6 +609,15 @@ class StrataServerProcess(ServerProcess):
         """Terminate what the leader left behind, within what is left of the budget."""
         if not self._group_alive(proc.pid):
             return
+        if not self._owns_group(proc):
+            # The reaped leader's pid now belongs to an unrelated session leader:
+            # signalling that group would hit strangers. Nothing of ours is left.
+            logger.warning(
+                "strata: pid %s was recycled by an unrelated process group; "
+                "not signalling it",
+                proc.pid,
+            )
+            return
         remaining = max(0.0, deadline - time.monotonic())
         logger.info(
             "strata: group of pid %s outlived its leader; SIGTERM, %.1fs of budget left",
@@ -612,12 +625,12 @@ class StrataServerProcess(ServerProcess):
             remaining,
         )
         self._signal_group(proc, signal.SIGTERM)
-        if await self._await_group_exit(proc.pid, remaining):
+        if await self._await_group_exit(proc, remaining):
             logger.info("strata: remainder of group %s exited on SIGTERM", proc.pid)
             return
         self._signal_group(proc, signal.SIGKILL)
         logger.warning("strata: remainder of group %s survived SIGTERM; SIGKILL", proc.pid)
-        if await self._await_group_exit(proc.pid, SIGKILL_REAP_TIMEOUT):
+        if await self._await_group_exit(proc, SIGKILL_REAP_TIMEOUT):
             logger.warning("strata: remainder of group %s exited on SIGKILL", proc.pid)
             return
         logger.error("strata: group of pid %s survived SIGKILL", proc.pid)
@@ -638,7 +651,9 @@ class StrataServerProcess(ServerProcess):
         proc = self._proc
         if proc is None:
             return
-        if proc.returncode is None or self._group_alive(proc.pid):
+        if proc.returncode is None or (
+            self._group_alive(proc.pid) and self._owns_group(proc)
+        ):
             raise StrataAlreadyRunningError(
                 f"strata: pid {proc.pid} is still tracked (group {proc.pid}); "
                 "stop it before starting another instance"
@@ -686,14 +701,47 @@ class StrataServerProcess(ServerProcess):
         return True
 
     @classmethod
-    async def _await_group_exit(cls, group: int, timeout: float) -> bool:
-        """Poll until the group is gone; True when it disappeared in time."""
+    async def _await_group_exit(
+        cls, proc: asyncio.subprocess.Process, timeout: float
+    ) -> bool:
+        """Poll until the group is gone; True when it disappeared in time.
+
+        A group id whose process was recycled mid-drain is gone for our purposes:
+        waiting on the stranger's group would only make a later SIGKILL land on
+        it.
+        """
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            if not cls._group_alive(group):
+            if not cls._group_alive(proc.pid):
                 return True
+            if not cls._owns_group(proc):
+                return True     # the id was recycled: our group is gone
             await asyncio.sleep(min(GROUP_POLL_INTERVAL, max(0.001, deadline - time.monotonic())))
-        return not cls._group_alive(group)
+        return not cls._group_alive(proc.pid) or not cls._owns_group(proc)
+
+    @staticmethod
+    def _owns_group(proc: asyncio.subprocess.Process) -> bool:
+        """Return True when group ``proc.pid`` cannot be a recycled stranger's.
+
+        While the tracked leader is unreaped (alive or a zombie) its pid is
+        reserved, so the group id is ours by construction. Once it is reaped the
+        id can be handed to an unrelated session leader — and a live process with
+        that pid is the one thing that cannot be true of our leftover workers: a
+        live group keeps its id allocated, so no process can hold it. A group id
+        with no process behind it is therefore our own remainder.
+
+        This is what keeps a crash followed by pid reuse from turning the sweep
+        into SIGTERM/SIGKILL against an unrelated process group.
+        """
+        if proc.returncode is None:
+            return True
+        try:
+            os.kill(proc.pid, 0)
+        except ProcessLookupError:
+            return True     # no process holds the id: an existing group is ours
+        except OSError:
+            return False    # EPERM: a live stranger holds the id
+        return False        # a live process holds it: the group id was recycled
 
     @staticmethod
     def _signal_group(proc: asyncio.subprocess.Process, sig: signal.Signals) -> None:
@@ -703,8 +751,10 @@ class StrataServerProcess(ServerProcess):
         its process-group id. Signalling that id directly matters: once the
         leader exits, asyncio reaps it and ``os.getpgid(pid)`` raises
         ``ProcessLookupError`` — which would leave surviving workers
-        unsignalled. A live group keeps its pid allocated on Linux, so the
-        direct id cannot reach a recycled stranger either.
+        unsignalled. A live group keeps its pid allocated, so the direct id
+        cannot reach a recycled stranger *while the group exists*; once it is
+        gone the id can be reused, which is why the callers check
+        ``_owns_group()`` first.
         """
         try:
             os.killpg(proc.pid, sig)
