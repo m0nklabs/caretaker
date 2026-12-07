@@ -66,6 +66,7 @@ class _FakeEngine:
         health_delay: float = 0.0,
         health_delay_after: int = 0,
         stop_is_noop: bool = False,
+        stop_gate: asyncio.Event | None = None,
         events: list[str] | None = None,
     ) -> None:
         self._health = list(health) or [False]
@@ -79,6 +80,7 @@ class _FakeEngine:
         self.health_delay = health_delay
         self.health_delay_after = health_delay_after
         self.stop_is_noop = stop_is_noop
+        self.stop_gate = stop_gate
         self.events = events if events is not None else []
         self.health_calls = 0
         self.starts = 0
@@ -116,6 +118,8 @@ class _FakeEngine:
     async def stop(self) -> None:
         self.events.append("stop")
         self.stops += 1
+        if self.stop_gate is not None:
+            await self.stop_gate.wait()
         if self.stop_error is not None:
             raise self.stop_error
         if self.stop_is_noop:
@@ -741,17 +745,34 @@ async def test_watcher_does_nothing_when_idle_is_disabled(monkeypatch):
     assert fake_engine.stops == 0
 
 
-async def test_watcher_does_nothing_when_the_engine_is_down(monkeypatch):
-    """A down engine is not "idle VRAM": there is nothing to release."""
+async def test_watcher_releases_a_dead_leader_with_surviving_workers(monkeypatch):
+    """A not-ready engine can still hold VRAM: cleanup is not gated on readiness.
+
+    When a previously ready Strata leader exits, its workers can outlive it and
+    keep their allocation. ``health_ok()`` is ``False`` in exactly that state
+    (the tracked child exited) while the adapter's ``stop()`` is what sweeps the
+    surviving group — gating the release on readiness would leak that VRAM.
+    """
     fake_engine = _FakeEngine(health=(False,))
     monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
     monkeypatch.setattr(strata, "_process", fake_engine)
     monkeypatch.setattr(strata, "_last_use_monotonic", time.monotonic() - 5)
     monkeypatch.setenv("CARETAKER_STRATA_IDLE_SECONDS", "0.2")
 
-    await _run_watcher(0.1)
+    await _run_watcher(0.15)
 
-    assert fake_engine.stops == 0
+    assert fake_engine.stops == 1
+
+
+async def test_a_successful_release_disarms_the_idle_timer(monkeypatch):
+    """After the engine is gone there is no idle session left to expire."""
+    fake_engine = _FakeEngine(health=(True,))
+    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_last_use_monotonic", time.monotonic() - 5)
+
+    await strata.release_strata()
+
+    assert strata._last_use_monotonic is None
 
 
 async def test_watcher_builds_no_process_when_none_exists(monkeypatch):
@@ -799,24 +820,24 @@ async def test_watcher_survives_an_unusable_idle_budget(monkeypatch):
 
 
 async def test_watcher_cancellation_is_not_swallowed(monkeypatch):
-    """Shutdown must cancel the watcher even while a probe is in flight.
+    """Shutdown must cancel the watcher even while a release is in flight.
 
     ``except Exception`` in the loop must not swallow ``CancelledError``: a
     watcher that survives cancellation keeps a shutdown (and a test run) hanging.
     """
     gate = asyncio.Event()
-    fake_engine = _FakeEngine(health=(True,), health_gate=gate)
+    fake_engine = _FakeEngine(health=(True,), stop_gate=gate)
     monkeypatch.setattr(strata, "_process", fake_engine)
     monkeypatch.setattr(strata, "_last_use_monotonic", time.monotonic() - 5)
     monkeypatch.setenv("CARETAKER_STRATA_IDLE_SECONDS", "0.2")
 
     task = asyncio.create_task(strata._idle_watcher_loop())
-    await asyncio.sleep(0)  # the watcher is now suspended inside health_ok
+    await asyncio.sleep(0.01)  # the watcher is now suspended inside stop()
+    assert fake_engine.stops == 1
     task.cancel()
 
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert fake_engine.stops == 0
 
 
 async def test_init_async_arms_one_watcher_and_shutdown_cancels_it(monkeypatch):

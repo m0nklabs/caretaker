@@ -199,6 +199,12 @@ def _mark_used() -> None:
     _last_use_monotonic = time.monotonic()
 
 
+def _disarm_idle_timer() -> None:
+    """Forget the idle session: the engine is gone, so no tick can release it."""
+    global _last_use_monotonic
+    _last_use_monotonic = None
+
+
 def _snapshot(*, up: bool) -> dict:
     """Describe the surface: readiness, idle budget/timer, pid, configuration.
 
@@ -420,6 +426,9 @@ async def _stop_locked() -> dict:
             "VRAM was not released",
             code=CODE_STOP_FAILED,
         )
+    # Nothing is left that a later tick could release: disarm the timer so the
+    # watcher stays quiet until the next ensure arms it again.
+    _disarm_idle_timer()
     return {"ok": True, **_snapshot(up=False)}
 
 
@@ -493,10 +502,18 @@ async def shutdown_async() -> None:
 async def _idle_watcher_loop() -> None:
     """Release the engine after ``CARETAKER_STRATA_IDLE_SECONDS`` without an ensure.
 
-    Nothing here may touch the GPU while the engine is down: an engine that was
-    never ensured has no timer (``_last_use_monotonic`` is ``None``) and no
-    adapter is built from the watcher, so a host that never runs Strata keeps
-    its VRAM untouched. ``0`` disables the release everywhere.
+    Nothing here may touch the GPU while nothing of this caretaker runs: an
+    engine that was never ensured has no timer (``_last_use_monotonic`` is
+    ``None``) and no adapter is built from the watcher, so a host that never
+    runs Strata keeps its VRAM untouched. ``0`` disables the release everywhere.
+
+    Readiness is deliberately NOT a cleanup signal. When a previously ready
+    Strata leader exits, its workers can outlive it and keep their allocation;
+    ``health_ok()`` is ``False`` in exactly that state (the tracked child
+    exited), while ``stop()`` is what sweeps the surviving group. Gating the
+    release on readiness would leak that VRAM forever, so an expired timer
+    attempts the idempotent stop — which costs nothing when there really is
+    nothing left to stop.
     """
     refused = False
     while True:
@@ -509,7 +526,6 @@ async def _idle_watcher_loop() -> None:
                 and _process is not None
                 and _last_use_monotonic is not None
                 and (time.monotonic() - _last_use_monotonic) > idle_seconds
-                and await _process.health_ok()
             ):
                 try:
                     await _release_if_idle()
