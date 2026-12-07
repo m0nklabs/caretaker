@@ -580,16 +580,27 @@ async def test_release_reports_an_adopted_engine_as_a_failed_stop(monkeypatch):
 
 
 async def test_idle_release_rechecks_the_timer_under_the_lock(monkeypatch):
-    """An ensure that lands during the watcher's probe keeps the engine alive."""
+    """An ensure that lands while the watcher waits for the lock still wins.
+
+    The lock has to be taken by the helper itself, so the release is queued
+    behind a lock this test holds and the timer is refreshed *before* that lock
+    is released. With the helper not acquiring the lock, the release would read
+    the expired timer straight away, stop the engine while "blocked", and fail
+    both assertions below.
+    """
     fake_engine = _FakeEngine(health=(True,))
     monkeypatch.setattr(strata, "_process", fake_engine)
     monkeypatch.setattr(strata, "_last_use_monotonic", time.monotonic() - 5)
     monkeypatch.setenv("CARETAKER_STRATA_IDLE_SECONDS", "0.2")
 
-    # The watcher's probe is in flight; an ensure has just refreshed the timer.
-    strata._mark_used()
+    async with strata._lifecycle_lock:
+        pending = asyncio.create_task(strata._release_if_idle())
+        await asyncio.sleep(0.01)  # queued behind the lock this test holds
+        assert pending.done() is False
+        assert fake_engine.stops == 0
+        strata._mark_used()  # a concurrent ensure refreshes the timer
 
-    assert await strata._release_if_idle() is None
+    assert await pending is None
     assert fake_engine.stops == 0
 
 
