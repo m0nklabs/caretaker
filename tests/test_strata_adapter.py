@@ -135,21 +135,30 @@ class _GroupRecorder:
         release_leader_on: set[int] | None = None,
         group_alive: bool = False,
         group_dies_on: set[int] | None = None,
+        group_drains_after: float | None = None,
         leader: _StubbornChild | None = None,
     ) -> None:
         self.leader = leader
         self.release_leader_on = release_leader_on or set()
         self.group_alive = group_alive
         self.group_dies_on = {signal.SIGKILL} if group_dies_on is None else group_dies_on
+        # A worker that needs N seconds to drain after its SIGTERM: liveness
+        # probes report "alive" until then, so a sweep has to wait it out.
+        self.group_drains_at = (
+            None if group_drains_after is None else time.monotonic() + group_drains_after
+        )
         self.signals: list[tuple[int, int, float]] = []
         self.probes: list[int] = []
 
     def killpg(self, pgid: int, sig: int) -> None:
         if sig == 0:
             self.probes.append(pgid)
-            if self.group_alive:
-                return
-            raise ProcessLookupError("no such process group")
+            if not self.group_alive:
+                raise ProcessLookupError("no such process group")
+            if self.group_drains_at is not None and time.monotonic() >= self.group_drains_at:
+                self.group_alive = False
+                raise ProcessLookupError("the workers have drained")
+            return
         self.signals.append((pgid, sig, time.monotonic()))
         if sig in self.release_leader_on and self.leader is not None:
             self.leader.release()
@@ -164,6 +173,7 @@ def _record_signals(
     *,
     group_alive: bool = False,
     group_dies_on: set[int] | None = None,
+    group_drains_after: float | None = None,
 ) -> _GroupRecorder:
     """Install the recorder; ``getpgid`` must never be consulted (see stop())."""
     recorder = _GroupRecorder(
@@ -171,6 +181,7 @@ def _record_signals(
         release_leader_on=release_on,
         group_alive=group_alive,
         group_dies_on=group_dies_on,
+        group_drains_after=group_drains_after,
     )
 
     def getpgid(pid: int) -> int:
@@ -289,16 +300,17 @@ async def test_invalid_parallel_raises_a_typed_error_and_never_spawns(
     assert calls == []
 
 
-async def test_ready_file_is_handed_to_the_engine(clean_strata_env):
+async def test_ready_file_is_handed_to_the_engine(clean_strata_env, tmp_path):
     """The probe is only meaningful if the engine is told where to write the file."""
+    ready = tmp_path / "strata.ready.json"
     clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
-    clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", "/run/strata/ready.json")
+    clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", str(ready))
     calls, _ = _capture_spawn(clean_strata_env)
 
     await StrataServerProcess().start()
 
     argv = list(calls[0][0])
-    assert argv[argv.index("--ready-file") + 1] == "/run/strata/ready.json"
+    assert argv[argv.index("--ready-file") + 1] == str(ready)
     assert argv[: argv.index("--ready-file")] == DEFAULT_ARGV
 
 
@@ -630,7 +642,7 @@ async def test_stop_sweeps_workers_that_outlive_a_cooperating_leader(
     Reproduced shape: the leader exits promptly while a worker stays in the
     session/group, so ``proc.wait()`` returns and only the group tells the truth.
     """
-    monkeypatch.setattr(manager_strata, "SWEEP_GRACE", 0.05)
+    clean_strata_env.setenv("CARETAKER_STRATA_STOP_TIMEOUT", "0.3")
     monkeypatch.setattr(manager_strata, "GROUP_POLL_INTERVAL", 0.01)
     child = _StubbornChild()
     recorder = _record_signals(
@@ -659,7 +671,7 @@ async def test_sweep_stops_when_the_remainder_drains_on_sigterm(
     clean_strata_env, caplog, monkeypatch
 ):
     """Workers that exit on the sweep's SIGTERM are never SIGKILLed."""
-    monkeypatch.setattr(manager_strata, "SWEEP_GRACE", 1.0)
+    clean_strata_env.setenv("CARETAKER_STRATA_STOP_TIMEOUT", "1.0")
     monkeypatch.setattr(manager_strata, "GROUP_POLL_INTERVAL", 0.01)
     child = _FakeChild(returncode=0)
     recorder = _record_signals(
@@ -682,11 +694,117 @@ async def test_sweep_stops_when_the_remainder_drains_on_sigterm(
     assert "exited on SIGTERM" in caplog.text
 
 
+async def test_sweep_gives_surviving_workers_what_is_left_of_the_budget(
+    clean_strata_env, monkeypatch
+):
+    """A leader that leaves in 100 ms must not shorten its workers' drain.
+
+    Budget 0.6 s, the worker needs 0.25 s: the sweep has to wait that out and
+    must not escalate. A fixed short grace would kill a healthy drain here.
+    """
+    clean_strata_env.setenv("CARETAKER_STRATA_STOP_TIMEOUT", "0.6")
+    monkeypatch.setattr(manager_strata, "GROUP_POLL_INTERVAL", 0.01)
+    child = _StubbornChild()
+    recorder = _record_signals(
+        monkeypatch,
+        child,
+        release_on={signal.SIGTERM},
+        group_alive=True,
+        group_dies_on=set(),            # nothing kills it: it drains on its own
+        group_drains_after=0.25,
+    )
+
+    process = StrataServerProcess()
+    process._proc = child
+
+    started = time.monotonic()
+    await process.stop()
+    elapsed = time.monotonic() - started
+
+    assert [sig for _, sig, _ in recorder.signals] == [signal.SIGTERM, signal.SIGTERM]
+    assert elapsed >= 0.25, "the sweep must wait for the worker to drain"
+    assert process._proc is None
+
+
+async def test_sweep_escalates_only_when_the_shared_budget_is_spent(
+    clean_strata_env, monkeypatch
+):
+    """A worker that never drains is killed at the group deadline, not earlier or later.
+
+    With the old fixed 5 s sweep grace this takes ~5 s; the assertion below
+    fails on anything that does not use the remaining group budget.
+    """
+    budget = 0.3
+    clean_strata_env.setenv("CARETAKER_STRATA_STOP_TIMEOUT", str(budget))
+    monkeypatch.setattr(manager_strata, "GROUP_POLL_INTERVAL", 0.01)
+    child = _StubbornChild()
+    recorder = _record_signals(
+        monkeypatch,
+        child,
+        release_on={signal.SIGTERM},
+        group_alive=True,               # the worker never leaves
+    )
+
+    process = StrataServerProcess()
+    process._proc = child
+
+    started = time.monotonic()
+    await process.stop()
+    elapsed = time.monotonic() - started
+
+    assert [sig for _, sig, _ in recorder.signals] == [
+        signal.SIGTERM,
+        signal.SIGTERM,
+        signal.SIGKILL,
+    ]
+    kill_at = recorder.signals[-1][2]
+    assert kill_at - started >= budget * 0.9, "the sweep escalated before the budget"
+    assert elapsed < budget + 2.0, "the sweep invented a longer grace than the budget"
+    assert recorder.group_alive is False
+
+
+async def test_start_discards_a_previous_instances_ready_file(clean_strata_env, tmp_path):
+    """A stale ready file reports the OLD instance; the replacement must not inherit it."""
+    ready = tmp_path / "strata.ready.json"
+    ready.write_text(json.dumps(READY_PAYLOAD), encoding="utf-8")
+    clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", str(ready))
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    calls, _ = _capture_spawn(clean_strata_env)
+
+    process = StrataServerProcess()
+    await process.start()
+
+    assert not ready.exists(), "the previous instance's readiness must not survive a start"
+    assert len(calls) == 1
+    # the freshly tracked (still loading) child is not ready, with no HTTP guess
+    probes = _fake_http(clean_strata_env, lambda request: httpx.Response(200))
+    assert await process.health_ok() is False
+    assert probes == []
+
+
+async def test_stop_discards_the_ready_file_it_owns(clean_strata_env, tmp_path, monkeypatch):
+    """After a clean stop the engine is gone, so its ready file must be gone too."""
+    ready = tmp_path / "strata.ready.json"
+    ready.write_text(json.dumps(READY_PAYLOAD), encoding="utf-8")
+    clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", str(ready))
+    child = _StubbornChild()
+    _record_signals(monkeypatch, child, release_on={signal.SIGTERM})
+
+    process = StrataServerProcess()
+    process._proc = child
+    await process.stop()
+
+    assert not ready.exists()
+    probes = _fake_http(clean_strata_env, lambda request: httpx.Response(503))
+    assert await process.health_ok() is False
+    assert probes == []
+
+
 async def test_stop_sweeps_a_group_whose_leader_already_exited(
     clean_strata_env, caplog, monkeypatch
 ):
     """A crashed leader must not skip shutdown of the workers still holding resources."""
-    monkeypatch.setattr(manager_strata, "SWEEP_GRACE", 0.05)
+    clean_strata_env.setenv("CARETAKER_STRATA_STOP_TIMEOUT", "0.3")
     monkeypatch.setattr(manager_strata, "GROUP_POLL_INTERVAL", 0.01)
     child = _FakeChild(returncode=1)  # the leader is already gone
     recorder = _record_signals(
@@ -833,7 +951,7 @@ async def test_a_group_that_survives_the_sweep_raises_and_keeps_the_handle(
     clean_strata_env, monkeypatch
 ):
     """The sweep is bounded too, and a group that outlives it is a failure."""
-    monkeypatch.setattr(manager_strata, "SWEEP_GRACE", 0.05)
+    clean_strata_env.setenv("CARETAKER_STRATA_STOP_TIMEOUT", "0.2")
     monkeypatch.setattr(manager_strata, "SIGKILL_REAP_TIMEOUT", 0.05)
     monkeypatch.setattr(manager_strata, "GROUP_POLL_INTERVAL", 0.01)
     child = _FakeChild(returncode=0)

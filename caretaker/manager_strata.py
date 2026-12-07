@@ -68,11 +68,6 @@ READY_PATH = "/v1/models"
 # the reap so a wedged kernel state cannot hang ``stop()`` forever.
 SIGKILL_REAP_TIMEOUT = 5.0
 
-# Whatever outlived the leader gets a SIGTERM and this much time to drain before
-# the sweep escalates to SIGKILL. Short on purpose: when the leader was still
-# alive, the group already had the full drain budget.
-SWEEP_GRACE = 5.0
-
 # How often ``stop()`` asks whether the process group still exists.
 GROUP_POLL_INTERVAL = 0.05
 
@@ -267,7 +262,12 @@ class StrataServerProcess(ServerProcess):
 
     async def start(self) -> None:
         """Spawn ``strata serve`` in its own session; the argv comes from the env contract."""
-        argv = self.build_argv()
+        spec = _launch_spec()
+        # A ready file left by a previous instance still reports THAT instance's
+        # api_state/model_state. Until the replacement rewrites it, the probe
+        # would read it as the replacement's own readiness, so drop it first.
+        self._clear_ready_file(spec.ready_file)
+        argv = spec.argv()
         self._proc = await asyncio.create_subprocess_exec(
             *argv,
             stdout=asyncio.subprocess.DEVNULL,
@@ -308,17 +308,22 @@ class StrataServerProcess(ServerProcess):
     async def stop(self) -> None:
         """Drain the engine's process group, then sweep whatever outlived it.
 
-        Two phases, because ``start_new_session`` makes this a *group* stop and a
-        group can outlive its leader: the leader is drained (SIGTERM, the full
-        budget, then SIGKILL), and the group is swept afterwards, because an
-        exited leader is not an exited engine. Success is reported only once the
-        group is gone — a surviving group raises and keeps the handle, so a later
-        ``stop()`` can retry instead of reporting a stop that never happened.
+        Two phases over ONE group-wide budget, because ``start_new_session`` makes
+        this a *group* stop and a group can outlive its leader: the leader is
+        drained (SIGTERM, then SIGKILL), and the group is swept afterwards with
+        whatever budget is left — an exited leader is not an exited engine, and a
+        leader that leaves in 100 ms must not shorten its workers' drain. Success
+        is reported only once the group is gone; a surviving group raises and
+        keeps the handle, so a later ``stop()`` can retry instead of reporting a
+        stop that never happened.
         """
         proc = self._proc
         if proc is None:
             return
         timeout = _stop_timeout()
+        # One budget for the whole group, not one per phase: a leader that exits
+        # in 100 ms has not spent the 35 s its workers may still need to drain.
+        deadline = time.monotonic() + timeout
 
         if proc.returncode is None:
             self._signal_group(proc, signal.SIGTERM)
@@ -345,18 +350,22 @@ class StrataServerProcess(ServerProcess):
                         f"strata: pid {proc.pid} did not exit after SIGKILL"
                     ) from exc
 
-        await self._sweep_group(proc)
+        await self._sweep_group(proc, deadline)
+        self._clear_ready_file(_env("CARETAKER_STRATA_READY_FILE") or None)
         self._proc = None
 
-    async def _sweep_group(self, proc: asyncio.subprocess.Process) -> None:
-        """Terminate anything the leader left behind; raise if the group survives."""
+    async def _sweep_group(self, proc: asyncio.subprocess.Process, deadline: float) -> None:
+        """Terminate what the leader left behind, within what is left of the budget."""
         if not self._group_alive(proc.pid):
             return
+        remaining = max(0.0, deadline - time.monotonic())
         logger.info(
-            "strata: group of pid %s outlived its leader; SIGTERM to the remainder", proc.pid
+            "strata: group of pid %s outlived its leader; SIGTERM, %.1fs of budget left",
+            proc.pid,
+            remaining,
         )
         self._signal_group(proc, signal.SIGTERM)
-        if await self._await_group_exit(proc.pid, SWEEP_GRACE):
+        if await self._await_group_exit(proc.pid, remaining):
             logger.info("strata: remainder of group %s exited on SIGTERM", proc.pid)
             return
         self._signal_group(proc, signal.SIGKILL)
@@ -368,6 +377,16 @@ class StrataServerProcess(ServerProcess):
         raise TimeoutError(
             f"strata: process group {proc.pid} did not exit after SIGKILL"
         )
+
+    @staticmethod
+    def _clear_ready_file(ready_file: str | None) -> None:
+        """Remove a ready file this adapter owns; a stale "ready" outliving its engine lies."""
+        if not ready_file:
+            return
+        try:
+            Path(ready_file).expanduser().unlink(missing_ok=True)
+        except OSError as exc:  # pragma: no cover - depends on an unwritable path
+            logger.warning("strata: cannot remove ready file %s: %s", ready_file, exc)
 
     @staticmethod
     def _group_alive(group: int) -> bool:
@@ -392,7 +411,7 @@ class StrataServerProcess(ServerProcess):
         while time.monotonic() < deadline:
             if not cls._group_alive(group):
                 return True
-            await asyncio.sleep(GROUP_POLL_INTERVAL)
+            await asyncio.sleep(min(GROUP_POLL_INTERVAL, max(0.001, deadline - time.monotonic())))
         return not cls._group_alive(group)
 
     @staticmethod
