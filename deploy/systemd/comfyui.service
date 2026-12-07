@@ -1,0 +1,56 @@
+# comfyui.service — shared image/video generation API (port 8188)
+#
+# System unit, not a user unit. Caretaker runs as a system service (User=flip)
+# and drives this unit through its systemd backend — `sudo systemctl
+# start|stop comfyui` (caretaker/manager.py: SystemdServerProcess). A user
+# unit would need `systemctl --user` plus XDG_RUNTIME_DIR and
+# DBUS_SESSION_BUS_ADDRESS inside the caretaker process, which it does not have.
+#
+# Shared by every project on this host that talks to ComfyUI, so it does not
+# belong to a deployment tree. No other unit may start a second instance on
+# the same port: the user unit must be stopped and disabled before this one
+# is enabled (see docs/HANDOFF.md, 2026-12-07 cutover).
+
+[Unit]
+Description=ComfyUI — shared image/video generation API (port 8188)
+Documentation=https://github.com/comfyanonymous/ComfyUI
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# A system unit does not inherit a login environment. ComfyUI, Python and
+# torch resolve caches through $HOME (~/.cache/huggingface, ~/.cache/torch),
+# so HOME must be set explicitly or those paths land in the wrong place.
+User=flip
+Group=flip
+Environment=HOME=/home/flip
+WorkingDirectory=/home/flip/ComfyUI
+# The RTX 5060 Ti (16 GB, Blackwell) hosts the graph; the RTX 3060 stays free for training work.
+# Both are visible to the process, so a workflow can still address the second card.
+# CUDA applies its own ordering: cuda:0 is the 5060 Ti and cuda:1 the 3060
+# (verified against /system_stats); nvidia-smi's indices are the other way round.
+Environment=CUDA_VISIBLE_DEVICES=0,1
+Environment=PYTHONUNBUFFERED=1
+# `--normalvram` does not exist in ComfyUI 0.47 (measured from `main.py --help`); the VRAM
+# modes are --gpu-only/--highvram/--lowvram/--novram/--cpu, and the default (dynamic) is what a
+# 16 GB card with fp8 models wants. `--reserve-vram` keeps the desktop and any training job from
+# fighting the graph over the last gigabyte.
+ExecStart=/home/flip/venvs/comfy/bin/python /home/flip/ComfyUI/main.py \
+  --listen 127.0.0.1 --port 8188 --reserve-vram 1.5
+Restart=always
+RestartSec=5
+# A model load can take minutes; give up only when the graph is genuinely stuck.
+TimeoutStopSec=30
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=comfyui
+# Minimal hardening only: ComfyUI is a plain Python service and needs no setuid
+# or file capabilities, so NoNewPrivileges closes that escalation path without
+# changing its behaviour. PrivateTmp is deliberately NOT set: custom nodes and
+# operator tooling exchange intermediate files through /tmp, and a private
+# /tmp would hide them from every other unit and from the operator's shell.
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
