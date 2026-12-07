@@ -296,7 +296,7 @@ async def test_extra_args_are_shlex_split_and_appended(clean_strata_env):
     clean_strata_env.setenv("CARETAKER_STRATA_PORT", "11500")
     clean_strata_env.setenv("CARETAKER_STRATA_ENGINE", "mock")
     clean_strata_env.setenv(
-        "CARETAKER_STRATA_EXTRA_ARGS", '--output json --parallel 2 "extra flag"'
+        "CARETAKER_STRATA_EXTRA_ARGS", '--output json --queue-timeout 30 "extra flag"'
     )
     calls, _ = _capture_spawn(clean_strata_env)
 
@@ -318,8 +318,8 @@ async def test_extra_args_are_shlex_split_and_appended(clean_strata_env):
         "1",
         "--output",
         "json",
-        "--parallel",
-        "2",
+        "--queue-timeout",
+        "30",
         "extra flag",
     ]
 
@@ -335,6 +335,34 @@ async def test_parallel_override_is_passed_through(clean_strata_env):
     argv = list(calls[0][0])
     assert argv[argv.index("--parallel") + 1] == "3"
     assert argv[: argv.index("--parallel")] == DEFAULT_ARGV[: DEFAULT_ARGV.index("--parallel")]
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["--port 11500", "--port=11500", "--host 0.0.0.0", "--ready-file /tmp/x", "--profile /x"],
+)
+async def test_extra_args_cannot_override_a_contract_owned_flag(clean_strata_env, value):
+    """An override here would launch one endpoint while readiness probes another."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    clean_strata_env.setenv("CARETAKER_STRATA_EXTRA_ARGS", value)
+    calls, _ = _capture_spawn(clean_strata_env)
+
+    with pytest.raises(StrataConfigError, match="env contract owns it"):
+        await StrataServerProcess().start()
+    assert calls == []
+
+
+async def test_extra_args_may_set_flags_the_contract_does_not_own(clean_strata_env):
+    """Everything the contract leaves alone still passes through untouched."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    clean_strata_env.setenv(
+        "CARETAKER_STRATA_EXTRA_ARGS", "--shutdown-timeout 20 --quiet"
+    )
+    calls, _ = _capture_spawn(clean_strata_env)
+
+    await StrataServerProcess().start()
+
+    assert list(calls[0][0])[-3:] == ["--shutdown-timeout", "20", "--quiet"]
 
 
 @pytest.mark.parametrize("value", ['--output "json', "it's", '--x "a b'])

@@ -43,6 +43,19 @@ logger = logging.getLogger("caretaker.manager_strata")
 READY_STATE = "ready"
 READY_STATE_FIELDS = ("api_state", "model_state")
 
+# Flags the env contract owns. A repeat in EXTRA_ARGS would change what the engine
+# binds while readiness keeps probing the contract's value — an engine on 11500
+# probed on 11460 is either permanently not-ready or trusting a stranger. Each of these has
+# its own variable, so an override is a configuration error, not a clever escape.
+CONTRACT_FLAGS = {
+    "--profile": "CARETAKER_STRATA_PROFILE",
+    "--engine": "CARETAKER_STRATA_ENGINE",
+    "--host": "CARETAKER_STRATA_HOST",
+    "--port": "CARETAKER_STRATA_PORT",
+    "--parallel": "CARETAKER_STRATA_PARALLEL",
+    "--ready-file": "CARETAKER_STRATA_READY_FILE",
+}
+
 # Defaults that match this host: the control-tree binary, and port 11460 — the
 # reserved Strata port (8080/8081, the distribution defaults, are taken).
 DEFAULT_STRATA_BIN = "/home/flip/strata/control/bin/strata"
@@ -154,6 +167,18 @@ def _env_float(name: str, default: float) -> float:
         raise StrataConfigError(f"{name} must be a number, got {raw!r}") from exc
 
 
+def _reject_contract_overrides(extra_args: tuple[str, ...]) -> None:
+    """Refuse EXTRA_ARGS that repeat a flag the env contract owns."""
+    for token in extra_args:
+        flag = token.split("=", 1)[0]
+        if flag in CONTRACT_FLAGS:
+            raise StrataConfigError(
+                f"CARETAKER_STRATA_EXTRA_ARGS must not set {flag}: the env contract owns it "
+                f"(use {CONTRACT_FLAGS[flag]}), and an override here would launch one "
+                "endpoint while readiness probes another"
+            )
+
+
 def _launch_spec() -> _LaunchSpec:
     """Resolve the env contract into a launch spec, or fail with a typed error.
 
@@ -186,6 +211,7 @@ def _launch_spec() -> _LaunchSpec:
             f"CARETAKER_STRATA_EXTRA_ARGS is not parseable as an argv list "
             f"({exc}): {extra_raw!r}"
         ) from exc
+    _reject_contract_overrides(extra_args)
     return _LaunchSpec(
         binary=_env("CARETAKER_STRATA_BIN", DEFAULT_STRATA_BIN),
         profile=profile,
