@@ -272,15 +272,26 @@ async def _unload_llama() -> None:
 
 
 async def _wait_until_ready(proc, timeout_s: float) -> bool:
-    """Poll the adapter's readiness probe until it says ready or the budget runs out."""
+    """Poll readiness until it says ready or the budget runs out.
+
+    Each probe is bounded by what is left of the budget. The adapter's HTTP probe
+    carries its own (5 s) timeout, so an unbounded await could outlive a short
+    wake budget and then report a success the caller had already given up on.
+    """
     deadline = time.monotonic() + timeout_s
     while True:
-        if await proc.health_ok():
-            return True
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return False
-        await asyncio.sleep(min(READY_POLL_SECONDS, remaining))
+        try:
+            async with asyncio.timeout(remaining):
+                if await proc.health_ok():
+                    return True
+        except TimeoutError:
+            # The budget expired inside the probe, so a later "ready" would be
+            # reported after a timeout the caller already counted on.
+            return False
+        await asyncio.sleep(min(READY_POLL_SECONDS, max(0.0, deadline - time.monotonic())))
 
 
 async def _abandon_start(proc) -> BaseException | None:
@@ -343,7 +354,19 @@ async def _ensure_locked() -> dict:
     except OSError as exc:
         raise StrataLifecycleError(f"spawn failed: {exc}", code=CODE_START_FAILED) from exc
 
-    if not await _wait_until_ready(proc, wake_timeout):
+    try:
+        ready = await _wait_until_ready(proc, wake_timeout)
+    except asyncio.CancelledError:
+        # A start cancelled while it waits for readiness would leave a live
+        # engine behind with no idle timer armed (the watcher only releases what
+        # an ensure marked as used). Stop it before the cancellation propagates,
+        # or that engine holds its VRAM until something else kills it.
+        stop_error = await _abandon_start(proc)
+        if stop_error is not None:
+            logger.error("strata: the cancelled start could not be stopped: %r", stop_error)
+        raise
+
+    if not ready:
         stop_error = await _abandon_start(proc)
         message = f"strata did not become ready within {wake_timeout:g}s"
         if stop_error is not None:
@@ -365,24 +388,62 @@ async def release_strata() -> dict:
     process group within the adapter's own budget.
     """
     async with _lifecycle_lock:
-        proc = _process_or_new()
-        try:
-            await proc.stop()
-        except StrataConfigError as exc:
-            # The adapter resolves its stop budget here; an unusable one is a
-            # configuration error, not a stop that ran and failed.
-            raise StrataLifecycleError(str(exc), code=CODE_NOT_CONFIGURED) from exc
-        except Exception as exc:
-            # Anything else -- a conflicting launch, a group that survived
-            # SIGKILL, an unexpected error -- is "the engine did not stop". Any
-            # of them must reach the caller as a typed 503 body instead of a
-            # generic 500 that carries no code to branch on.
-            raise StrataLifecycleError(
-                f"strata did not stop: {exc}", code=CODE_STOP_FAILED
-            ) from exc
-        # Report what is actually true: a stop() on an engine this caretaker did
-        # not spawn is a no-op, and the probe says whether it survived.
-        return {"ok": True, **_snapshot(up=await proc.health_ok())}
+        return await _stop_locked()
+
+
+async def _stop_locked() -> dict:
+    """Stop the engine and report the truth; the caller holds the lifecycle lock."""
+    proc = _process_or_new()
+    try:
+        await proc.stop()
+    except StrataConfigError as exc:
+        # The adapter resolves its stop budget here; an unusable one is a
+        # configuration error, not a stop that ran and failed.
+        raise StrataLifecycleError(str(exc), code=CODE_NOT_CONFIGURED) from exc
+    except Exception as exc:
+        # Anything else -- a conflicting launch, a group that survived SIGKILL,
+        # an unexpected error -- is "the engine did not stop". Any of them must
+        # reach the caller as a typed 503 body instead of a generic 500 that
+        # carries no code to branch on.
+        raise StrataLifecycleError(
+            f"strata did not stop: {exc}", code=CODE_STOP_FAILED
+        ) from exc
+    if await proc.health_ok():
+        # ``stop()`` is a no-op for an engine this caretaker did not spawn (one
+        # adopted after a restart, or started by hand): the adapter has no child
+        # handle to signal. Reporting ``ok`` there would claim a release that
+        # freed nothing, and the idle watcher would then repeat the same
+        # ineffective stop forever -- so a still-serving engine is a failed stop.
+        raise StrataLifecycleError(
+            "strata still serves after the stop: this caretaker has no handle on "
+            "that engine (adopted after a restart, or started by hand), so its "
+            "VRAM was not released",
+            code=CODE_STOP_FAILED,
+        )
+    return {"ok": True, **_snapshot(up=False)}
+
+
+async def _release_if_idle() -> dict | None:
+    """Release the engine only if it is still idle once the lock is held.
+
+    The watcher checks the timer and probes readiness *outside* the lock, so a
+    concurrent ensure can refresh the timer while that probe is in flight and
+    return successfully. Deciding again here — under the same lock an ensure
+    holds — is what keeps the watcher from stopping an engine that was just
+    used. ``None`` means "not idle after all": nothing was touched.
+    """
+    async with _lifecycle_lock:
+        idle_seconds = _idle_seconds()
+        last = _last_use_monotonic
+        if idle_seconds <= 0 or last is None:
+            return None
+        idle_for = time.monotonic() - last
+        if idle_for <= idle_seconds:
+            return None
+        logger.info(
+            "Strata engine idle for %.0fs (budget %gs) — releasing", idle_for, idle_seconds
+        )
+        return await _stop_locked()
 
 
 async def status_strata() -> dict:
@@ -437,6 +498,7 @@ async def _idle_watcher_loop() -> None:
     adapter is built from the watcher, so a host that never runs Strata keeps
     its VRAM untouched. ``0`` disables the release everywhere.
     """
+    refused = False
     while True:
         interval = IDLE_WATCH_MAX_TICK
         try:
@@ -449,12 +511,17 @@ async def _idle_watcher_loop() -> None:
                 and (time.monotonic() - _last_use_monotonic) > idle_seconds
                 and await _process.health_ok()
             ):
-                logger.info(
-                    "Strata engine idle for %.0fs (budget %gs) — releasing",
-                    time.monotonic() - _last_use_monotonic,
-                    idle_seconds,
-                )
-                await release_strata()
+                try:
+                    await _release_if_idle()
+                except StrataLifecycleError as exc:
+                    # An engine this caretaker cannot stop needs a human. One
+                    # warning per idle episode says so; the same warning every
+                    # tick would bury the rest of the log.
+                    if not refused:
+                        logger.warning("strata idle release refused: %s", exc)
+                        refused = True
+                else:
+                    refused = False
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 — the watcher must never die

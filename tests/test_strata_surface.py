@@ -62,6 +62,10 @@ class _FakeEngine:
         build_argv_error: BaseException | None = None,
         start_gate: asyncio.Event | None = None,
         health_gate: asyncio.Event | None = None,
+        health_gate_from: int = 1,
+        health_delay: float = 0.0,
+        health_delay_after: int = 0,
+        stop_is_noop: bool = False,
         events: list[str] | None = None,
     ) -> None:
         self._health = list(health) or [False]
@@ -71,6 +75,10 @@ class _FakeEngine:
         self.build_argv_error = build_argv_error
         self.start_gate = start_gate
         self.health_gate = health_gate
+        self.health_gate_from = health_gate_from
+        self.health_delay = health_delay
+        self.health_delay_after = health_delay_after
+        self.stop_is_noop = stop_is_noop
         self.events = events if events is not None else []
         self.health_calls = 0
         self.starts = 0
@@ -83,7 +91,9 @@ class _FakeEngine:
     async def health_ok(self, url: str | None = None) -> bool:
         self.events.append("health")
         self.health_calls += 1
-        if self.health_gate is not None:
+        if self.health_delay and self.health_calls > self.health_delay_after:
+            await asyncio.sleep(self.health_delay)
+        if self.health_gate is not None and self.health_calls >= self.health_gate_from:
             await self.health_gate.wait()
         if len(self._health) > 1:
             return self._health.pop(0)
@@ -108,6 +118,10 @@ class _FakeEngine:
         self.stops += 1
         if self.stop_error is not None:
             raise self.stop_error
+        if self.stop_is_noop:
+            # An adopted engine: the adapter has no child handle to signal, so
+            # the engine keeps serving (a real, un-stoppable state).
+            return
         # A stopped engine is a gone engine: the probe must say so from here on.
         self._health = [False]
 
@@ -355,6 +369,68 @@ async def test_ensure_timeout_reports_a_stop_that_failed(monkeypatch):
     assert fake_engine.stops == 1
 
 
+async def test_cancelled_ensure_stops_the_engine_it_started(monkeypatch):
+    """Cancellation while waiting for readiness must not leave a live engine.
+
+    No ensure marks the engine used on that path, so the idle watcher would never
+    release it: the engine would hold its VRAM until something else killed it.
+    """
+    gate = asyncio.Event()
+    fake_engine = _FakeEngine(health=(False, True), health_gate=gate, health_gate_from=2)
+    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_manager_getter", lambda: _FakeManager())
+
+    task = asyncio.create_task(strata.ensure_strata())
+    await asyncio.sleep(0.01)  # started, now suspended in the readiness wait
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert fake_engine.starts == 1
+    assert fake_engine.stops == 1
+    assert strata._last_use_monotonic is None
+
+
+async def test_cancelled_ensure_reports_a_stop_it_could_not_finish(monkeypatch, caplog):
+    """A cancelled start whose engine will not stop says so before re-raising."""
+    gate = asyncio.Event()
+    fake_engine = _FakeEngine(
+        health=(False, True),
+        health_gate=gate,
+        health_gate_from=2,
+        stop_error=RuntimeError("group survived"),
+    )
+    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_manager_getter", lambda: _FakeManager())
+
+    with caplog.at_level("ERROR", logger="caretaker.strata"):
+        task = asyncio.create_task(strata.ensure_strata())
+        await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert any("could not be stopped" in r.getMessage() for r in caplog.records)
+
+
+async def test_ensure_wake_timeout_bounds_a_slow_probe(monkeypatch):
+    """A probe that outlives the budget cannot turn into a late success."""
+    fake_engine = _FakeEngine(health=(False, True), health_delay=0.3, health_delay_after=1)
+    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_manager_getter", lambda: _FakeManager())
+    monkeypatch.setenv("CARETAKER_STRATA_WAKE_TIMEOUT", "0.05")
+
+    started = time.monotonic()
+    with pytest.raises(StrataLifecycleError) as info:
+        await strata.ensure_strata()
+
+    assert info.value.code == strata.CODE_WAKE_TIMEOUT
+    assert fake_engine.stops == 1
+    # The slow probe was cut off by the budget instead of awaited to completion.
+    assert time.monotonic() - started < 0.3
+
+
 async def test_ensure_serializes_two_concurrent_cold_starts(monkeypatch):
     """Two ensures on a down engine start exactly one process."""
     gate = asyncio.Event()
@@ -479,6 +555,63 @@ async def test_release_is_idempotent_when_the_engine_is_down(monkeypatch):
 
     assert result["ok"] is True
     assert result["up"] is False
+
+
+async def test_release_reports_an_adopted_engine_as_a_failed_stop(monkeypatch):
+    """An engine this caretaker cannot stop is not a release: no false ``ok``.
+
+    ``stop()`` on an adopted engine is a no-op (no child handle), so a
+    still-serving engine must be a typed failure — otherwise the reply claims a
+    release that freed nothing and the watcher repeats it forever.
+    """
+    fake_engine = _FakeEngine(health=(True,), stop_is_noop=True)
+    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+
+    with pytest.raises(StrataLifecycleError) as info:
+        await strata.release_strata()
+
+    assert info.value.code == strata.CODE_STOP_FAILED
+    assert "still serves after the stop" in str(info.value)
+    assert fake_engine.stops == 1
+
+
+async def test_idle_release_rechecks_the_timer_under_the_lock(monkeypatch):
+    """An ensure that lands during the watcher's probe keeps the engine alive."""
+    fake_engine = _FakeEngine(health=(True,))
+    monkeypatch.setattr(strata, "_process", fake_engine)
+    monkeypatch.setattr(strata, "_last_use_monotonic", time.monotonic() - 5)
+    monkeypatch.setenv("CARETAKER_STRATA_IDLE_SECONDS", "0.2")
+
+    # The watcher's probe is in flight; an ensure has just refreshed the timer.
+    strata._mark_used()
+
+    assert await strata._release_if_idle() is None
+    assert fake_engine.stops == 0
+
+
+async def test_idle_release_is_a_no_op_without_a_timer(monkeypatch):
+    """No ensure ever armed a timer, so there is nothing to release."""
+    fake_engine = _FakeEngine(health=(True,))
+    monkeypatch.setattr(strata, "_process", fake_engine)
+    monkeypatch.setattr(strata, "_last_use_monotonic", None)
+    monkeypatch.setenv("CARETAKER_STRATA_IDLE_SECONDS", "0.2")
+
+    assert await strata._release_if_idle() is None
+    assert fake_engine.stops == 0
+
+
+async def test_idle_release_stops_an_engine_that_is_still_idle(monkeypatch):
+    """With the timer still expired under the lock, the release goes through."""
+    fake_engine = _FakeEngine(health=(True,))
+    monkeypatch.setattr(strata, "_process", fake_engine)
+    monkeypatch.setattr(strata, "_last_use_monotonic", time.monotonic() - 5)
+    monkeypatch.setenv("CARETAKER_STRATA_IDLE_SECONDS", "0.2")
+
+    result = await strata._release_if_idle()
+
+    assert result is not None
+    assert result["ok"] is True
+    assert fake_engine.stops == 1
 
 
 async def test_release_maps_a_failed_stop(monkeypatch):
@@ -635,6 +768,21 @@ async def test_watcher_builds_no_process_when_none_exists(monkeypatch):
     await _run_watcher(0.1)
 
     assert strata._process is None
+
+
+async def test_watcher_warns_once_when_the_release_is_refused(monkeypatch, caplog):
+    """An engine the caretaker cannot stop is reported once, not every tick."""
+    fake_engine = _FakeEngine(health=(True,), stop_is_noop=True)
+    monkeypatch.setattr(strata, "_process", fake_engine)
+    monkeypatch.setattr(strata, "_last_use_monotonic", time.monotonic() - 5)
+    monkeypatch.setenv("CARETAKER_STRATA_IDLE_SECONDS", "0.2")
+
+    with caplog.at_level("WARNING", logger="caretaker.strata"):
+        await _run_watcher(0.2)
+
+    refused = [r for r in caplog.records if "idle release refused" in r.getMessage()]
+    assert len(refused) == 1
+    assert fake_engine.stops >= 2  # the watcher did keep trying
 
 
 async def test_watcher_survives_an_unusable_idle_budget(monkeypatch):
