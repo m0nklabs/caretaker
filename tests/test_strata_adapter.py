@@ -943,7 +943,7 @@ async def test_start_is_refused_while_a_stop_is_in_flight(clean_strata_env, monk
 
     assert calls == [], "no spawn may happen while the stop holds the lifecycle"
     assert process._proc is None
-    assert process._stopped is True
+    assert process._engine_down is True
 
 
 async def test_a_second_stop_is_refused_while_the_first_drains(clean_strata_env, monkeypatch):
@@ -1030,10 +1030,15 @@ async def test_start_refuses_when_stale_readiness_cannot_be_removed(
     calls, _ = _capture_spawn(clean_strata_env)
     _deny_unlink(monkeypatch)
 
+    process = StrataServerProcess()
     with pytest.raises(StrataConfigError, match="ready file"):
-        await StrataServerProcess().start()
+        await process.start()
 
     assert calls == [], "an engine must not start while stale readiness survives it"
+    # The failed launch must not leave the stale file speaking as its readiness.
+    probes = _fake_http(clean_strata_env, lambda request: httpx.Response(200))
+    assert await process.health_ok() is False
+    assert probes == []
 
 
 async def test_stop_survives_a_denied_cleanup_and_still_denies_readiness(
@@ -1064,7 +1069,7 @@ async def test_stop_survives_a_denied_cleanup_and_still_denies_readiness(
     assert probes == []
 
 
-async def test_a_restart_clears_the_stopped_state(clean_strata_env, tmp_path):
+async def test_a_restart_clears_the_down_state(clean_strata_env, tmp_path):
     """Readiness comes back only from a newly started instance and its own file."""
     ready = tmp_path / "strata.ready.json"
     clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", str(ready))
@@ -1072,10 +1077,10 @@ async def test_a_restart_clears_the_stopped_state(clean_strata_env, tmp_path):
     _capture_spawn(clean_strata_env)
 
     process = StrataServerProcess()
-    process._stopped = True
+    process._engine_down = True
     await process.start()
 
-    assert process._stopped is False
+    assert process._engine_down is False
     assert await process.health_ok() is False, "no file yet: still loading"
     ready.write_text(json.dumps(READY_PAYLOAD), encoding="utf-8")
     assert await process.health_ok() is True

@@ -265,10 +265,11 @@ class StrataServerProcess(ServerProcess):
 
     def __init__(self) -> None:
         self._proc: asyncio.subprocess.Process | None = None
-        # Set once this adapter has stopped the engine it launched. Without it,
-        # clearing _proc would erase the only record that the engine is gone, and
-        # a ready file we could not delete would keep reporting it as ready.
-        self._stopped = False
+        # True while this adapter has no usable engine of its own: set when it
+        # stops one, and from the moment a launch begins (a launch that fails must
+        # not leave a stale ready file speaking for it). Without it, clearing
+        # _proc would erase the only record that the engine is gone.
+        self._engine_down = False
         self._launching = False
         self._stopping = False
 
@@ -292,6 +293,7 @@ class StrataServerProcess(ServerProcess):
         # concurrent start() calls would otherwise both pass the guard and
         # overwrite each other's handle, orphaning one process group.
         self._launching = True
+        self._engine_down = True      # nothing of ours is usable until the spawn lands
         try:
             # A ready file left by a previous instance still reports THAT
             # instance's api_state/model_state. Until the replacement rewrites it
@@ -307,7 +309,7 @@ class StrataServerProcess(ServerProcess):
         finally:
             self._launching = False
         self._proc = proc
-        self._stopped = False
+        self._engine_down = False
         logger.info("strata: started pid %s (%s)", proc.pid, argv[0])
 
     async def health_ok(self, url: str | None = None) -> bool:
@@ -324,10 +326,11 @@ class StrataServerProcess(ServerProcess):
         own endpoint (``Caretaker.server_url``) stays authoritative.
         """
         proc = self._proc
-        if self._stopped or (proc is not None and proc.returncode is not None):
-            # Either this adapter stopped the engine, or the child it tracks has
-            # exited: a ready file left behind still says "ready", and that is
-            # exactly the stale state a probe must not trust.
+        if self._engine_down or (proc is not None and proc.returncode is not None):
+            # Either this adapter has no live engine (it stopped one, or a launch
+            # failed), or the child it tracks has exited: a ready file left behind
+            # still says "ready", and that is exactly the stale state a probe must
+            # not trust.
             return False
         ready_file = _env("CARETAKER_STRATA_READY_FILE")
         if ready_file:
@@ -399,7 +402,7 @@ class StrataServerProcess(ServerProcess):
             await self._sweep_group(proc, deadline)
             self._clear_ready_file(_env("CARETAKER_STRATA_READY_FILE") or None, strict=False)
             self._proc = None
-            self._stopped = True
+            self._engine_down = True
         finally:
             self._stopping = False
 
