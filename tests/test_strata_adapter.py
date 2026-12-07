@@ -238,8 +238,14 @@ def _record_signals(
     def getpgid(pid: int) -> int:
         raise AssertionError("the group id is the child's pid; getpgid would fail once reaped")
 
+    def kill(pid: int, sig: int) -> None:
+        # No process holds a fake child's pid: an existing group behind it can
+        # only be our own leftover workers, never a recycled stranger.
+        raise ProcessLookupError("no such process")
+
     monkeypatch.setattr(os, "getpgid", getpgid)
     monkeypatch.setattr(os, "killpg", recorder.killpg)
+    monkeypatch.setattr(os, "kill", kill)
     return recorder
 
 
@@ -1160,12 +1166,29 @@ async def test_a_second_start_is_refused_while_workers_of_an_exited_leader_live(
     first = _FakeChild(pid=5101, returncode=0)
     process._proc = first
     monkeypatch.setattr(os, "killpg", lambda pgid, sig: None)   # group still alive
+    monkeypatch.setattr(os, "kill", lambda pid, sig: (_ for _ in ()).throw(ProcessLookupError()))
 
     with pytest.raises(StrataAlreadyRunningError, match="still tracked"):
         await process.start()
 
     assert calls == []
     assert process._proc is first
+
+
+async def test_a_recycled_group_does_not_block_a_start(clean_strata_env, monkeypatch):
+    """A stranger's group behind our old pid is not "still tracked" of ours."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    calls, spawned = _capture_spawn(clean_strata_env)
+    process = StrataServerProcess()
+    process._proc = _FakeChild(pid=5103, returncode=1)
+
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: None)   # a group exists
+    monkeypatch.setattr(os, "kill", lambda pid, sig: None)      # a live stranger holds the pid
+
+    await process.start()
+
+    assert len(calls) == 1
+    assert process._proc is spawned
 
 
 async def test_a_second_start_is_allowed_once_the_group_is_gone(
@@ -1706,6 +1729,82 @@ async def test_stop_sweeps_a_group_whose_leader_already_exited(
 
     assert [sig for _, sig, _ in recorder.signals] == [signal.SIGTERM, signal.SIGKILL]
     assert process._proc is None
+
+
+@pytest.mark.parametrize(
+    "holds_pid",
+    [
+        pytest.param(lambda pid, sig: None, id="same-uid"),
+        pytest.param(
+            lambda pid, sig: (_ for _ in ()).throw(PermissionError(1, "not permitted")),
+            id="other-uid",
+        ),
+    ],
+)
+async def test_stop_does_not_signal_a_recycled_group(
+    clean_strata_env, monkeypatch, holds_pid
+):
+    """A reaped leader's pid can come back as an unrelated session leader.
+
+    Our group is gone by then; the live group behind the id is a stranger's. The
+    sweep must recognise that — a live process now holds the pid (ours is reaped
+    and a live group keeps its id reserved), which cannot be true of our own
+    leftover workers — and must not SIGTERM/SIGKILL it, while the stop still
+    completes.
+    """
+    child = _FakeChild(pid=4444, returncode=0)   # the leader was reaped
+    clean_strata_env.setenv("CARETAKER_STRATA_STOP_TIMEOUT", "0.3")
+    signals: list[tuple[int, int]] = []
+
+    def killpg(pgid: int, sig: int) -> None:
+        if sig != 0:
+            signals.append((pgid, sig))
+
+    monkeypatch.setattr(os, "killpg", killpg)    # a group with that id exists
+    monkeypatch.setattr(os, "kill", holds_pid)   # a live stranger holds the pid
+
+    process = StrataServerProcess()
+    process._proc = child
+
+    with caplog_at_warning() as records:
+        await process.stop()
+
+    assert signals == [], "a recycled group must never be signalled"
+    assert any("recycled" in r.message for r in records)
+    assert process._proc is None
+    assert process._engine_down is True
+
+
+async def test_a_sweep_stops_waiting_when_the_group_id_is_recycled_mid_drain(
+    clean_strata_env, monkeypatch
+):
+    """The id can be reused while the sweep polls; that must end the wait, not the stranger."""
+    clean_strata_env.setenv("CARETAKER_STRATA_STOP_TIMEOUT", "0.3")
+    monkeypatch.setattr(manager_strata, "GROUP_POLL_INTERVAL", 0.01)
+    child = _FakeChild(returncode=0)
+    recorder = _record_signals(
+        monkeypatch, child, release_on=set(), group_alive=True  # type: ignore[arg-type]
+    )
+    kill_calls: list[int] = []
+
+    def kill(pid: int, sig: int) -> None:
+        kill_calls.append(pid)
+        if len(kill_calls) > 1:
+            return                          # a live process holds the id: recycled
+        raise ProcessLookupError("no such process")
+
+    monkeypatch.setattr(os, "kill", kill)
+
+    process = StrataServerProcess()
+    process._proc = child
+
+    await process.stop()
+
+    assert [sig for _, sig, _ in recorder.signals] == [signal.SIGTERM], (
+        "the sweep must not escalate against a group it no longer owns"
+    )
+    assert process._proc is None
+    assert process._engine_down is True
 
 
 async def test_stop_without_a_started_process_is_a_noop(clean_strata_env, monkeypatch):
