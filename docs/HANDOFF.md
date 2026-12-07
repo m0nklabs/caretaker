@@ -3,6 +3,37 @@
 > Cold file (niet in de prompt-cache): actuele status + sessie-overdracht. Nieuwe blokken **bovenaan** appen.
 > Werkwijze → `~/.dsh/AGENTS.md` ("AGENTS.md maintenance discipline") + repo `AGENTS.md`.
 
+## 2026-12-07 — ComfyUI terug als system-unit + cutover (issue #32) — DSH (deepseek-v4.1-flash-1017)
+
+- **Doel / besluit:** de operator kiest system-pariteit met ai-kvm2: ComfyUI hoort weer in `/etc/systemd/system`, zodat Caretaker (zelf een system-service, `User=flip`) hem met een kale `sudo systemctl start|stop comfyui` kan beheren. Een user-unit kan dat niet: `systemctl --user` vereist `XDG_RUNTIME_DIR`/`DBUS_SESSION_BUS_ADDRESS` in het Caretaker-proces. Tracking: [#32](https://github.com/m0nklabs/caretaker/issues/32).
+- **Levering (deze PR, niets uitgevoerd):** [`deploy/systemd/comfyui.service`](../deploy/systemd/comfyui.service) — system-unit met `User=flip`, `Group=flip`, `Environment=HOME=/home/flip` en `[Install] WantedBy=multi-user.target`; `ExecStart`, `Restart`, `RestartSec`, `TimeoutStopSec` en `SyslogIdentifier` zijn gelijk aan de bewezen user-unit. De gemeten commentaar-kennis is behouden (`--reserve-vram 1.5`; `--normalvram` bestaat niet in ComfyUI 0.47; cuda:0 = RTX 5060 Ti, cuda:1 = RTX 3060). Hardening: alleen `NoNewPrivileges=yes`; `PrivateTmp` bewust niet (custom nodes en operator-tooling wisselen bestanden uit via `/tmp`, en een private `/tmp` verbergt die voor elke andere unit en voor de operator-shell). Geen `ProtectSystem=` e.d.: ComfyUI schrijft in zijn eigen model-, output- en temp-paden onder `/home/flip/ComfyUI`.
+- **Cutover — alleen de operator, in deze volgorde:**
+  1. **Vooraf:** `systemd-analyze verify deploy/systemd/comfyui.service` moet rc 0 geven; `ss -tlnH | grep ':8188 '` moet precies één listener tonen (nu de user-unit).
+  2. **User-unit stoppen en disabelen:** `systemctl --user stop comfyui.service && systemctl --user disable comfyui.service`. Controlepunt: `ss -tlnH | grep ':8188 '` is leeg. (Een agent-shell zonder user-bus heeft `XDG_RUNTIME_DIR=/run/user/1000` nodig; de operator-shell heeft dat al.)
+  3. **Installeren:** `sudo install -m 0644 deploy/systemd/comfyui.service /etc/systemd/system/comfyui.service`, dan `sudo systemctl daemon-reload`, dan `sudo systemctl enable --now comfyui.service`.
+  4. **Verifiëren:** `systemctl is-active comfyui.service` → `active`; `ss -tlnH | grep ':8188 '` → precies één LISTEN-regel; `curl -sf http://127.0.0.1:8188/queue` → JSON met `queue_running`/`queue_pending` (dit endpoint bestaat echt: ComfyUI's `server.py` registreert `@routes.get('/queue')`, en Caretaker probet hetzelfde in `comfy.py`); `systemctl show -p MainPID --value comfyui.service` voor de pid; `journalctl -u comfyui -n 5`.
+  5. **Terugrolpad:** `sudo systemctl disable --now comfyui.service`, dan `systemctl --user enable --now comfyui.service`, en opnieuw één listener controleren. Het bestand in `/etc/systemd/system` mag blijven staan zolang de unit disabled is. Nooit beide units tegelijk enabled laten: de tweede bindt 8188 niet en blijft door `Restart=always` elke 5 s herstarten.
+- **Caretaker-configuratie — voorstel; de operator zet dit in `/home/flip/caretaker/.env` en herstart daarna Caretaker (`sudo systemctl restart caretaker`). Een agent wijzigt productieconfig niet.**
+
+```ini
+CARETAKER_COMFY_URL=http://127.0.0.1:8188
+CARETAKER_COMFY_START_COMMAND=sudo systemctl start comfyui.service
+CARETAKER_COMFY_STOP_COMMAND=sudo systemctl stop comfyui.service
+CARETAKER_COMFY_IDLE_SECONDS=0
+CARETAKER_COMFY_PROXY_PORT=0
+CARETAKER_COMFY_WAKE_TIMEOUT=90
+```
+
+- **Herkomst per regel (uit code + unit, niets verzonnen):**
+  - `URL` — de unit luistert op `127.0.0.1:8188`; `comfy_url()` laat `CARETAKER_COMFY_URL` voorgaan op `services.comfyui_url` (staat niet in `models.local.settings.yaml`) en op de default van `config.comfyui_url()` (`http://127.0.0.1:8188`).
+  - `START/STOP_COMMAND` — `_shell()` voert een shell-commando uit; de systemd-backend van de manager gebruikt al `sudo systemctl` (`manager.py`, `SystemdServerProcess`). Passwordless sudo werkt hier: `sudo -n systemctl show` geeft rc 0 (drop-in `/etc/sudoers.d/99-flip-nopasswd`); geen extra sudo-regel nodig.
+  - `IDLE_SECONDS=0` — de default is 300 en 0 betekent "nooit stoppen" (docstring). Met deze unit op 8188 kan de wake-proxy daar niet bij (`PROXY_PORT=0`), dus na een idle-stop is er geen waker: 300 zou Comfy na 5 minuten stoppen en laten staan. `0` houdt de always-on-pariteit van ai-kvm2; `/comfy/release` en `/comfy/ensure` blijven werken.
+  - `PROXY_PORT=0` — default (proxy uit); 8188 is van de unit. De wake-proxy hoort bij de variant met Comfy op een interne poort (8189); dat is een latere `ExecStart`-wijziging, buiten deze PR.
+  - `WAKE_TIMEOUT=90` — default; begrenst `start_comfy()` (o.a. `/comfy/ensure`). Gemeten koude start hier: ~11 s (ExecMainStart 17:33:00 → "Starting server" 17:33:11), dus 90 s is ruim.
+- **Niet voorgesteld:** `CARETAKER_COMFY_VRAM_*` — die gate draait alleen op proxied verbindingen en de proxy staat uit. Let op: `manager._request_comfyui_free()` leest `CARETAKER_COMFYUI_URL` of `services.comfyui_url` (default 8188), niet `CARETAKER_COMFY_URL`; bij 8188 klopt dat, maar verhuist Comfy ooit naar een interne poort, zet dan beide.
+- **Bewijs:** `systemd-analyze verify deploy/systemd/comfyui.service` → rc 0. De bestaande `deploy/systemd/caretaker-llamacpp.service` faalt op een verouderd pad (`/home/flip/caretaker-llamacpp/venv/bin/python` bestaat niet; het repo heet nu `caretaker`) — die is hier niet aangepast. Live baseline vóór de cutover: user-unit `enabled`+`active`, linger aan, één listener op 8188 (pid 1844937), `/queue` leeg, ComfyUI 0.47.0, cuda:0 = RTX 5060 Ti en cuda:1 = RTX 3060 (`/system_stats`). Geen tests of Ruff gedraaid: er is geen code gewijzigd (en het repo heeft geen patroon dat unit-bestanden test).
+- **Bekende grens (niet opgelost):** llama's `VramScheduler` (`vram.py`) en Comfy's eigen VRAM-gate (`comfy.py`: `_vram_min_free_mb()` / `_probe_free_vram_mb()`) delen geen lease; de analyse staat in de PR-body van deze wijziging.
+
 ## 2026-11-19 — Review infrastructure evidence correction (#24 / PR #25) — DSH caretaker-nov19 (openrouter/openai/gpt-6.1-sol)
 
 - **Scope / baseline:** documentation-only remediation in the isolated PR worktree; clean branch `docs/24-controller-quality-roadmap` at `5df09f67966bf36d30fb7b1c401adea48b71f8dc` and fresh GitHub main `89ad9ac67618bf531b69872a349ab55458354312` verified before editing. Only the review-infrastructure row in [PLAN.md](../PLAN.md) and this additive note are changed; existing history is preserved.
