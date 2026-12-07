@@ -892,6 +892,82 @@ async def test_concurrent_starts_cannot_both_spawn(clean_strata_env, monkeypatch
     assert process._launching is False
 
 
+async def test_stop_is_refused_while_a_launch_is_in_flight(clean_strata_env, monkeypatch):
+    """A stop during a suspended spawn would report success before anything runs."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    gate = asyncio.Event()
+    calls: list[tuple] = []
+
+    async def yielding_exec(*args, **kwargs):
+        calls.append(args)
+        await gate.wait()
+        return _FakeChild(pid=6200)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", yielding_exec)
+    process = StrataServerProcess()
+    launch = asyncio.create_task(process.start())
+    for _ in range(20):
+        await asyncio.sleep(0)
+        if calls:
+            break
+
+    with pytest.raises(StrataAlreadyRunningError, match="launch is in progress"):
+        await process.stop()
+
+    gate.set()
+    await launch
+    assert process._proc is not None and process._proc.pid == 6200
+
+
+async def test_start_is_refused_while_a_stop_is_in_flight(clean_strata_env, monkeypatch):
+    """A start during a drain must not install a handle the sweep would then clear."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    clean_strata_env.setenv("CARETAKER_STRATA_STOP_TIMEOUT", "5")
+    child = _StubbornChild()
+    recorder = _record_signals(monkeypatch, child, release_on=set())
+    calls, _ = _capture_spawn(clean_strata_env)
+
+    process = StrataServerProcess()
+    process._proc = child
+    stopping = asyncio.create_task(process.stop())
+    for _ in range(20):
+        await asyncio.sleep(0)
+        if process._stopping and recorder.signals:
+            break
+
+    with pytest.raises(StrataAlreadyRunningError, match="stop is in progress"):
+        await process.start()
+
+    child.release()                     # let the drain finish
+    await stopping
+
+    assert calls == [], "no spawn may happen while the stop holds the lifecycle"
+    assert process._proc is None
+    assert process._stopped is True
+
+
+async def test_a_second_stop_is_refused_while_the_first_drains(clean_strata_env, monkeypatch):
+    """One lifecycle operation at a time: a second stop cannot race the first."""
+    clean_strata_env.setenv("CARETAKER_STRATA_STOP_TIMEOUT", "5")
+    child = _StubbornChild()
+    recorder = _record_signals(monkeypatch, child, release_on=set())
+
+    process = StrataServerProcess()
+    process._proc = child
+    first = asyncio.create_task(process.stop())
+    for _ in range(20):
+        await asyncio.sleep(0)
+        if process._stopping and recorder.signals:
+            break
+
+    with pytest.raises(StrataAlreadyRunningError, match="stop is already in progress"):
+        await process.stop()
+
+    child.release()
+    await first
+    assert process._proc is None
+
+
 async def test_a_failed_restart_still_denies_readiness(
     clean_strata_env, tmp_path, monkeypatch
 ):
