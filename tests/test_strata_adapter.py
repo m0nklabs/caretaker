@@ -1201,6 +1201,45 @@ async def test_a_second_stop_is_refused_while_the_first_drains(clean_strata_env,
     assert process._proc is None
 
 
+async def test_a_probe_during_the_drain_is_never_ready(
+    clean_strata_env, tmp_path, monkeypatch
+):
+    """A draining engine is not one this adapter can vouch for.
+
+    The tracked child is still alive while ``stop()`` drains, so neither the
+    down state nor the exit check can see it, and the ready file still says both
+    states are ready. A consumer that asks during the drain must not be told
+    "ready" and take its idempotent fast path while the engine is seconds from
+    gone; after the stop it is down, so it stays not-ready.
+    """
+    ready = tmp_path / "strata.ready.json"
+    ready.write_text(json.dumps(READY_PAYLOAD), encoding="utf-8")
+    clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", str(ready))
+    clean_strata_env.setenv("CARETAKER_STRATA_STOP_TIMEOUT", "5")
+    child = _StubbornChild()
+    recorder = _record_signals(monkeypatch, child, release_on=set())
+
+    process = StrataServerProcess()
+    process._proc = child
+    # The mirror: the same file and the same live child are ready with no stop.
+    assert await process.health_ok() is True
+
+    stopping = asyncio.create_task(process.stop())
+    for _ in range(20):
+        await asyncio.sleep(0)
+        if process._stopping and recorder.signals:
+            break
+    assert process._stopping is True, "the drain must be in progress"
+    assert process._proc is not None and process._proc.returncode is None
+
+    assert await process.health_ok() is False, "a shutting-down engine is not ready"
+
+    child.release()                 # let the drain finish
+    await stopping
+
+    assert await process.health_ok() is False, "a stopped engine is not ready either"
+
+
 async def test_a_failed_restart_still_denies_readiness(
     clean_strata_env, tmp_path, monkeypatch
 ):
@@ -1346,6 +1385,28 @@ async def test_build_argv_rejects_a_stop_budget_start_would_refuse(clean_strata_
     with pytest.raises(StrataConfigError, match="CARETAKER_STRATA_STOP_TIMEOUT"):
         StrataServerProcess().build_argv()
     assert calls == []
+
+
+async def test_build_argv_rejects_an_unresolvable_ready_file(clean_strata_env):
+    """The preflight covers the ready-file path ``start()`` expands to unlink it.
+
+    ``expanduser`` raises for an unknown ``~user``, and ``start()`` hits that
+    while removing the previous instance's ready file — its *first* pre-spawn
+    step, but one that runs after a consumer already unloaded its own engine.
+    A dry run that accepts a launch ``start()`` refuses is not a preflight, so
+    the path must fail here, and neither entry point may spawn.
+    """
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", "~no-such-user-zz/ready.json")
+    calls, _ = _capture_spawn(clean_strata_env)
+
+    with pytest.raises(StrataConfigError, match="ready file"):
+        StrataServerProcess().build_argv()
+    assert calls == [], "a preflight never spawns"
+
+    with pytest.raises(StrataConfigError, match="ready file"):
+        await StrataServerProcess().start()
+    assert calls == [], "the launch path must refuse the same path before spawning"
 
 
 async def test_stop_discards_the_ready_file_it_owns(clean_strata_env, tmp_path, monkeypatch):

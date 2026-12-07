@@ -236,6 +236,48 @@ def _stop_timeout() -> float:
     return timeout
 
 
+def _resolve_ready_file(ready_file: str) -> Path:
+    """Resolve a configured ready-file path — the one place ``~`` expansion happens.
+
+    Every consumer of the path must resolve it identically: the readiness probe
+    (``_ready_from_file``), ``start()``'s stale-file removal and the launch
+    preflight. ``expanduser`` raises ``RuntimeError`` for an unknown ``~user``,
+    and that is a configuration error — ``start()`` cannot disown the file, so it
+    refuses to launch — never a probe miss. Centralising it is what keeps those
+    three from drifting into different notions of "the path".
+    """
+    try:
+        return Path(ready_file).expanduser()
+    except (OSError, RuntimeError) as exc:
+        raise StrataConfigError(
+            f"the Strata ready file {ready_file!r} is not a resolvable path ({exc})"
+        ) from exc
+
+
+def _validate_launch() -> _LaunchSpec:
+    """Resolve every launch input ``start()`` can reject before spawning, or raise.
+
+    Both ``build_argv()`` and ``start()`` call this first, and nothing else
+    validates a launch input: one entry point means a new check cannot be added
+    where only one of the two sees it. That matters because a consumer dry-runs
+    the launch *before* it unloads its own engine, so a refusal that first lands
+    inside ``start()`` arrives after the unload it was supposed to prevent.
+
+    Validation stays side-effect free — it resolves the ready-file path but never
+    unlinks it, because a dry run may not mutate the filesystem. The unlink itself
+    remains ``start()``'s authoritative gate.
+    """
+    spec = _launch_spec()
+    # A stop budget this adapter would reject: every stop() would raise on the bad
+    # value, so an engine launched under it is worse than no engine at all.
+    _stop_timeout()
+    # start() unlinks the previous instance's ready file before spawning, so a path
+    # it cannot resolve is a pre-spawn refusal — and must be refused here too.
+    if spec.ready_file:
+        _resolve_ready_file(spec.ready_file)
+    return spec
+
+
 def _base_url() -> str:
     """Resolve the Strata endpoint: explicit ``CARETAKER_STRATA_URL``, else host/port."""
     explicit = _env("CARETAKER_STRATA_URL")
@@ -262,10 +304,12 @@ def _ready_from_file(path: str) -> bool:
     probe, so it returns ``False`` and never raises.
     """
     try:
-        # ``expanduser`` raises RuntimeError for an unresolvable ``~user``, which is
-        # just another unreadable readiness source for a probe.
-        payload = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
-    except (OSError, RuntimeError, ValueError):
+        # A path that cannot be resolved (``~user`` for a missing user) is just
+        # another unreadable readiness source for a probe: ``_resolve_ready_file``
+        # raises ``StrataConfigError``, which is a ``ValueError``, and a probe
+        # returns ``False`` and never raises.
+        payload = json.loads(_resolve_ready_file(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
         return False
     if not isinstance(payload, dict):
         return False
@@ -318,19 +362,13 @@ class StrataServerProcess(ServerProcess):
     def build_argv(self) -> list[str]:
         """Return the argv ``start()`` would exec, or raise for anything ``start()``
         would reject before spawning."""
-        spec = _launch_spec()
-        # The same pre-spawn validation start() does: a dry run that accepts a launch
-        # start() refuses is not a preflight, and the refusal would land too late.
-        _stop_timeout()
-        return spec.argv()
+        return _validate_launch().argv()
 
     async def start(self) -> None:
         """Spawn ``strata serve`` in its own session; the argv comes from the env contract."""
-        spec = _launch_spec()
-        # Validate the stop budget before spawning: an engine this adapter could
-        # not stop (every stop() would raise on the bad value) is worse than no
-        # engine at all.
-        _stop_timeout()
+        # Every input this method could reject before spawning, validated first —
+        # and by the same function the dry run uses, so the two cannot diverge.
+        spec = _validate_launch()
         # Never overwrite a handle that may still own a running group — and do it
         # before the cleanup below, so a refused start leaves the running engine's
         # ready file alone.
@@ -373,7 +411,8 @@ class StrataServerProcess(ServerProcess):
         is live and cannot be imitated by a file a killed engine left behind. Never
         ``/health``, which Strata does not serve. ``url`` overrides the env-derived
         base, so a caller that injected its own endpoint (``Caretaker.server_url``)
-        stays authoritative.
+        stays authoritative. An engine this adapter is stopping or has stopped is
+        never ready, whatever file or listener still answers for it.
         """
         if self._engine_unusable():
             return False
@@ -400,12 +439,22 @@ class StrataServerProcess(ServerProcess):
             return False
 
     def _engine_unusable(self) -> bool:
-        """True when this adapter has no engine it can vouch for as ready."""
+        """True when this adapter has no engine it can vouch for as ready.
+
+        A draining engine belongs here: its tracked child is still alive and the
+        ready file still says ready, but the engine is on its way out, so vouching
+        for it would let a consumer's ``ensure`` take the idempotent fast path
+        against an engine that is seconds from gone.
+        """
         proc = self._proc
-        # Down state, or a tracked child that exited: a ready file or a buffered
-        # 200 left behind still says "ready", and that is the stale state a probe
-        # must not trust.
-        return self._engine_down or (proc is not None and proc.returncode is not None)
+        # Down state, a stop in progress, or a tracked child that exited: a ready
+        # file or a buffered 200 left behind still says "ready", and that is the
+        # stale state a probe must not trust.
+        return (
+            self._stopping
+            or self._engine_down
+            or (proc is not None and proc.returncode is not None)
+        )
 
     async def stop(self) -> None:
         """Drain the engine's process group, then sweep whatever outlived it.
@@ -531,8 +580,8 @@ class StrataServerProcess(ServerProcess):
         if not ready_file:
             return
         try:
-            Path(ready_file).expanduser().unlink(missing_ok=True)
-        except (OSError, RuntimeError) as exc:
+            _resolve_ready_file(ready_file).unlink(missing_ok=True)
+        except (OSError, StrataConfigError) as exc:
             if strict:
                 raise StrataConfigError(
                     f"cannot remove the stale Strata ready file {ready_file!r} ({exc}); "
