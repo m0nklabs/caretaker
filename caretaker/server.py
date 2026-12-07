@@ -29,7 +29,7 @@ from fastapi.responses import JSONResponse
 
 from . import comfy as _comfy
 from . import strata as _strata
-from .manager import (
+from .manager_llamacpp import (
     DEFAULT_WATCHDOG_INITIAL_BACKOFF,
     DEFAULT_WATCHDOG_INTERVAL,
     DEFAULT_WATCHDOG_MAX_BACKOFF,

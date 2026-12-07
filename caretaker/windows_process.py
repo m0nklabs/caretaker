@@ -26,7 +26,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from .manager import ServerProcess
+from .manager_llamacpp import ServerProcess
 from .paths import CURRENT_MODEL_ARGS_FILE, LLAMA_SERVER_BIN
 
 logger = logging.getLogger("caretaker.windows_process")

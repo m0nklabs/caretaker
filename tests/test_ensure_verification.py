@@ -34,7 +34,7 @@ from fastapi.testclient import TestClient
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from caretaker.manager import Caretaker, ModelLoadError, ModelMismatchError
+from caretaker.manager_llamacpp import Caretaker, ModelLoadError, ModelMismatchError
 from caretaker.server import app, init
 
 from test_phase_a import FakeServerProcess, _make_manager
@@ -52,7 +52,7 @@ def isolated_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Isolate the manager's deployment files + env to a per-test tmp dir."""
     monkeypatch.setenv("CARETAKER_LLAMA_SLOTS_DIR", "/usr/local/share/caretaker/fixture_slots")
     monkeypatch.setenv("CARETAKER_SERVER_URL", "http://127.0.0.1:11440")
-    import caretaker.manager as manager_mod
+    import caretaker.manager_llamacpp as manager_mod
 
     monkeypatch.setattr(manager_mod, "CURRENT_MODEL_ARGS_FILE", tmp_path / "current_model.args")
     monkeypatch.setattr(manager_mod, "CURRENT_MODEL_ENV_FILE", tmp_path / "current_model.env")
@@ -387,7 +387,7 @@ def test_verification_realpath_does_not_mask_true_mismatch(
 
 def test_model_paths_diverge_helper_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Direct contract of the path-normalization helper."""
-    from caretaker.manager import Caretaker as _C
+    from caretaker.manager_llamacpp import Caretaker as _C
 
     real = tmp_path / "m.gguf"
     real.write_bytes(b"x")
