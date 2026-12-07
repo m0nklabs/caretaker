@@ -3,7 +3,7 @@
 Caretaker is "one controller, many engines": it owns the lifecycle contract
 (start, stop, readiness, crash introspection) and nothing about how a
 particular engine launches. This module is the Strata side of that seam,
-sibling to the llama.cpp processes in :mod:`caretaker.manager` — it is not a
+sibling to the llama.cpp processes in :mod:`caretaker.manager_llamacpp` — it is not a
 consumer module: it adds no control endpoint, and ``caretaker.server`` keeps
 talking to ``ServerProcess`` only. The profile is a *start* parameter, because
 ``strata serve`` requires ``--profile CONFIG.json``: switching profiles is a
@@ -32,7 +32,7 @@ from pathlib import Path
 
 import httpx
 
-from .manager import DEFAULT_HEALTH_TIMEOUT, ServerProcess
+from .manager_llamacpp import DEFAULT_HEALTH_TIMEOUT, ServerProcess
 
 logger = logging.getLogger("caretaker.manager_strata")
 

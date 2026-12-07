@@ -34,7 +34,7 @@ from pathlib import Path
 import httpx
 import pytest
 from caretaker import manager_strata
-from caretaker.manager import DirectServerProcess, SystemdServerProcess
+from caretaker.manager_llamacpp import DirectServerProcess, SystemdServerProcess
 from caretaker.manager_strata import (
     StrataAlreadyRunningError,
     StrataConfigError,
