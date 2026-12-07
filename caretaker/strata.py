@@ -1,0 +1,462 @@
+"""On-demand Strata engine lifecycle — the engine surface for Strata.
+
+:mod:`caretaker.manager_strata` (PR #37) owns *how* a Strata engine is launched
+and stopped; this module owns *when*, exactly as :mod:`caretaker.tts` does for
+the TTS engine and :mod:`caretaker.comfy` for ComfyUI. ``caretaker.server``
+exposes the three routes below and never talks to the adapter directly.
+
+Contract:
+- ``POST /strata/ensure``  — idempotent: readiness-probe first, start when down,
+  refresh the idle timer. Raises :class:`StrataLifecycleError` (a typed code)
+  instead of reporting a start that did not reach readiness.
+- ``POST /strata/release`` — stop the engine, freeing its VRAM; idempotent.
+- ``GET  /strata/status``  — readiness, idle timer and pid.
+
+Exclusivity is unconditional, not a policy switch. Strata and ``llama-server``
+are both engines and cannot coexist on this GPU: measured, llama-server fails
+with a CUDA0 allocation error while Strata holds its ~11 GB. A cold start
+therefore unloads the caretaker's own llama-server first — always, with no env
+var that turns it off — and a *failed* unload aborts the start with a typed
+error, because a half-stopped llama-server racing Strata for the memory is worse
+than a refused start. ``unload()`` is idempotent, so a host that never loaded a
+model pays nothing for this.
+
+The idle watcher is the other half of the same problem: measured, no Strata
+setting hands VRAM back while idle, so a started engine keeps 11-15 GB until
+something stops it. ``init_async()`` (called from the FastAPI startup) arms a
+loop that releases the engine after ``CARETAKER_STRATA_IDLE_SECONDS`` without an
+ensure. It touches nothing while the engine is down: no timer armed, no probe
+and no adapter built.
+
+Configuration (env, read at call time, in the module's ``_env`` idiom). The
+launch contract itself — binary, profile, host, port, engine, ready file,
+parallel, stop timeout, extra args — belongs to :mod:`caretaker.manager_strata`
+and is deliberately not duplicated here:
+
+- ``CARETAKER_STRATA_IDLE_SECONDS``  idle budget before release (default 600;
+  ``0`` = never release)
+- ``CARETAKER_STRATA_WAKE_TIMEOUT``  cold-start readiness budget (default 120 s)
+
+Tests inject a process double by replacing the module-level
+``_process_factory``: the surface only ever calls ``start()``, ``stop()`` and
+``health_ok()``, plus ``build_argv()`` when the object offers it.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import math
+import os
+import time
+
+from .manager_strata import (
+    StrataAlreadyRunningError,
+    StrataConfigError,
+    StrataServerProcess,
+)
+
+logger = logging.getLogger("caretaker.strata")
+
+# Machine-readable reasons the control API reports at the top level of a 503
+# body (``{"error": code, "message": ...}``). They are distinct because the
+# repair differs: a config error needs an env fix, a wake timeout needs a
+# slower/failing engine investigated, and a refused/unload failure needs the
+# other engine looked at. The gateway branches on ``error``, not on prose.
+CODE_UNLOAD_FAILED = "strata_unload_failed"
+CODE_NOT_CONFIGURED = "strata_not_configured"
+CODE_START_CONFLICT = "strata_start_conflict"
+CODE_START_FAILED = "strata_start_failed"
+CODE_WAKE_TIMEOUT = "strata_wake_timeout"
+CODE_STOP_FAILED = "strata_stop_failed"
+
+DEFAULT_IDLE_SECONDS = 600.0
+DEFAULT_WAKE_TIMEOUT = 120.0
+
+# Readiness is polled, not awaited per-request: the adapter's probe is a ready
+# file read or one ``GET /v1/models``, so a 1 s cadence is cheap even on a cold
+# model load that takes a minute.
+READY_POLL_SECONDS = 1.0
+
+# The idle watcher ticks a tenth of its budget, clamped: a 5 s poll on a 600 s
+# budget is plenty, and a short budget must not be overshot by a fixed 30 s
+# poll. Disabled (``idle == 0``) ticks at the maximum — a cheap env read, no I/O.
+IDLE_WATCH_MIN_TICK = 0.01
+IDLE_WATCH_MAX_TICK = 5.0
+
+# Replaced by tests to inject the process double; the real default is the PR #37
+# adapter, which spawns ``strata serve`` from the env contract.
+_process_factory = StrataServerProcess
+
+_process: object | None = None
+_watcher_task: asyncio.Task | None = None
+_last_use_monotonic: float | None = None
+_manager_getter = None  # set by init(): lazy access to the Caretaker singleton
+
+# Serializes ensure and release. A release that waits for an in-flight start to
+# finish is honest ("stop it, then report the truth"); a release racing the
+# start would be answered by the adapter with a conflict instead.
+_lifecycle_lock = asyncio.Lock()
+
+
+class StrataLifecycleError(RuntimeError):
+    """A Strata lifecycle operation could not be completed.
+
+    ``code`` is the machine-readable reason the control API puts at the top
+    level of its 503 body. Typed, not a bare ``False``: the caller must be able
+    to tell "the engine is slow" from "your config is wrong" from "llama-server
+    would not step aside", and each of those needs a different repair.
+    """
+
+    def __init__(self, message: str, *, code: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def init(manager_getter) -> None:
+    """Inject the lazy manager accessor (``lambda: _manager()`` from server.py).
+
+    Without it a start cannot prove the host's llama-server is gone, and
+    :func:`ensure_strata` refuses to start rather than trust that it is.
+    """
+    global _manager_getter
+    _manager_getter = manager_getter
+
+
+def _env(name: str, default: str = "") -> str:
+    """Read an env var, treating whitespace-only as unset so ``default`` applies."""
+    return os.environ.get(name, "").strip() or default
+
+
+def _env_float(name: str, default: float) -> float:
+    """Read a float env var, rejecting non-numeric values instead of guessing."""
+    raw = _env(name)
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError as exc:
+        raise StrataConfigError(f"{name} must be a number, got {raw!r}") from exc
+
+
+def _idle_seconds() -> float:
+    """Resolve the idle budget (``0`` = never release)."""
+    value = _env_float("CARETAKER_STRATA_IDLE_SECONDS", DEFAULT_IDLE_SECONDS)
+    if not math.isfinite(value) or value < 0:
+        # ``inf`` would never trigger and ``nan`` compares False against
+        # everything, so both slip past a plain ``<= 0`` test.
+        raise StrataConfigError(
+            f"CARETAKER_STRATA_IDLE_SECONDS must be finite and >= 0, got {value}"
+        )
+    return value
+
+
+def _wake_timeout() -> float:
+    """Resolve the cold-start readiness budget."""
+    value = _env_float("CARETAKER_STRATA_WAKE_TIMEOUT", DEFAULT_WAKE_TIMEOUT)
+    if not math.isfinite(value) or value <= 0:
+        # A zero/negative budget would stop a start that never had a chance.
+        raise StrataConfigError(
+            f"CARETAKER_STRATA_WAKE_TIMEOUT must be finite and positive, got {value}"
+        )
+    return value
+
+
+def _watch_interval(idle_seconds: float) -> float:
+    """Return the watcher's sleep, tied to the idle budget."""
+    if idle_seconds <= 0:
+        return IDLE_WATCH_MAX_TICK
+    return min(IDLE_WATCH_MAX_TICK, max(IDLE_WATCH_MIN_TICK, idle_seconds / 10.0))
+
+
+def _new_process():
+    """Build (once) and return the process object the surface drives."""
+    global _process
+    if _process is None:
+        _process = _process_factory()
+    return _process
+
+
+def _process_or_new():
+    """Return the current process object, building one on first use."""
+    return _process if _process is not None else _new_process()
+
+
+def _pid_of(proc) -> int | None:
+    """Return the engine's pid when the process object exposes one.
+
+    ``StrataServerProcess`` keeps its child handle private and offers no public
+    ``pid``, so this reports ``None`` in production until that adapter exposes
+    one; a double (or a future adapter) carrying ``pid`` surfaces it unchanged.
+    Inventing a value from caretaker's own process would be a lie.
+    """
+    pid = getattr(proc, "pid", None)
+    return pid if isinstance(pid, int) else None
+
+
+def _mark_used() -> None:
+    global _last_use_monotonic
+    _last_use_monotonic = time.monotonic()
+
+
+def _snapshot(*, up: bool) -> dict:
+    """Describe the surface: readiness, idle budget/timer, pid, configuration.
+
+    An unusable idle budget is *reported*, not raised: ``/strata/status`` is the
+    route an operator uses to find out why the engine never releases, so a 503
+    caused by the very knob under investigation would hide the answer. The
+    watcher logs the same reason on every tick it skips.
+    """
+    try:
+        idle_seconds: float | None = _idle_seconds()
+        idle_error: str | None = None
+    except StrataConfigError as exc:
+        idle_seconds, idle_error = None, str(exc)
+    last = _last_use_monotonic
+    return {
+        "engine": "strata",
+        "up": bool(up),
+        "pid": _pid_of(_process),
+        # Cold start needs a profile (the adapter refuses without one); the
+        # status says so up front instead of leaving the operator to discover
+        # it through a 503 on ensure.
+        "configured": bool(_env("CARETAKER_STRATA_PROFILE")),
+        "idle_seconds": idle_seconds,
+        "idle_error": idle_error,
+        "idle_for_seconds": (
+            round(time.monotonic() - last, 1) if last is not None else None
+        ),
+        "last_use_epoch": (
+            round(time.time() - (time.monotonic() - last), 1) if last is not None else None
+        ),
+    }
+
+
+def _preflight_launch(proc) -> None:
+    """Reject an unusable launch spec BEFORE llama-server is unloaded.
+
+    ``StrataServerProcess.build_argv()`` is the adapter's own dry run: it raises
+    ``StrataConfigError`` for a missing profile or an unusable value without
+    spawning anything. Asking it first keeps the exclusivity rule from costing
+    this host its chat engine for a start that was never going to happen. A
+    double without ``build_argv`` simply has nothing to pre-flight.
+    """
+    builder = getattr(proc, "build_argv", None)
+    if builder is not None:
+        builder()
+
+
+async def _unload_llama() -> None:
+    """Unload the caretaker's llama-server — unconditionally, before any start.
+
+    Not a policy switch: there is no env var that turns this off, because the
+    overlap does not work (measured CUDA0 allocation failure in llama-server
+    while Strata holds ~11 GB), and a switch would only offer a way to make a
+    working host fail differently. ``unload()`` is idempotent, so the no-model
+    case is free.
+    """
+    getter = _manager_getter
+    if getter is None:
+        raise StrataLifecycleError(
+            "cannot unload llama-server: no manager accessor was injected "
+            "(strata.init), so a second engine cannot be ruled out — refusing to start",
+            code=CODE_UNLOAD_FAILED,
+        )
+    try:
+        await getter().unload()
+    except Exception as exc:  # any failure means the engine may still be running
+        raise StrataLifecycleError(
+            f"llama-server did not unload ({exc}) — refusing to start Strata next to it",
+            code=CODE_UNLOAD_FAILED,
+        ) from exc
+
+
+async def _wait_until_ready(proc, timeout_s: float) -> bool:
+    """Poll the adapter's readiness probe until it says ready or the budget runs out."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        if await proc.health_ok():
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        await asyncio.sleep(min(READY_POLL_SECONDS, remaining))
+
+
+async def _abandon_start(proc) -> BaseException | None:
+    """Stop an engine that never became ready; return the stop error, if any.
+
+    A half-started engine holding VRAM is worse than a refused start, so this
+    attempts the stop unconditionally. A failing stop is reported to the caller
+    instead of being swallowed: "we tried" is not "it is gone".
+    """
+    try:
+        await proc.stop()
+    except Exception as exc:  # noqa: BLE001 — reported to the caller, not hidden
+        logger.error("strata: stopping the unready engine failed: %r", exc)
+        return exc
+    return None
+
+
+async def ensure_strata() -> dict:
+    """Start the Strata engine on demand and refresh the idle timer.
+
+    Idempotent: a ready engine (ours, adopted after a caretaker restart, or
+    started by hand) is taken as-is. A cold start unloads llama-server first
+    (see the module docstring), spawns through the adapter, and returns only
+    once the adapter reports readiness. Raises :class:`StrataLifecycleError`
+    with a typed code when any of that cannot be completed; a start that misses
+    its wake budget is stopped again before the error is raised.
+    """
+    async with _lifecycle_lock:
+        return await _ensure_locked()
+
+
+async def _ensure_locked() -> dict:
+    proc = _process_or_new()
+    if await proc.health_ok():
+        # The health probe is the contract, not the pid: this may be our child,
+        # an engine started elsewhere, or one adopted after a caretaker restart.
+        _mark_used()
+        return {**_snapshot(up=True), "ok": True, "already_running": True}
+
+    # Validate everything that can be validated before the unload: a start that
+    # was never going to happen must not cost this host its chat engine. An
+    # invalid idle budget is *not* checked here — it is not used by a start, and
+    # failing a healthy ensure over an unused knob would be needless.
+    try:
+        wake_timeout = _wake_timeout()
+        _preflight_launch(proc)
+    except StrataConfigError as exc:
+        raise StrataLifecycleError(str(exc), code=CODE_NOT_CONFIGURED) from exc
+
+    await _unload_llama()
+
+    try:
+        await proc.start()
+    except StrataConfigError as exc:
+        # The adapter validates the launch spec before spawning, so nothing was
+        # left behind by this failure.
+        raise StrataLifecycleError(str(exc), code=CODE_NOT_CONFIGURED) from exc
+    except StrataAlreadyRunningError as exc:
+        raise StrataLifecycleError(str(exc), code=CODE_START_CONFLICT) from exc
+    except OSError as exc:
+        raise StrataLifecycleError(f"spawn failed: {exc}", code=CODE_START_FAILED) from exc
+
+    if not await _wait_until_ready(proc, wake_timeout):
+        stop_error = await _abandon_start(proc)
+        message = f"strata did not become ready within {wake_timeout:g}s"
+        if stop_error is not None:
+            message += (
+                f"; stopping it also failed ({stop_error}) — it may still hold VRAM"
+            )
+        raise StrataLifecycleError(message, code=CODE_WAKE_TIMEOUT)
+
+    _mark_used()
+    return {**_snapshot(up=True), "ok": True, "already_running": False}
+
+
+async def release_strata() -> dict:
+    """Stop the Strata engine (freeing its VRAM); idempotent and lock-serialized.
+
+    Waits for an in-flight ensure instead of racing it: stopping an engine that
+    is still being launched is answered by the adapter with a conflict, and a
+    conflict tells the caller nothing about the engine. ``stop()`` drains the
+    process group within the adapter's own budget.
+    """
+    async with _lifecycle_lock:
+        proc = _process_or_new()
+        try:
+            await proc.stop()
+        except StrataConfigError as exc:
+            # The adapter resolves its stop budget here; an unusable one is a
+            # configuration error, not a stop that ran and failed.
+            raise StrataLifecycleError(str(exc), code=CODE_NOT_CONFIGURED) from exc
+        except Exception as exc:
+            # Anything else -- a conflicting launch, a group that survived
+            # SIGKILL, an unexpected error -- is "the engine did not stop". Any
+            # of them must reach the caller as a typed 503 body instead of a
+            # generic 500 that carries no code to branch on.
+            raise StrataLifecycleError(
+                f"strata did not stop: {exc}", code=CODE_STOP_FAILED
+            ) from exc
+        # Report what is actually true: a stop() on an engine this caretaker did
+        # not spawn is a no-op, and the probe says whether it survived.
+        return {"ok": True, **_snapshot(up=await proc.health_ok())}
+
+
+async def status_strata() -> dict:
+    """Report readiness, the idle timer and the pid of the Strata engine.
+
+    Readiness is the adapter's own verdict — the ready file's ``api_state`` and
+    ``model_state``, or ``GET /v1/models``; Strata serves no ``/health``, so
+    "up" *is* "ready". The probe also finds an engine this caretaker did not
+    spawn (adopted after a restart), which bare bookkeeping would report as down.
+    """
+    proc = _process_or_new()
+    return _snapshot(up=await proc.health_ok())
+
+
+async def init_async() -> None:
+    """Start the idle watcher (called from the FastAPI startup event)."""
+    global _watcher_task
+    if _watcher_task is not None and not _watcher_task.done():
+        return
+    _watcher_task = asyncio.create_task(_idle_watcher_loop(), name="strata-idle-watcher")
+    logger.info(
+        "Strata lifecycle armed (idle %ss, wake timeout %ss)",
+        _env("CARETAKER_STRATA_IDLE_SECONDS", str(DEFAULT_IDLE_SECONDS)),
+        _env("CARETAKER_STRATA_WAKE_TIMEOUT", str(DEFAULT_WAKE_TIMEOUT)),
+    )
+
+
+async def shutdown_async() -> None:
+    """Cancel the idle watcher (called from the FastAPI shutdown).
+
+    The engine is deliberately not stopped here: a caretaker restart must not
+    kill a warm engine mid-load, and the next caretaker adopts a running engine
+    through the readiness probe. Left running, it is exactly what the idle
+    watcher exists for.
+    """
+    global _watcher_task
+    task, _watcher_task = _watcher_task, None
+    if task is None:
+        return
+    task.cancel()
+    try:
+        await task
+    except (asyncio.CancelledError, Exception):  # Shutdown is best-effort.
+        logger.debug("Strata idle watcher stopped during shutdown", exc_info=True)
+
+
+async def _idle_watcher_loop() -> None:
+    """Release the engine after ``CARETAKER_STRATA_IDLE_SECONDS`` without an ensure.
+
+    Nothing here may touch the GPU while the engine is down: an engine that was
+    never ensured has no timer (``_last_use_monotonic`` is ``None``) and no
+    adapter is built from the watcher, so a host that never runs Strata keeps
+    its VRAM untouched. ``0`` disables the release everywhere.
+    """
+    while True:
+        interval = IDLE_WATCH_MAX_TICK
+        try:
+            idle_seconds = _idle_seconds()
+            interval = _watch_interval(idle_seconds)
+            if (
+                idle_seconds > 0
+                and _process is not None
+                and _last_use_monotonic is not None
+                and (time.monotonic() - _last_use_monotonic) > idle_seconds
+                and await _process.health_ok()
+            ):
+                logger.info(
+                    "Strata engine idle for %.0fs (budget %gs) — releasing",
+                    time.monotonic() - _last_use_monotonic,
+                    idle_seconds,
+                )
+                await release_strata()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — the watcher must never die
+            logger.warning("strata idle watcher error: %r", exc)
+        await asyncio.sleep(interval)
