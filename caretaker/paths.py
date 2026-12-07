@@ -41,6 +41,14 @@ CURRENT_MODEL_SIG_FILE = CONFIG_DIR / "current_model.sig"
 # host so context continuity is preserved during the transition. Use the
 # :func:`llama_slots_dir` call-time helper (not this constant) when a value
 # that honors late env overrides is needed (e.g. under tests).
+#
+# The DIRECTORY is created by ``scripts/start_llama.sh``, not here. That
+# launcher is the one process that must guarantee the path exists before
+# llama-server parses ``--slot-save-path``: it applies the same env precedence
+# as this module and also covers starts that do not come from ``/ensure``
+# (systemd ExecStart, a manual run). Do not add a second, Python-side creation
+# path — two creators is how the resolved path and the created path drift
+# apart (issue #30).
 LLAMA_SLOTS_DIR = _expand_path(
     os.getenv(
         "CARETAKER_LLAMA_SLOTS_DIR",
