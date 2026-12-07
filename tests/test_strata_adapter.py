@@ -126,6 +126,20 @@ class _StubbornChild(_FakeChild):
         return self.returncode
 
 
+class _GatedTransport(httpx.AsyncBaseTransport):
+    """Holds the probe open until the test releases it, so a stop can overtake it."""
+
+    def __init__(self, gate: asyncio.Event, response: httpx.Response) -> None:
+        self.gate = gate
+        self.response = response
+        self.requests: list[str] = []
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(str(request.url))
+        await self.gate.wait()
+        return self.response
+
+
 def _deny_unlink(monkeypatch):
     """Simulate an unwritable parent directory: the file stays readable, unlink fails.
 
@@ -615,6 +629,50 @@ async def test_a_tracked_child_that_exited_is_not_ready_on_the_http_path(clean_s
 
     assert await process.health_ok() is False
     assert probes == []
+
+
+async def test_a_probe_overtaken_by_a_stop_is_not_ready(clean_strata_env, monkeypatch):
+    """A 200 that arrives after the engine is gone must not report it as ready."""
+    gate = asyncio.Event()
+    transport = _GatedTransport(gate, httpx.Response(200, json={"object": "list"}))
+    monkeypatch.setattr(
+        manager_strata.httpx,
+        "AsyncClient",
+        lambda **kwargs: _REAL_ASYNC_CLIENT(transport=transport, **kwargs),
+    )
+    child = _StubbornChild()
+    _record_signals(monkeypatch, child, release_on={signal.SIGTERM})
+
+    process = StrataServerProcess()
+    process._proc = child
+    probe = asyncio.create_task(process.health_ok())
+    for _ in range(20):
+        await asyncio.sleep(0)
+        if transport.requests:
+            break
+
+    await process.stop()             # completes while the probe is in flight
+    gate.set()
+
+    assert await probe is False, "the response describes an engine that is gone"
+
+
+async def test_ready_file_path_that_cannot_be_expanded_is_not_ready(clean_strata_env):
+    """``~missing-user/...`` raises RuntimeError from expanduser; a probe must not."""
+    clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", "~no-such-user-zz/ready.json")
+
+    assert await StrataServerProcess().health_ok() is False
+
+
+async def test_an_unexpandable_ready_file_path_blocks_the_start(clean_strata_env):
+    """The same unresolvable path must fail the strict cleanup, not silently pass."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", "~no-such-user-zz/ready.json")
+    calls, _ = _capture_spawn(clean_strata_env)
+
+    with pytest.raises(StrataConfigError, match="ready file"):
+        await StrataServerProcess().start()
+    assert calls == []
 
 
 async def test_ipv6_host_still_produces_a_valid_probe_url(clean_strata_env):

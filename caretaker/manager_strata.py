@@ -236,8 +236,10 @@ def _ready_from_file(path: str) -> bool:
     probe, so it returns ``False`` and never raises.
     """
     try:
+        # ``expanduser`` raises RuntimeError for an unresolvable ``~user``, which is
+        # just another unreadable readiness source for a probe.
         payload = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, RuntimeError, ValueError):
         return False
     if not isinstance(payload, dict):
         return False
@@ -334,12 +336,7 @@ class StrataServerProcess(ServerProcess):
         ``url`` overrides the env-derived base, so a caller that injected its
         own endpoint (``Caretaker.server_url``) stays authoritative.
         """
-        proc = self._proc
-        if self._engine_down or (proc is not None and proc.returncode is not None):
-            # Either this adapter has no live engine (it stopped one, or a launch
-            # failed), or the child it tracks has exited: a ready file left behind
-            # still says "ready", and that is exactly the stale state a probe must
-            # not trust.
+        if self._engine_unusable():
             return False
         ready_file = _env("CARETAKER_STRATA_READY_FILE")
         if ready_file:
@@ -347,9 +344,22 @@ class StrataServerProcess(ServerProcess):
         try:
             async with httpx.AsyncClient(timeout=DEFAULT_HEALTH_TIMEOUT) as client:
                 resp = await client.get(f"{url.rstrip('/') if url else _base_url()}{READY_PATH}")
+            # The request is an await: a stop (or a failed restart) can complete
+            # while it is in flight, and then this 200 describes an engine that no
+            # longer exists. Re-check before believing a buffered response.
+            if self._engine_unusable():
+                return False
             return resp.status_code == 200
         except Exception:  # noqa: BLE001 - unreachable/!200 is "not ready", not an error
             return False
+
+    def _engine_unusable(self) -> bool:
+        """True when this adapter has no engine it can vouch for as ready."""
+        proc = self._proc
+        # Down state, or a tracked child that exited: a ready file or a buffered
+        # 200 left behind still says "ready", and that is the stale state a probe
+        # must not trust.
+        return self._engine_down or (proc is not None and proc.returncode is not None)
 
     async def stop(self) -> None:
         """Drain the engine's process group, then sweep whatever outlived it.
@@ -475,7 +485,7 @@ class StrataServerProcess(ServerProcess):
             return
         try:
             Path(ready_file).expanduser().unlink(missing_ok=True)
-        except OSError as exc:
+        except (OSError, RuntimeError) as exc:
             if strict:
                 raise StrataConfigError(
                     f"cannot remove the stale Strata ready file {ready_file!r} ({exc}); "
