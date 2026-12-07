@@ -24,7 +24,7 @@ The repository name reflects its llama.cpp origin; it does not limit the planned
 
 | Area | Observed implementation / evidence | Boundary and next evidence |
 |---|---|---|
-| llama.cpp lifecycle | [manager](caretaker/manager.py), [API](caretaker/server.py), [lifecycle race tests](tests/test_lifecycle_concurrency.py): ensure/unload, drift/config hot reload, verified model identity, lock + generation guard, crash recovery | Model-specific implementation, not a generalized desired/observed service controller |
+| llama.cpp lifecycle | [manager](caretaker/manager_llamacpp.py), [API](caretaker/server.py), [lifecycle race tests](tests/test_lifecycle_concurrency.py): ensure/unload, drift/config hot reload, verified model identity, lock + generation guard, crash recovery | Model-specific implementation, not a generalized desired/observed service controller |
 | Other workloads | [Comfy](caretaker/comfy.py), [TTS](caretaker/tts.py), [STT](caretaker/stt.py) and authenticated adapter routes in the API | Existing workload-specific adapters, commands, timers and VRAM coordination; not a generic plugin or dependency graph |
 | Death reporting | Manager `last_death`, UUID `event_id`, `backend_alive`, text-evidenced OOM and `crash_details` | Daemon-known state, not a fresh liveness probe or durable event ledger; R6 extends correlation, redaction and restart-safe deduplication |
 | Portable checks | [Python CI](.github/workflows/python-ci.yml): self-hosted Linux, Python 3.12/3.14, isolated dev install, pip check, Ruff, compilation, guarded pytest | Unit/contract portability is not native OS, real process-tree, accelerator or installed-service certification |
@@ -303,7 +303,7 @@ Repo is empty; this phase happens after local `git init` (operator/lead). Delive
 - **Minimal empty-package layout** (stubs, not logic):
   - `caretaker/__main__.py` — uvicorn entrypoint (binds `127.0.0.1:11441`, LAN bind in E).
   - `caretaker/config.py` — reads `models.local.settings.yaml` (shared settings source).
-  - `caretaker/manager.py` — subprocess wrapper (spawn/stop/health) — fill in Phase A.
+  - `caretaker/manager_llamacpp.py` — subprocess wrapper (spawn/stop/health) — fill in Phase A.
   - `caretaker/server.py` — FastAPI app with the 3 endpoints.
 - **`deploy/systemd/caretaker-llamacpp.service`** (Linux template) + a note on Windows
   (NSSM service, §6).
@@ -363,7 +363,7 @@ and reload before serving.
 - **Contract:** `POST /ensure {model}` must re-run drift detection (as `switch_model`
   does) — if not drifted, no-op; if drifted, reload. This is what makes `/ensure` a
   correct, idempotent repair primitive for the gateway.
-- Move `_config_drifted` logic into `caretaker/manager.py`; keep a `--check-drift` mode so
+- Move `_config_drifted` logic into `caretaker/manager_llamacpp.py`; keep a `--check-drift` mode so
   `/status` can report "needs reload" for discovery.
 
 **Tests:** drift triggers on args change / vision toggle / context hint change; no-op when

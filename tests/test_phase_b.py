@@ -30,7 +30,7 @@ from fastapi.testclient import TestClient
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from caretaker.manager import Caretaker
+from caretaker.manager_llamacpp import Caretaker
 from caretaker.server import app, init
 
 from test_phase_a import (
@@ -55,7 +55,7 @@ def isolated_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """
     monkeypatch.setenv("CARETAKER_LLAMA_SLOTS_DIR", SLOTS)
     monkeypatch.setenv("CARETAKER_SERVER_URL", "http://127.0.0.1:11440")
-    import caretaker.manager as manager_mod
+    import caretaker.manager_llamacpp as manager_mod
 
     monkeypatch.setattr(manager_mod, "CURRENT_MODEL_ARGS_FILE", tmp_path / "current_model.args")
     monkeypatch.setattr(manager_mod, "CURRENT_MODEL_ENV_FILE", tmp_path / "current_model.env")
@@ -367,7 +367,7 @@ def test_health_detects_vision_default_config_change(
     signature differs (vision flag True), so needs_reload must be True."""
     import json
 
-    from caretaker.manager import Caretaker
+    from caretaker.manager_llamacpp import Caretaker
     from tests.test_phase_a import FakeServerProcess
 
     mmproj = tmp_path / "mmproj.gguf"
@@ -385,7 +385,7 @@ def test_health_detects_vision_default_config_change(
     )
     # Seed a persisted signature for a text-mode load (what switch_model writes
     # after loading with enable_vision resolved to False for vision-less config):
-    import caretaker.manager as manager_mod
+    import caretaker.manager_llamacpp as manager_mod
 
     text_sig = mgr._compute_launch_signature("X", enable_vision=False)
     assert text_sig is not None

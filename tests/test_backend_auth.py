@@ -2,7 +2,7 @@
 
 import httpx
 import pytest
-from caretaker.manager import Caretaker, ServerProcess
+from caretaker.manager_llamacpp import Caretaker, ServerProcess
 
 from test_phase_a import FakeServerProcess, _make_manager
 

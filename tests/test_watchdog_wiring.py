@@ -11,7 +11,7 @@ from __future__ import annotations
 import pytest
 from caretaker import server as server_mod
 from caretaker.config import ModelsConfigError
-from caretaker.manager import (
+from caretaker.manager_llamacpp import (
     DEFAULT_WATCHDOG_INITIAL_BACKOFF,
     DEFAULT_WATCHDOG_INTERVAL,
     DEFAULT_WATCHDOG_MAX_BACKOFF,
