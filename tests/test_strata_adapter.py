@@ -1247,26 +1247,82 @@ async def test_stop_is_refused_while_a_launch_is_in_flight(clean_strata_env, mon
     assert process._proc is not None and process._proc.pid == 6200
 
 
-async def test_a_cancelled_launch_leaves_the_adapter_down_and_startable(
+async def test_a_cancelled_launch_retains_a_child_it_already_spawned(
     clean_strata_env, monkeypatch
 ):
-    """The launch reserves its state before the spawn awaits, so a cancel cannot
-    leave a stale "ready" or a half-claimed adapter behind.
+    """A cancellation must not lose a child that already exists.
 
-    ``asyncio`` kills a child whose ``create_subprocess_exec`` is cancelled, so
-    there is nothing to reap here — but no handle may be installed and the
-    adapter must stay down until a later spawn actually lands.
+    ``create_subprocess_exec`` is shielded: asyncio's own cancellation cleanup
+    SIGKILLs the direct child only, so a supervisor that had already forked
+    workers would leave them in a group no handle can reach. The spawn is
+    awaited to its result, the handle is adopted (the engine stays down — this
+    start never returned), a second start is refused while the group is tracked
+    and ``stop()`` can still sweep it.
+
+    The fake creates its child before the cancellation and returns it only
+    afterwards, so the whole window the shield exists for is exercised; the old
+    fake suspended before creating anything and could not see this.
     """
     clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
     gate = asyncio.Event()
+    child = _FakeChild(pid=6300)
     calls: list[tuple] = []
 
-    async def yielding_exec(*args, **kwargs):
-        calls.append(args)
+    async def spawning_exec(*args, **kwargs):
+        calls.append(args)             # the child exists from this point on
         await gate.wait()
-        return _FakeChild(pid=6300)
+        return child
 
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", yielding_exec)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawning_exec)
+    recorder = _record_signals(monkeypatch, child, release_on={signal.SIGTERM})
+
+    process = StrataServerProcess()
+    launch = asyncio.create_task(process.start())
+    for _ in range(20):
+        await asyncio.sleep(0)
+        if calls:
+            break
+    assert calls, "the spawn must be in flight before the cancellation"
+
+    launch.cancel()
+    await asyncio.sleep(0)             # deliver the cancellation, not the result
+    launch.cancel()                    # a second cancel must keep the handle too
+    await asyncio.sleep(0)
+    gate.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await launch
+
+    assert process._launching is False, "the reservation is released, not stuck"
+    assert process._proc is child, "a spawned child must never become untracked"
+    assert process._engine_down is True, "a cancelled start vouches for nothing"
+    assert await process.health_ok() is False, "a cancelled launch is never ready"
+    with pytest.raises(StrataAlreadyRunningError, match="still tracked"):
+        await process.start()
+
+    await process.stop()               # the retained handle is what allows this
+    assert process._proc is None
+    assert process._engine_down is True
+    assert [sig for _, sig, _ in recorder.signals] == [signal.SIGTERM]
+
+
+async def test_a_cancelled_launch_without_a_child_stays_startable(
+    clean_strata_env, monkeypatch
+):
+    """When the spawn produced no child there is nothing to adopt, and nothing leaks."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    gate = asyncio.Event()
+    calls: list[tuple] = []
+    child = _FakeChild(pid=6301)
+
+    async def failing_then_ok_exec(*args, **kwargs):
+        calls.append(args)
+        if len(calls) == 1:
+            await gate.wait()
+            raise OSError("exec failed")
+        return child
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", failing_then_ok_exec)
     process = StrataServerProcess()
     launch = asyncio.create_task(process.start())
     for _ in range(20):
@@ -1276,18 +1332,32 @@ async def test_a_cancelled_launch_leaves_the_adapter_down_and_startable(
     assert calls, "the launch must be suspended in the spawn"
 
     launch.cancel()
+    await asyncio.sleep(0)
+    gate.set()
+
     with pytest.raises(asyncio.CancelledError):
         await launch
 
     assert process._launching is False, "the reservation is released, not stuck"
-    assert process._proc is None, "a cancelled spawn installs no handle"
+    assert process._proc is None, "no child was produced, so no handle is adopted"
     assert process._engine_down is True
     assert await process.health_ok() is False, "a cancelled launch is never ready"
 
-    gate.set()
-    await process.start()
-    assert process._proc is not None and process._proc.pid == 6300
+    await process.start()              # the next launch is not blocked by this one
+    assert process._proc is child
     assert process._engine_down is False, "only a landed spawn clears the down state"
+
+
+async def test_the_spawn_settler_does_not_spin_on_a_cancelled_spawn(clean_strata_env):
+    """Loop teardown cancels the spawn task itself; re-awaiting it would spin forever."""
+    async def never_finishes() -> None:
+        await asyncio.sleep(3600)
+
+    spawn = asyncio.create_task(never_finishes())
+    spawn.cancel()
+    await asyncio.sleep(0)
+
+    assert await StrataServerProcess._spawned_handle(spawn) is None
 
 
 async def test_start_is_refused_while_a_stop_is_in_flight(clean_strata_env, monkeypatch):
