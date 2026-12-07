@@ -255,6 +255,10 @@ class StrataServerProcess(ServerProcess):
 
     def __init__(self) -> None:
         self._proc: asyncio.subprocess.Process | None = None
+        # Set once this adapter has stopped the engine it launched. Without it,
+        # clearing _proc would erase the only record that the engine is gone, and
+        # a ready file we could not delete would keep reporting it as ready.
+        self._stopped = False
 
     def build_argv(self) -> list[str]:
         """Return the argv ``start()`` would exec, or raise :class:`StrataConfigError`."""
@@ -279,6 +283,7 @@ class StrataServerProcess(ServerProcess):
             stderr=asyncio.subprocess.DEVNULL,
             start_new_session=True,
         )
+        self._stopped = False
         logger.info("strata: started pid %s (%s)", self._proc.pid, argv[0])
 
     async def health_ok(self, url: str | None = None) -> bool:
@@ -295,10 +300,10 @@ class StrataServerProcess(ServerProcess):
         own endpoint (``Caretaker.server_url``) stays authoritative.
         """
         proc = self._proc
-        if proc is not None and proc.returncode is not None:
-            # The child we track has exited: a ready file it left behind still
-            # says "ready", and that is exactly the stale state a probe must not
-            # trust (a crashed or SIGKILLed engine is not ready).
+        if self._stopped or (proc is not None and proc.returncode is not None):
+            # Either this adapter stopped the engine, or the child it tracks has
+            # exited: a ready file left behind still says "ready", and that is
+            # exactly the stale state a probe must not trust.
             return False
         ready_file = _env("CARETAKER_STRATA_READY_FILE")
         if ready_file:
@@ -358,6 +363,7 @@ class StrataServerProcess(ServerProcess):
         await self._sweep_group(proc, deadline)
         self._clear_ready_file(_env("CARETAKER_STRATA_READY_FILE") or None, strict=False)
         self._proc = None
+        self._stopped = True
 
     async def _sweep_group(self, proc: asyncio.subprocess.Process, deadline: float) -> None:
         """Terminate what the leader left behind, within what is left of the budget."""

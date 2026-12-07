@@ -29,6 +29,7 @@ import os
 import signal
 import time
 from contextlib import contextmanager
+from pathlib import Path
 
 import httpx
 import pytest
@@ -119,6 +120,19 @@ class _StubbornChild(_FakeChild):
     async def wait(self) -> int | None:
         await self._released.wait()
         return self.returncode
+
+
+def _deny_unlink(monkeypatch):
+    """Simulate an unwritable parent directory: the file stays readable, unlink fails.
+
+    A chmod would be bypassed when the suite runs as root, and a directory in
+    place of the file would stop it being readable JSON — this reproduces the
+    shape the readiness hole needs: readable stale states, refused removal.
+    """
+    def unlink(self, *args, **kwargs):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(Path, "unlink", unlink)
 
 
 @contextmanager
@@ -801,17 +815,16 @@ async def test_start_discards_a_previous_instances_ready_file(clean_strata_env, 
     assert probes == []
 
 
-async def test_start_refuses_when_stale_readiness_cannot_be_removed(clean_strata_env, tmp_path):
-    """An undeletable ready file must block the start, not be inherited.
-
-    A directory is used instead of a mode bit: ``unlink`` fails on it for root
-    too, so the test does not depend on the runner's privileges.
-    """
+async def test_start_refuses_when_stale_readiness_cannot_be_removed(
+    clean_strata_env, tmp_path, monkeypatch
+):
+    """A stale ready file that cannot be removed must block the start, not be inherited."""
     ready = tmp_path / "strata.ready.json"
-    ready.mkdir()
+    ready.write_text(json.dumps(READY_PAYLOAD), encoding="utf-8")
     clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", str(ready))
     clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
     calls, _ = _capture_spawn(clean_strata_env)
+    _deny_unlink(monkeypatch)
 
     with pytest.raises(StrataConfigError, match="ready file"):
         await StrataServerProcess().start()
@@ -819,13 +832,20 @@ async def test_start_refuses_when_stale_readiness_cannot_be_removed(clean_strata
     assert calls == [], "an engine must not start while stale readiness survives it"
 
 
-async def test_stop_still_completes_when_cleanup_fails(clean_strata_env, tmp_path, monkeypatch):
-    """A failed cleanup after a real stop is a warning; the start path is the gate."""
+async def test_stop_survives_a_denied_cleanup_and_still_denies_readiness(
+    clean_strata_env, tmp_path, monkeypatch
+):
+    """A stop must not fail on cleanup, but the stale file must not resurrect readiness.
+
+    The file stays readable JSON with both states "ready"; clearing ``_proc``
+    without recording the stop would leave the probe reading it as ready.
+    """
     ready = tmp_path / "strata.ready.json"
-    ready.mkdir()
+    ready.write_text(json.dumps(READY_PAYLOAD), encoding="utf-8")
     clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", str(ready))
     child = _StubbornChild()
     _record_signals(monkeypatch, child, release_on={signal.SIGTERM})
+    _deny_unlink(monkeypatch)
 
     process = StrataServerProcess()
     process._proc = child
@@ -835,6 +855,26 @@ async def test_stop_still_completes_when_cleanup_fails(clean_strata_env, tmp_pat
 
     assert process._proc is None
     assert any("cannot remove ready file" in r.message for r in records)
+    probes = _fake_http(clean_strata_env, lambda request: httpx.Response(200))
+    assert await process.health_ok() is False, "a stopped engine is not ready"
+    assert probes == []
+
+
+async def test_a_restart_clears_the_stopped_state(clean_strata_env, tmp_path):
+    """Readiness comes back only from a newly started instance and its own file."""
+    ready = tmp_path / "strata.ready.json"
+    clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", str(ready))
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    _capture_spawn(clean_strata_env)
+
+    process = StrataServerProcess()
+    process._stopped = True
+    await process.start()
+
+    assert process._stopped is False
+    assert await process.health_ok() is False, "no file yet: still loading"
+    ready.write_text(json.dumps(READY_PAYLOAD), encoding="utf-8")
+    assert await process.health_ok() is True
 
 
 @pytest.mark.parametrize("value", ["0", "nan", "soon"])
