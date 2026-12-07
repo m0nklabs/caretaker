@@ -119,14 +119,17 @@ class _StubbornChild(_FakeChild):
 
 def _record_signals(monkeypatch, child: _StubbornChild, release_on: set[int]):
     """Intercept the process-group signal calls; never signal a real pid."""
-    events: list[tuple[int, float]] = []
+    events: list[tuple[int, int, float]] = []
 
     def killpg(pgid: int, sig: int) -> None:
-        events.append((sig, time.monotonic()))
+        events.append((pgid, sig, time.monotonic()))
         if sig in release_on:
             child.release()
 
-    monkeypatch.setattr(os, "getpgid", lambda pid: pid)
+    def getpgid(pid: int) -> int:
+        raise AssertionError("the group id is the child's pid; getpgid would fail once reaped")
+
+    monkeypatch.setattr(os, "getpgid", getpgid)
     monkeypatch.setattr(os, "killpg", killpg)
     return events
 
@@ -242,6 +245,18 @@ async def test_blank_profile_is_treated_as_missing(clean_strata_env):
     with pytest.raises(StrataConfigError):
         await StrataServerProcess().start()
     assert calls == []
+
+
+async def test_blank_overrides_fall_back_to_the_documented_defaults(clean_strata_env):
+    """Whitespace is "unset": a blank BIN/HOST/ENGINE must not reach the argv."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    for name in ("CARETAKER_STRATA_BIN", "CARETAKER_STRATA_HOST", "CARETAKER_STRATA_ENGINE"):
+        clean_strata_env.setenv(name, "   ")
+    calls, _ = _capture_spawn(clean_strata_env)
+
+    await StrataServerProcess().start()
+
+    assert list(calls[0][0]) == DEFAULT_ARGV
 
 
 @pytest.mark.parametrize("port", ["eighty eighty", "0", "70000"])
@@ -453,8 +468,11 @@ async def test_stop_drains_then_kills_only_after_the_budget(
         await process.stop()
     elapsed = time.monotonic() - started
 
-    assert [sig for sig, _ in events] == [signal.SIGTERM, signal.SIGKILL]
-    term_at, kill_at = events[0][1], events[1][1]
+    assert [sig for _, sig, _ in events] == [signal.SIGTERM, signal.SIGKILL]
+    # The known group id (the child's pid, via start_new_session) is what gets
+    # signalled — never a getpgid() lookup that dies with the leader.
+    assert [pgid for pgid, _, _ in events] == [child.pid, child.pid]
+    term_at, kill_at = events[0][2], events[1][2]
     assert kill_at - term_at >= budget, "SIGKILL arrived before the drain budget expired"
     assert elapsed >= budget
     assert elapsed < budget + 5.0, "stop() did not return promptly after SIGKILL"
@@ -474,7 +492,7 @@ async def test_stop_is_clean_when_sigterm_is_honored(clean_strata_env, caplog, m
     with caplog.at_level(logging.INFO, logger="caretaker.manager_strata"):
         await process.stop()
 
-    assert [sig for sig, _ in events] == [signal.SIGTERM]
+    assert [sig for _, sig, _ in events] == [signal.SIGTERM]
     assert "SIGKILL" not in caplog.text
     assert process._proc is None
 
@@ -489,19 +507,34 @@ async def test_stop_without_a_started_process_is_a_noop(clean_strata_env, monkey
     await StrataServerProcess().stop()
 
 
-async def test_default_drain_budget_outlives_stratas_thirty_second_drain(clean_strata_env):
-    """The default must exceed ``--shutdown-timeout``'s 30 s, or we'd kill the drain."""
-    assert manager_strata.DEFAULT_STRATA_STOP_TIMEOUT > 30.0
-    assert manager_strata.DEFAULT_STRATA_STOP_TIMEOUT == 35.0
+async def test_default_drain_budget_outlives_stratas_thirty_second_drain(
+    clean_strata_env, monkeypatch
+):
+    """The *effective* unconfigured budget must exceed Strata's 30 s drain."""
+    budgets: list[float | None] = []
+
+    async def recording_wait_for(awaitable, timeout=None):
+        budgets.append(timeout)
+        return await awaitable
+
+    child = _StubbornChild()
+    _record_signals(monkeypatch, child, release_on={signal.SIGTERM})
+    monkeypatch.setattr(asyncio, "wait_for", recording_wait_for)
+
+    process = StrataServerProcess()
+    process._proc = child
+    await process.stop()
+
+    assert budgets == [35.0]
+    assert budgets[0] > 30.0, "the SIGTERM budget must outlive Strata's own drain"
 
 
-@pytest.mark.parametrize("value", ["0", "-1", "soon"])
+@pytest.mark.parametrize("value", ["0", "-1", "soon", "inf", "nan"])
 async def test_invalid_stop_timeout_is_a_typed_error(clean_strata_env, monkeypatch, value):
     """Bad configuration surfaces as a typed error, not a silent 0 s kill."""
     clean_strata_env.setenv("CARETAKER_STRATA_STOP_TIMEOUT", value)
     child = _FakeChild()
     calls: list[int] = []
-    monkeypatch.setattr(os, "getpgid", lambda pid: pid)
     monkeypatch.setattr(os, "killpg", lambda pgid, sig: calls.append(sig))
 
     process = StrataServerProcess()
@@ -515,31 +548,28 @@ async def test_invalid_stop_timeout_is_a_typed_error(clean_strata_env, monkeypat
 async def test_signal_group_falls_back_to_the_single_process(clean_strata_env):
     """Without a usable process group, signal the one process we own — never give up."""
     child = _StubbornChild()
-    calls: list[int] = []
 
-    def getpgid(pid: int) -> int:
-        raise OSError("no such group")
+    def killpg(pgid: int, sig: int) -> None:
+        raise PermissionError("killpg not permitted here")
 
-    clean_strata_env.setattr(os, "getpgid", getpgid)
-    clean_strata_env.setattr(os, "killpg", lambda pgid, sig: calls.append(sig))
+    clean_strata_env.setattr(os, "killpg", killpg)
 
     process = StrataServerProcess()
     process._signal_group(child, signal.SIGTERM)
     process._signal_group(child, signal.SIGKILL)
 
-    assert calls == []
     assert child.terminate_calls == 1
     assert child.kill_calls == 1
 
 
 async def test_signal_group_ignores_an_already_gone_group(clean_strata_env):
-    """A group that vanished between the check and the signal is not an error."""
+    """A group that already vanished is done, not an error."""
     child = _FakeChild()
 
-    def getpgid(pid: int) -> int:
+    def killpg(pgid: int, sig: int) -> None:
         raise ProcessLookupError("gone")
 
-    clean_strata_env.setattr(os, "getpgid", getpgid)
+    clean_strata_env.setattr(os, "killpg", killpg)
     StrataServerProcess._signal_group(child, signal.SIGTERM)
 
     assert child.terminate_calls == 0
@@ -552,15 +582,17 @@ async def test_signal_group_tolerates_a_process_that_already_exited(clean_strata
         def terminate(self) -> None:
             raise ProcessLookupError("already reaped")
 
-    def getpgid(pid: int) -> int:
-        raise OSError("no such group")
+    def killpg(pgid: int, sig: int) -> None:
+        raise PermissionError("killpg not permitted here")
 
-    clean_strata_env.setattr(os, "getpgid", getpgid)
+    clean_strata_env.setattr(os, "killpg", killpg)
     StrataServerProcess._signal_group(_VanishedChild(), signal.SIGTERM)
 
 
-async def test_a_group_that_survives_sigkill_does_not_hang_stop(clean_strata_env, monkeypatch):
-    """The reap is bounded: a wedged group is logged and stop() still returns."""
+async def test_a_group_that_survives_sigkill_raises_and_keeps_the_handle(
+    clean_strata_env, monkeypatch
+):
+    """Bounded waiting must not read as termination: it fails loudly, handle intact."""
     clean_strata_env.setenv("CARETAKER_STRATA_STOP_TIMEOUT", "0.05")
     monkeypatch.setattr(manager_strata, "SIGKILL_REAP_TIMEOUT", 0.05)
 
@@ -569,13 +601,14 @@ async def test_a_group_that_survives_sigkill_does_not_hang_stop(clean_strata_env
             await asyncio.sleep(3600)
 
     process = StrataServerProcess()
-    process._proc = _UndyingChild()
-    monkeypatch.setattr(os, "getpgid", lambda pid: pid)
+    child = _UndyingChild()
+    process._proc = child
     monkeypatch.setattr(os, "killpg", lambda pgid, sig: None)
 
-    await asyncio.wait_for(process.stop(), timeout=2.0)
+    with pytest.raises(TimeoutError, match="did not exit after SIGKILL"):
+        await asyncio.wait_for(process.stop(), timeout=2.0)
 
-    assert process._proc is None
+    assert process._proc is child, "a surviving process must stay stoppable"
 
 
 # ------------------------------------------------- 4. crash introspection defaults

@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import shlex
 import signal
@@ -106,8 +107,8 @@ class _LaunchSpec:
 
 
 def _env(name: str, default: str = "") -> str:
-    """Read an env var, treating whitespace-only as unset."""
-    return os.environ.get(name, default).strip()
+    """Read an env var, treating whitespace-only as unset so ``default`` applies."""
+    return os.environ.get(name, "").strip() or default
 
 
 def _env_int(name: str, default: int) -> int:
@@ -165,9 +166,11 @@ def _launch_spec() -> _LaunchSpec:
 def _stop_timeout() -> float:
     """Resolve the SIGTERM drain budget, honoring env at call time."""
     timeout = _env_float("CARETAKER_STRATA_STOP_TIMEOUT", DEFAULT_STRATA_STOP_TIMEOUT)
-    if timeout <= 0:
+    if not math.isfinite(timeout) or timeout <= 0:
+        # ``inf`` would drain forever (no SIGKILL escalation) and ``nan`` compares
+        # False against everything, so both slip past a plain ``<= 0`` test.
         raise StrataConfigError(
-            f"CARETAKER_STRATA_STOP_TIMEOUT must be positive, got {timeout}"
+            f"CARETAKER_STRATA_STOP_TIMEOUT must be finite and positive, got {timeout}"
         )
     return timeout
 
@@ -287,15 +290,28 @@ class StrataServerProcess(ServerProcess):
                 )
                 try:
                     await asyncio.wait_for(proc.wait(), timeout=SIGKILL_REAP_TIMEOUT)
-                except TimeoutError:
+                except TimeoutError as exc:
+                    # Keep the handle: a later stop() must be able to retry, and
+                    # callers must not read "we waited" as "it is gone".
                     logger.error("strata: group of pid %s survived SIGKILL", proc.pid)
+                    raise TimeoutError(
+                        f"strata: pid {proc.pid} did not exit after SIGKILL"
+                    ) from exc
         self._proc = None
 
     @staticmethod
     def _signal_group(proc: asyncio.subprocess.Process, sig: signal.Signals) -> None:
-        """Signal the whole process group, tolerating an already-gone group."""
+        """Signal the whole process group, tolerating an already-gone group.
+
+        ``start()`` passes ``start_new_session=True``, so the child's PID *is*
+        its process-group id. Signalling that id directly matters: once the
+        leader exits, asyncio reaps it and ``os.getpgid(pid)`` raises
+        ``ProcessLookupError`` — which would leave surviving workers
+        unsignalled. A live group keeps its pid allocated on Linux, so the
+        direct id cannot reach a recycled stranger either.
+        """
         try:
-            os.killpg(os.getpgid(proc.pid), sig)
+            os.killpg(proc.pid, sig)
         except ProcessLookupError:
             return
         except Exception:  # noqa: BLE001 - degrade to the single process we own
