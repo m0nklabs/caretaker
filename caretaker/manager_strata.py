@@ -177,6 +177,15 @@ def _launch_spec() -> _LaunchSpec:
         raise StrataConfigError(f"CARETAKER_STRATA_PARALLEL must be positive, got {parallel}")
 
     extra_raw = _env("CARETAKER_STRATA_EXTRA_ARGS")
+    try:
+        extra_args = tuple(shlex.split(extra_raw)) if extra_raw else ()
+    except ValueError as exc:
+        # Unbalanced quoting is a configuration error like any other, not a bare
+        # ValueError escaping through start().
+        raise StrataConfigError(
+            f"CARETAKER_STRATA_EXTRA_ARGS is not parseable as an argv list "
+            f"({exc}): {extra_raw!r}"
+        ) from exc
     return _LaunchSpec(
         binary=_env("CARETAKER_STRATA_BIN", DEFAULT_STRATA_BIN),
         profile=profile,
@@ -185,7 +194,7 @@ def _launch_spec() -> _LaunchSpec:
         engine=_env("CARETAKER_STRATA_ENGINE", DEFAULT_STRATA_ENGINE),
         parallel=parallel,
         ready_file=_env("CARETAKER_STRATA_READY_FILE") or None,
-        extra_args=tuple(shlex.split(extra_raw)) if extra_raw else (),
+        extra_args=extra_args,
     )
 
 

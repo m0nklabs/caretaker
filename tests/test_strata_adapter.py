@@ -323,6 +323,18 @@ async def test_parallel_override_is_passed_through(clean_strata_env):
     assert argv[: argv.index("--parallel")] == DEFAULT_ARGV[: DEFAULT_ARGV.index("--parallel")]
 
 
+@pytest.mark.parametrize("value", ['--output "json', "it's", '--x "a b'])
+async def test_malformed_extra_args_raise_a_typed_error(clean_strata_env, value):
+    """Unbalanced quoting is a config error, not a bare ValueError from shlex."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    clean_strata_env.setenv("CARETAKER_STRATA_EXTRA_ARGS", value)
+    calls, _ = _capture_spawn(clean_strata_env)
+
+    with pytest.raises(StrataConfigError, match="CARETAKER_STRATA_EXTRA_ARGS"):
+        await StrataServerProcess().start()
+    assert calls == []
+
+
 @pytest.mark.parametrize("value", ["0", "-2", "abc", "1.5"])
 async def test_invalid_parallel_raises_a_typed_error_and_never_spawns(
     clean_strata_env, value
