@@ -26,6 +26,7 @@ import math
 import os
 import shlex
 import signal
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -49,6 +50,10 @@ DEFAULT_STRATA_HOST = "127.0.0.1"
 DEFAULT_STRATA_PORT = 11460
 DEFAULT_STRATA_ENGINE = "strata"
 
+# Measured: ``--parallel 3`` makes every single request ~3x slower for ~25% more
+# total throughput, so 1 is the right default for interactive use.
+DEFAULT_STRATA_PARALLEL = 1
+
 # Strata's own ``--shutdown-timeout`` default is 30 s: the host drains its
 # in-flight work before exiting. The stop budget must outlive that drain, or
 # caretaker would SIGKILL a shutdown it deliberately asked for; hence 35 s
@@ -62,6 +67,14 @@ READY_PATH = "/v1/models"
 # SIGKILL is unblockable, so the group dies near-instantly; this only bounds
 # the reap so a wedged kernel state cannot hang ``stop()`` forever.
 SIGKILL_REAP_TIMEOUT = 5.0
+
+# Whatever outlived the leader gets a SIGTERM and this much time to drain before
+# the sweep escalates to SIGKILL. Short on purpose: when the leader was still
+# alive, the group already had the full drain budget.
+SWEEP_GRACE = 5.0
+
+# How often ``stop()`` asks whether the process group still exists.
+GROUP_POLL_INTERVAL = 0.05
 
 
 class StrataConfigError(ValueError):
@@ -81,6 +94,7 @@ class _LaunchSpec:
     host: str
     port: int
     engine: str
+    parallel: int
     ready_file: str | None
     extra_args: tuple[str, ...]
 
@@ -97,6 +111,8 @@ class _LaunchSpec:
             str(self.port),
             "--engine",
             self.engine,
+            "--parallel",
+            str(self.parallel),
         ]
         if self.ready_file:
             # Passing this is what makes the ready-file probe meaningful: the
@@ -151,6 +167,10 @@ def _launch_spec() -> _LaunchSpec:
     if not 1 <= port <= 65535:
         raise StrataConfigError(f"CARETAKER_STRATA_PORT must be 1-65535, got {port}")
 
+    parallel = _env_int("CARETAKER_STRATA_PARALLEL", DEFAULT_STRATA_PARALLEL)
+    if parallel < 1:
+        raise StrataConfigError(f"CARETAKER_STRATA_PARALLEL must be positive, got {parallel}")
+
     extra_raw = _env("CARETAKER_STRATA_EXTRA_ARGS")
     return _LaunchSpec(
         binary=_env("CARETAKER_STRATA_BIN", DEFAULT_STRATA_BIN),
@@ -158,6 +178,7 @@ def _launch_spec() -> _LaunchSpec:
         host=_env("CARETAKER_STRATA_HOST", DEFAULT_STRATA_HOST),
         port=port,
         engine=_env("CARETAKER_STRATA_ENGINE", DEFAULT_STRATA_ENGINE),
+        parallel=parallel,
         ready_file=_env("CARETAKER_STRATA_READY_FILE") or None,
         extra_args=tuple(shlex.split(extra_raw)) if extra_raw else (),
     )
@@ -182,6 +203,10 @@ def _base_url() -> str:
         return explicit.rstrip("/")
     host = _env("CARETAKER_STRATA_HOST", DEFAULT_STRATA_HOST)
     port = _env_int("CARETAKER_STRATA_PORT", DEFAULT_STRATA_PORT)
+    if ":" in host and not host.startswith("["):
+        # An IPv6 literal needs brackets before a port: http://::1:11460 is an
+        # invalid URL (httpx rejects the "port"), http://[::1]:11460 is not.
+        host = f"[{host}]"
     return f"http://{host}:{port}"
 
 
@@ -217,6 +242,13 @@ class StrataServerProcess(ServerProcess):
     One CLI starts both layers: ``strata serve --profile CONFIG.json`` brings up
     the engine child, the port binding and the ready file, so there is no second
     entry point to launch.
+
+    This adapter pins no GPU, because Strata's placement is not predictable:
+    measured, an unlooped run put everything on the 3060 and ``--loop on`` put
+    everything on the 5060 Ti, while the ``split_engine``/``gpu`` roles were
+    ignored. The lease should therefore be computed on total free VRAM across
+    both cards, or the controller sets ``CUDA_VISIBLE_DEVICES`` in the start
+    environment — a controller decision this adapter deliberately does not make.
 
     Crash introspection (``restart_count``/``is_failed``/``crash_error``/
     ``service_exit_code``) stays on the ``ServerProcess`` defaults on purpose:
@@ -257,6 +289,12 @@ class StrataServerProcess(ServerProcess):
         ``url`` overrides the env-derived base, so a caller that injected its
         own endpoint (``Caretaker.server_url``) stays authoritative.
         """
+        proc = self._proc
+        if proc is not None and proc.returncode is not None:
+            # The child we track has exited: a ready file it left behind still
+            # says "ready", and that is exactly the stale state a probe must not
+            # trust (a crashed or SIGKILLed engine is not ready).
+            return False
         ready_file = _env("CARETAKER_STRATA_READY_FILE")
         if ready_file:
             return _ready_from_file(ready_file)
@@ -268,19 +306,28 @@ class StrataServerProcess(ServerProcess):
             return False
 
     async def stop(self) -> None:
-        """Drain-then-kill the engine's process group, logging which route ran."""
+        """Drain the engine's process group, then sweep whatever outlived it.
+
+        Two phases, because ``start_new_session`` makes this a *group* stop and a
+        group can outlive its leader: the leader is drained (SIGTERM, the full
+        budget, then SIGKILL), and the group is swept afterwards, because an
+        exited leader is not an exited engine. Success is reported only once the
+        group is gone — a surviving group raises and keeps the handle, so a later
+        ``stop()`` can retry instead of reporting a stop that never happened.
+        """
         proc = self._proc
         if proc is None:
             return
+        timeout = _stop_timeout()
+
         if proc.returncode is None:
-            timeout = _stop_timeout()
             self._signal_group(proc, signal.SIGTERM)
             logger.info(
                 "strata: SIGTERM to group of pid %s; drain budget %.1fs", proc.pid, timeout
             )
             try:
                 await asyncio.wait_for(proc.wait(), timeout=timeout)
-                logger.info("strata: stopped on SIGTERM within the drain budget")
+                logger.info("strata: leader exited on SIGTERM within the drain budget")
             except TimeoutError:
                 self._signal_group(proc, signal.SIGKILL)
                 logger.warning(
@@ -293,11 +340,60 @@ class StrataServerProcess(ServerProcess):
                 except TimeoutError as exc:
                     # Keep the handle: a later stop() must be able to retry, and
                     # callers must not read "we waited" as "it is gone".
-                    logger.error("strata: group of pid %s survived SIGKILL", proc.pid)
+                    logger.error("strata: leader %s survived SIGKILL", proc.pid)
                     raise TimeoutError(
                         f"strata: pid {proc.pid} did not exit after SIGKILL"
                     ) from exc
+
+        await self._sweep_group(proc)
         self._proc = None
+
+    async def _sweep_group(self, proc: asyncio.subprocess.Process) -> None:
+        """Terminate anything the leader left behind; raise if the group survives."""
+        if not self._group_alive(proc.pid):
+            return
+        logger.info(
+            "strata: group of pid %s outlived its leader; SIGTERM to the remainder", proc.pid
+        )
+        self._signal_group(proc, signal.SIGTERM)
+        if await self._await_group_exit(proc.pid, SWEEP_GRACE):
+            logger.info("strata: remainder of group %s exited on SIGTERM", proc.pid)
+            return
+        self._signal_group(proc, signal.SIGKILL)
+        logger.warning("strata: remainder of group %s survived SIGTERM; SIGKILL", proc.pid)
+        if await self._await_group_exit(proc.pid, SIGKILL_REAP_TIMEOUT):
+            logger.warning("strata: remainder of group %s exited on SIGKILL", proc.pid)
+            return
+        logger.error("strata: group of pid %s survived SIGKILL", proc.pid)
+        raise TimeoutError(
+            f"strata: process group {proc.pid} did not exit after SIGKILL"
+        )
+
+    @staticmethod
+    def _group_alive(group: int) -> bool:
+        """Return True while any process of the group still exists.
+
+        ``send a 0 signal`` is a pure existence probe: it delivers nothing. It
+        also answers for a group whose leader is gone, which is the case the sweep
+        exists for.
+        """
+        try:
+            os.killpg(group, 0)
+        except ProcessLookupError:
+            return False
+        except Exception:  # noqa: BLE001 - EPERM means "exists"; assume alive otherwise
+            return True
+        return True
+
+    @classmethod
+    async def _await_group_exit(cls, group: int, timeout: float) -> bool:
+        """Poll until the group is gone; True when it disappeared in time."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if not cls._group_alive(group):
+                return True
+            await asyncio.sleep(GROUP_POLL_INTERVAL)
+        return not cls._group_alive(group)
 
     @staticmethod
     def _signal_group(proc: asyncio.subprocess.Process, sig: signal.Signals) -> None:
