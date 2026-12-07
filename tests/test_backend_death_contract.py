@@ -25,7 +25,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 import yaml
-from caretaker.manager import Caretaker, CrashRecord, _signal_name, death_cause
+from caretaker.manager_llamacpp import Caretaker, CrashRecord, _signal_name, death_cause
 
 
 def _make_manager(tmp_path: Path) -> Caretaker:
@@ -234,7 +234,7 @@ async def test_systemd_signal_death_is_read_from_exec_main_code(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """``ExecMainCode`` distinguishes a signal death from an ordinary exit."""
-    from caretaker.manager import SystemdServerProcess
+    from caretaker.manager_llamacpp import SystemdServerProcess
 
     proc = SystemdServerProcess(service="llama-server")
 
@@ -254,7 +254,7 @@ async def test_an_ordinary_exit_is_not_reported_as_a_signal(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """``ExecMainCode=1`` is a normal exit, whatever the status number is."""
-    from caretaker.manager import SystemdServerProcess
+    from caretaker.manager_llamacpp import SystemdServerProcess
 
     proc = SystemdServerProcess(service="llama-server")
 
@@ -274,7 +274,7 @@ async def test_an_unreadable_systemd_state_is_not_a_signal(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Introspection failure must degrade to "unknown", never to a guess."""
-    from caretaker.manager import SystemdServerProcess
+    from caretaker.manager_llamacpp import SystemdServerProcess
 
     proc = SystemdServerProcess(service="llama-server")
 
@@ -332,7 +332,7 @@ def test_a_realtime_signal_is_named_not_dropped() -> None:
     """
     import signal as _signal
 
-    from caretaker.manager import _signal_name
+    from caretaker.manager_llamacpp import _signal_name
 
     rtmin = getattr(_signal, "SIGRTMIN", None)
     if rtmin is None:  # pragma: no cover - non-Linux

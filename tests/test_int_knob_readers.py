@@ -17,8 +17,8 @@ import logging
 from pathlib import Path
 
 import pytest
-from caretaker import manager
-from caretaker.manager import Caretaker
+from caretaker import manager_llamacpp as manager
+from caretaker.manager_llamacpp import Caretaker
 
 
 def _write_config(tmp_path: Path, text: str) -> Path:

@@ -21,7 +21,7 @@ from unittest.mock import AsyncMock
 import pytest
 import yaml
 from caretaker import config as config_mod
-from caretaker.manager import (
+from caretaker.manager_llamacpp import (
     Caretaker,
     ModelLoadError,
     ServerProcess,
@@ -114,7 +114,7 @@ def patch_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """
     monkeypatch.setenv("CARETAKER_LLAMA_SLOTS_DIR", SLOTS)
     monkeypatch.setenv("CARETAKER_SERVER_URL", "http://127.0.0.1:11440")
-    import caretaker.manager as manager_mod
+    import caretaker.manager_llamacpp as manager_mod
 
     monkeypatch.setattr(manager_mod, "CURRENT_MODEL_ARGS_FILE", tmp_path / "current_model.args")
     monkeypatch.setattr(manager_mod, "CURRENT_MODEL_ENV_FILE", tmp_path / "current_model.env")
@@ -221,7 +221,7 @@ def test_write_server_args_ignores_legacy_backend_key(
     """Mirror of guardian ``test_write_server_args_ignores_legacy_backend_key``:
     a ``backend`` config key must have NO effect on the written args (backwards
     compat; the guardian ignores it too). Uses a GLM-4.7-Flash-style raw config."""
-    import caretaker.manager as manager_mod
+    import caretaker.manager_llamacpp as manager_mod
 
     base = {
         "path": "/models/GLM-4.7-Flash.gguf",
@@ -384,7 +384,7 @@ async def test_switch_model_flows_stop_then_start(tmp_path: Path, patch_paths: N
     assert mgr.current_model == "minimal"
     assert process.events[:2] == ["stop", "start"]
     # Args file was written for the launch.
-    import caretaker.manager as manager_mod
+    import caretaker.manager_llamacpp as manager_mod
 
     assert manager_mod.CURRENT_MODEL_ARGS_FILE.exists()
 
@@ -433,7 +433,7 @@ async def test_unload_guards_against_double(tmp_path: Path, patch_paths: None) -
 
 def test_caretaker_importable_without_models_file() -> None:
     """Module import is safe even when no models file exists (no eager singleton)."""
-    import caretaker.manager as manager_mod
+    import caretaker.manager_llamacpp as manager_mod
 
     for name in (
         "Caretaker",
@@ -495,12 +495,12 @@ def test_switch_model_failure_clears_active_state(tmp_path, patch_paths: None):
 def test_direct_process_start_uses_devnull(tmp_path, monkeypatch):
     """Review fix 2: DirectServerProcess must not hold unread PIPE buffers
     (child would block once the pipe fills); output goes to DEVNULL."""
-    from caretaker.manager import DirectServerProcess
+    from caretaker.manager_llamacpp import DirectServerProcess
 
     # Patch the args file path to a nonexistent one: start() reads it before
     # spawning, so a missing file raises FileNotFoundError without spawning.
     monkeypatch.setattr(
-        "caretaker.manager.CURRENT_MODEL_ARGS_FILE",
+        "caretaker.manager_llamacpp.CURRENT_MODEL_ARGS_FILE",
         tmp_path / "nope" / "current_model.args",
     )
     import asyncio
@@ -519,7 +519,7 @@ def test_build_args_string_uses_injected_server_url(tmp_path, monkeypatch):
     )
     monkeypatch.setenv("CARETAKER_SERVER_URL", "http://env-host:9999")
 
-    from caretaker.manager import Caretaker
+    from caretaker.manager_llamacpp import Caretaker
 
     mgr_inj = Caretaker(
         config_path=str(cfg_yaml), server_url="http://inj-host:11441"
@@ -635,7 +635,7 @@ async def test_systemd_start_failure_raises(monkeypatch):
     must raise (with the stderr detail), not be swallowed."""
     import asyncio
 
-    from caretaker.manager import SystemdServerProcess
+    from caretaker.manager_llamacpp import SystemdServerProcess
 
     async def fake_exec(*args, **kwargs):
         return _FakeProc(1, b"Unit llama-server.service not found.\n")
@@ -651,7 +651,7 @@ async def test_systemd_stop_failure_raises(monkeypatch):
     """Review round 3 / Silent systemctl failure: same for `systemctl stop`."""
     import asyncio
 
-    from caretaker.manager import SystemdServerProcess
+    from caretaker.manager_llamacpp import SystemdServerProcess
 
     async def fake_exec(*args, **kwargs):
         return _FakeProc(3, b"sudo: a password is required\n")

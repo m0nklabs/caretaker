@@ -22,7 +22,7 @@ from fastapi.testclient import TestClient
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from caretaker.manager import ModelLoadError
+from caretaker.manager_llamacpp import ModelLoadError
 from caretaker.server import app, init
 from caretaker.vram import VramLimitExceededError, VramScheduler, get_model_size_mb
 
@@ -37,7 +37,7 @@ def isolated_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     ``test_phase_a.patch_paths``)."""
     monkeypatch.setenv("CARETAKER_LLAMA_SLOTS_DIR", "/usr/local/share/caretaker/fixture_slots")
     monkeypatch.setenv("CARETAKER_SERVER_URL", "http://127.0.0.1:11440")
-    import caretaker.manager as manager_mod
+    import caretaker.manager_llamacpp as manager_mod
 
     monkeypatch.setattr(manager_mod, "CURRENT_MODEL_ARGS_FILE", tmp_path / "current_model.args")
     monkeypatch.setattr(manager_mod, "CURRENT_MODEL_ENV_FILE", tmp_path / "current_model.env")

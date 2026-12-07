@@ -7,7 +7,7 @@ import subprocess
 
 import httpx
 import pytest
-from caretaker.manager import Caretaker
+from caretaker.manager_llamacpp import Caretaker
 
 from io_guard import UnsafeIOError
 from test_phase_a import FakeServerProcess, _make_manager
@@ -148,7 +148,7 @@ async def test_context_helpers_use_fake_http_transport(tmp_path, monkeypatch, io
 
 
 async def test_lifecycle_fixture_uses_explicit_mocks(tmp_path, monkeypatch, io_guard):
-    import caretaker.manager as manager_mod
+    import caretaker.manager_llamacpp as manager_mod
 
     for name in ("ARGS", "ENV", "SIG"):
         monkeypatch.setattr(manager_mod, f"CURRENT_MODEL_{name}_FILE", tmp_path / name)

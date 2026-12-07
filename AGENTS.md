@@ -120,7 +120,7 @@ bepalen (`POST /ensure`, `POST /unload`, `GET /status`, allen Bearer).
 - **Bootstrap-fase GEDAAN (2026-08-28, PR #1 `f5-bootstrap` — review-loop
   actief).** Skeleton van PLAN.md §1: `pyproject.toml` (package `caretaker`,
   Python >=3.12), `caretaker/` (`__main__.py` uvicorn-runner,
-  `config.py` loader, `manager.py`-skeleton, `server.py` met de 3
+  `config.py` loader, `manager_llamacpp.py`-skeleton, `server.py` met de 3
   control-routes + auth-gate), `deploy/systemd/` (Linux-template; Windows
   NSSM), `tests/test_bootstrap.py` (**12 tests groen**), `requirements.txt`
   + `.github/workflows/python-ci.yml` (org-reusable, python 3.12 — de
@@ -265,7 +265,7 @@ bepalen (`POST /ensure`, `POST /unload`, `GET /status`, allen Bearer).
   `_loaded_at` + de skip-flag (truthful health(), geen phantom save-skip).
   **101 tests groen (10 nieuw: `tests/test_ensure_verification.py`), ruff
   clean** (incl. opkuizen van de pre-existing I001-importsortering in
-  manager.py — importblok was identiek op HEAD).
+  manager_llamacpp.py — importblok was identiek op HEAD).
 - **Latent-items PR #10 (2026-09-02, gemerged):** alias-resolutie +
   failed-switch bookkeeping — 6 pins in `tests/test_latent_items.py`; suite
   112 passed; live: /ensure met alias `qwen3.8-uncensored` → 200 in 0,08 s
@@ -285,7 +285,7 @@ bepalen (`POST /ensure`, `POST /unload`, `GET /status`, allen Bearer).
   (`CARETAKER_SYSTEMD_SERVICE`, default `llama-server`). **Call-time helpers**
   `llama_slots_dir()`/`server_url()` lezen env op aanroep-tijd (tests zetten env
   na import — de module-constanten zouden die anders niet honoreren).
-- **`caretaker/manager.py`:** `Caretaker`-klasse krijgt `config_path`-injectie
+- **`caretaker/manager_llamacpp.py`:** `Caretaker`-klasse krijgt `config_path`-injectie
   (default `CARETAKER_MODELS_FILE`) én `server_process`-injectie (default
   `SystemdServerProcess`). Geen module-globale `manager = Caretaker()`-singleton
   (import is veilig zonder models-file; server.py instantieert in Phase C). Overgezet
@@ -301,7 +301,7 @@ bepalen (`POST /ensure`, `POST /unload`, `GET /status`, allen Bearer).
   `_verify_backend_model` (vereenvoudigd: `/props`-path-check, warn-only), `switch_model`
   (zonder registry/keuze/pinning/switch-allowlist), `unload` (double-unload-guard incl.
   `current_model=None`).
-- **`ServerProcess`-interface** (in `manager.py`): ABC met `start`/`stop`/`health_ok(url)`/
+- **`ServerProcess`-interface** (in `manager_llamacpp.py`): ABC met `start`/`stop`/`health_ok(url)`/
   `restart_count`/`is_failed`/`crash_error`/`service_exit_code`. `SystemdServerProcess` =
   `sudo systemctl start|stop <service>` via `create_subprocess_exec`; `DirectServerProcess`
   spawns `LLAMA_SERVER_BIN` met arg-array uit `current_model.args` (nieuwe process-group,
@@ -458,7 +458,7 @@ caretaker/
   config.py         load_models_config(config_path?) → ModelsConfig (models/aliases)
                     + comfyui_url() (services.comfyui_url / CARETAKER_COMFYUI_URL)
   paths.py          Deployment-literals (env-override) + call-time llama_slots_dir()/server_url()
-  manager.py        `Caretaker` (lifecycle core + watchdog + VRAM-slot) + ServerProcess-interface
+  manager_llamacpp.py  `Caretaker` (lifecycle core + watchdog + VRAM-slot) + ServerProcess-interface
                     (SystemdServerProcess / DirectServerProcess), CrashRecord, ModelLoadError
   vram.py           VramScheduler (guardian-port) + get_model_size_mb + VramLimitExceededError
   server.py         FastAPI: GET /status, POST /ensure, POST /unload (+ auth-gate)
@@ -509,7 +509,7 @@ tests/
   ECC-bot maakte autonoom PR #2 (bundle) — niet aanraken.
   Volgende stap: **Phase A — lifecycle core** (`switch_model`,
   `_build_args_string`, `_write_server_args`, `ServerProcess`-interface uit
-  `engine/manager.py` naar `caretaker/manager.py`, byte-identiek qua
+  `engine/manager.py` naar `caretaker/manager_llamacpp.py`, byte-identiek qua
   start-args; zie PLAN.md §2).
 - **2026-08-29: Phase A (lifecycle core) geïmplementeerd.** Commits `38fb627`
   (Phase A core) + `05c7e9c` (PR-#3 review-fixes) op branch `phase-a-lifecycle`.
@@ -517,7 +517,7 @@ tests/
     (`CARETAKER_CONFIG_DIR`/`CARETAKER_LLAMA_SLOTS_DIR`→`GUARDIAN_*_SLOTS_DIR`/
     `LLAMA_SERVER_BINARY`/`CARETAKER_SERVER_URL`/`CARETAKER_SYSTEMD_SERVICE`) +
     call-time helpers `llama_slots_dir()`/`server_url()`.
-  - **`caretaker/manager.py`**: `Caretaker(config_path=None, server_process=None,
+  - **`caretaker/manager_llamacpp.py`**: `Caretaker(config_path=None, server_process=None,
     health_polls=…)` + `ServerProcess`-interface (`SystemdServerProcess`/
     `DirectServerProcess`), `CrashRecord`/`ModelLoadError`. Overgezet gedrag-
     neutraal uit guardian: `build_runtime_config`, `_build_args_string` →
@@ -554,7 +554,7 @@ tests/
   (`[tool.ruff] target-version=py314 line-length=100`, géén eigen select →
   default = ~F/E). **`ruff check caretaker/ tests/` is schoon** (0 errors) op
   zowel ruff 0.15.15 als 0.16.5; `--select BLE001` = **0 errors** (élke
-  guardian-overgenomen broad `except Exception` in `caretaker/manager.py`
+  guardian-overgenomen broad `except Exception` in `caretaker/manager_llamacpp.py`
   (14×) en `tests/test_phase_a.py` (1×) draagt al `# noqa: BLE001` — bewuste
   guardian-parity keuze, NIET per `--fix` weggespoeld); `--select F` (F401/
   F841/F821/unused) = **0 errors**. Enige risico = een toekomstige ruff die

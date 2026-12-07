@@ -14,7 +14,7 @@ import logging
 import sys
 from unittest.mock import AsyncMock, MagicMock
 
-from caretaker.manager import SystemdServerProcess, _default_server_process
+from caretaker.manager_llamacpp import SystemdServerProcess, _default_server_process
 from caretaker.windows_process import (
     WindowsDirectServerProcess,
     _split_args_windows,

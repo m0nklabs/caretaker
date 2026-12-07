@@ -38,7 +38,7 @@ def isolated_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     ``test_phase_a.patch_paths``)."""
     monkeypatch.setenv("CARETAKER_LLAMA_SLOTS_DIR", "/usr/local/share/caretaker/fixture_slots")
     monkeypatch.setenv("CARETAKER_SERVER_URL", "http://127.0.0.1:11440")
-    import caretaker.manager as manager_mod
+    import caretaker.manager_llamacpp as manager_mod
 
     monkeypatch.setattr(manager_mod, "CURRENT_MODEL_ARGS_FILE", tmp_path / "current_model.args")
     monkeypatch.setattr(manager_mod, "CURRENT_MODEL_ENV_FILE", tmp_path / "current_model.env")

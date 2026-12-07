@@ -36,7 +36,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from caretaker import config as config_mod
-from caretaker.manager import DEFAULT_HEALTH_POLLS, Caretaker
+from caretaker.manager_llamacpp import DEFAULT_HEALTH_POLLS, Caretaker
 from caretaker.server import app, init
 from caretaker.vram import VramLimitExceededError
 
@@ -80,7 +80,7 @@ def patch_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Mirror of ``test_phase_a.patch_paths``: per-test tmp deployment paths."""
     monkeypatch.setenv("CARETAKER_LLAMA_SLOTS_DIR", "/usr/local/share/caretaker/fixture_slots")
     monkeypatch.setenv("CARETAKER_SERVER_URL", "http://127.0.0.1:11440")
-    import caretaker.manager as manager_mod
+    import caretaker.manager_llamacpp as manager_mod
 
     monkeypatch.setattr(manager_mod, "CURRENT_MODEL_ARGS_FILE", tmp_path / "current_model.args")
     monkeypatch.setattr(manager_mod, "CURRENT_MODEL_ENV_FILE", tmp_path / "current_model.env")
