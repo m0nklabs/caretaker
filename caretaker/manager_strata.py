@@ -278,8 +278,9 @@ class StrataServerProcess(ServerProcess):
     The engine runs in its own session/process group (``start_new_session``) so
     ``stop()`` terminates the whole tree, workers included, exactly like
     ``DirectServerProcess``. Readiness reads the ready file's ``api_state`` and
-    ``model_state`` (no HTTP) when one is configured, and otherwise probes
-    ``GET /v1/models``; the distribution has no ``/health``.
+    ``model_state`` (no HTTP) when one is configured *and* this adapter holds the
+    child handle, and otherwise probes ``GET /v1/models``; the distribution has no
+    ``/health``.
 
     One CLI starts both layers: ``strata serve --profile CONFIG.json`` brings up
     the engine child, the port binding and the ready file, so there is no second
@@ -311,8 +312,13 @@ class StrataServerProcess(ServerProcess):
         self._stopping = False
 
     def build_argv(self) -> list[str]:
-        """Return the argv ``start()`` would exec, or raise :class:`StrataConfigError`."""
-        return _launch_spec().argv()
+        """Return the argv ``start()`` would exec, or raise for anything ``start()``
+        would reject before spawning."""
+        spec = _launch_spec()
+        # The same pre-spawn validation start() does: a dry run that accepts a launch
+        # start() refuses is not a preflight, and the refusal would land too late.
+        _stop_timeout()
+        return spec.argv()
 
     async def start(self) -> None:
         """Spawn ``strata serve`` in its own session; the argv comes from the env contract."""
@@ -352,20 +358,24 @@ class StrataServerProcess(ServerProcess):
     async def health_ok(self, url: str | None = None) -> bool:
         """Return True when Strata reports ready.
 
-        A configured ``CARETAKER_STRATA_READY_FILE`` is authoritative and costs
-        no network call: the file must parse and say ``api_state == "ready"``
-        *and* ``model_state == "ready"``. A missing, empty, malformed or
-        still-loading file is ``False`` — no HTTP fallback, because the engine
-        told us its own state and guessing past it would hide a load in
-        progress. With no ready file configured, ``GET /v1/models`` is the
-        probe (200 = ready) — never ``/health``, which Strata does not serve.
-        ``url`` overrides the env-derived base, so a caller that injected its
-        own endpoint (``Caretaker.server_url``) stays authoritative.
+        A configured ``CARETAKER_STRATA_READY_FILE`` is authoritative for an engine
+        this adapter started (``self._proc`` is set) and costs no network call: the
+        file must parse and say ``api_state == "ready"`` *and* ``model_state ==
+        "ready"``. A missing, empty, malformed or still-loading file is ``False`` —
+        no HTTP fallback, because the engine told us its own state and guessing past
+        it would hide a load in progress. With no ready file configured — or no child
+        handle to vouch for it — ``GET /v1/models`` is the probe (200 = ready), which
+        is live and cannot be imitated by a file a killed engine left behind. Never
+        ``/health``, which Strata does not serve. ``url`` overrides the env-derived
+        base, so a caller that injected its own endpoint (``Caretaker.server_url``)
+        stays authoritative.
         """
         if self._engine_unusable():
             return False
         ready_file = _env("CARETAKER_STRATA_READY_FILE")
-        if ready_file:
+        # Only a handle this adapter owns may speak through the file; the payload's
+        # pid is no witness (unattributed, and a pid can be reused), so probe live.
+        if ready_file and self._proc is not None:
             return _ready_from_file(ready_file)
         try:
             async with httpx.AsyncClient(timeout=DEFAULT_HEALTH_TIMEOUT) as client:

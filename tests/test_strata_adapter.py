@@ -493,10 +493,53 @@ async def test_ready_file_with_both_states_ready_is_ready_without_any_http(
     clean_strata_env, tmp_path
 ):
     """Both layers ready is the only ready state, and it costs no HTTP call."""
-    clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", _write_ready_file(tmp_path, READY_PAYLOAD))
+    clean_strata_env.setenv(
+        "CARETAKER_STRATA_READY_FILE", _write_ready_file(tmp_path, READY_PAYLOAD)
+    )
     probes = _fake_http(clean_strata_env, lambda request: httpx.Response(200))
 
-    assert await StrataServerProcess().health_ok() is True
+    process = StrataServerProcess()
+    process._proc = _FakeChild()      # the child whose engine wrote this file
+
+    assert await process.health_ok() is True
+    assert probes == []
+
+
+async def test_a_fresh_adapter_does_not_trust_a_ready_file_it_did_not_earn(
+    clean_strata_env, tmp_path
+):
+    """A "ready" file left by a killed engine must not vouch for the next adapter.
+
+    A fresh instance has ``_proc is None`` and ``_engine_down is False``, so the
+    payload alone would be the verdict — and a consumer's ``ensure`` would take its
+    idempotent fast path and never start an engine. With no handle, readiness is the
+    live probe, which a leftover file cannot imitate.
+    """
+    clean_strata_env.setenv(
+        "CARETAKER_STRATA_READY_FILE", _write_ready_file(tmp_path, READY_PAYLOAD)
+    )
+    probes = _fake_http(
+        clean_strata_env,
+        lambda request: (_ for _ in ()).throw(httpx.ConnectError("connection refused")),
+    )
+
+    assert await StrataServerProcess().health_ok() is False
+    assert probes == ["/v1/models"], "the live probe decides, not the leftover file"
+
+
+async def test_a_ready_file_is_authoritative_for_an_engine_that_has_a_handle(
+    clean_strata_env, tmp_path
+):
+    """The mirror case: a tracked live child makes the file authoritative, no HTTP."""
+    clean_strata_env.setenv(
+        "CARETAKER_STRATA_READY_FILE", _write_ready_file(tmp_path, READY_PAYLOAD)
+    )
+    probes = _fake_http(clean_strata_env, lambda request: httpx.Response(200))
+
+    process = StrataServerProcess()
+    process._proc = _FakeChild()
+
+    assert await process.health_ok() is True
     assert probes == []
 
 
@@ -512,7 +555,10 @@ async def test_ready_file_with_the_model_still_loading_is_not_ready(
     clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", _write_ready_file(tmp_path, payload))
     probes = _fake_http(clean_strata_env, lambda request: httpx.Response(200))
 
-    assert await StrataServerProcess().health_ok() is False
+    process = StrataServerProcess()
+    process._proc = _FakeChild()
+
+    assert await process.health_ok() is False
     assert probes == [], "a configured ready file must answer, not be raced by HTTP"
 
 
@@ -535,7 +581,10 @@ async def test_ready_file_without_both_states_ready_is_not_ready(
     clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", _write_ready_file(tmp_path, payload))
     probes = _fake_http(clean_strata_env, lambda request: httpx.Response(200))
 
-    assert await StrataServerProcess().health_ok() is False
+    process = StrataServerProcess()
+    process._proc = _FakeChild()
+
+    assert await process.health_ok() is False
     assert probes == []
 
 
@@ -548,7 +597,10 @@ async def test_unparseable_ready_file_is_not_ready_and_never_raises(
     path.write_text(raw, encoding="utf-8")
     clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", str(path))
 
-    assert await StrataServerProcess().health_ok() is False
+    process = StrataServerProcess()
+    process._proc = _FakeChild()
+
+    assert await process.health_ok() is False
 
 
 async def test_missing_ready_file_is_not_ready_and_uses_no_http(clean_strata_env, tmp_path):
@@ -558,7 +610,10 @@ async def test_missing_ready_file_is_not_ready_and_uses_no_http(clean_strata_env
     )
     probes = _fake_http(clean_strata_env, lambda request: httpx.Response(200))
 
-    assert await StrataServerProcess().health_ok() is False
+    process = StrataServerProcess()
+    process._proc = _FakeChild()
+
+    assert await process.health_ok() is False
     assert probes == []
 
 
@@ -689,7 +744,10 @@ async def test_ready_file_path_that_cannot_be_expanded_is_not_ready(clean_strata
     """``~missing-user/...`` raises RuntimeError from expanduser; a probe must not."""
     clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", "~no-such-user-zz/ready.json")
 
-    assert await StrataServerProcess().health_ok() is False
+    process = StrataServerProcess()
+    process._proc = _FakeChild()
+
+    assert await process.health_ok() is False
 
 
 async def test_an_unexpandable_ready_file_path_blocks_the_start(clean_strata_env):
@@ -1196,6 +1254,23 @@ async def test_invalid_stop_budget_blocks_the_start(clean_strata_env, value):
     assert calls == []
 
 
+@pytest.mark.parametrize("value", ["0", "-1", "abc"])
+async def test_build_argv_rejects_a_stop_budget_start_would_refuse(clean_strata_env, value):
+    """A dry run must refuse what ``start()`` refuses before it spawns.
+
+    A consumer preflights the launch with ``build_argv()`` before it unloads the
+    host's own engine, so a stop budget ``start()`` rejects must fail here and not
+    after the unload.
+    """
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    clean_strata_env.setenv("CARETAKER_STRATA_STOP_TIMEOUT", value)
+    calls, _ = _capture_spawn(clean_strata_env)
+
+    with pytest.raises(StrataConfigError, match="CARETAKER_STRATA_STOP_TIMEOUT"):
+        StrataServerProcess().build_argv()
+    assert calls == []
+
+
 async def test_stop_discards_the_ready_file_it_owns(clean_strata_env, tmp_path, monkeypatch):
     """After a clean stop the engine is gone, so its ready file must be gone too."""
     ready = tmp_path / "strata.ready.json"
@@ -1440,5 +1515,8 @@ async def test_ready_file_is_authoritative_over_an_explicit_url(clean_strata_env
     clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", _write_ready_file(tmp_path, payload))
     probes = _fake_http(clean_strata_env, lambda request: httpx.Response(200))
 
-    assert await StrataServerProcess().health_ok("http://192.0.2.20:9999") is False
+    process = StrataServerProcess()
+    process._proc = _FakeChild()
+
+    assert await process.health_ok("http://192.0.2.20:9999") is False
     assert probes == []
