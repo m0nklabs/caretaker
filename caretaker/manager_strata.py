@@ -300,20 +300,26 @@ def _ready_from_file(path: str) -> bool:
     the model finishes loading. "The file exists" is therefore not readiness —
     reporting ready here would let ``ensure`` skip a model that is still
     loading. Anything the probe cannot read as ready (missing file, empty file,
-    invalid JSON, a missing field, a different string) is not ready; this is a
-    probe, so it returns ``False`` and never raises.
+    undecodable bytes, invalid JSON, a missing field, a different string) is not
+    ready; this is a probe, so it returns ``False`` and never raises.
     """
     try:
-        # A path that cannot be resolved (``~user`` for a missing user) is just
-        # another unreadable readiness source for a probe: ``_resolve_ready_file``
-        # raises ``StrataConfigError``, which is a ``ValueError``, and a probe
-        # returns ``False`` and never raises.
         payload = json.loads(_resolve_ready_file(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        if not isinstance(payload, dict):
+            return False
+        return all(payload.get(field) == READY_STATE for field in READY_STATE_FIELDS)
+    except Exception:  # noqa: BLE001 - a probe answers "not ready", never raises
+        # Deliberately the whole ``Exception`` range, not one tuple entry per
+        # round: a path that cannot be resolved (``~user`` → StrataConfigError),
+        # ``PermissionError``/``IsADirectoryError`` on the read, invalid UTF-8
+        # (``UnicodeDecodeError``), ``MemoryError`` on a huge file and
+        # ``RecursionError`` from ``json.loads`` on a payload nested past the
+        # recursion limit are all the same answer. The boundary is ``Exception``
+        # and must stay there: ``asyncio.CancelledError``, ``KeyboardInterrupt``
+        # and ``SystemExit`` are ``BaseException`` and have to keep propagating —
+        # a probe that swallowed them would disguise a cancellation as "not
+        # ready" and hide a shutdown.
         return False
-    if not isinstance(payload, dict):
-        return False
-    return all(payload.get(field) == READY_STATE for field in READY_STATE_FIELDS)
 
 
 class StrataServerProcess(ServerProcess):
@@ -329,6 +335,16 @@ class StrataServerProcess(ServerProcess):
     One CLI starts both layers: ``strata serve --profile CONFIG.json`` brings up
     the engine child, the port binding and the ready file, so there is no second
     entry point to launch.
+
+    Lifecycle invariant: ``_engine_down`` is set *before* the first await of any
+    transition that makes this adapter's engine unusable — a launch attempt or a
+    stop — and is cleared only by a spawn that actually landed. ``_proc`` is
+    dropped only once the tracked group is confirmed gone. Together that makes
+    ``stop()`` retryable while a handle exists: a cancelled or failed drain
+    leaves the engine down with the handle in place, so the next ``stop()``
+    finishes the job (a second signal is harmless), and a ``stop()`` on a cleared
+    handle is a no-op. ``_launching``/``_stopping`` additionally keep the two
+    operations from interleaving across their awaits.
 
     This adapter pins no GPU, because Strata's placement is not predictable:
     measured, an unlooped run put everything on the 3060 and ``--loop on`` put
@@ -466,7 +482,10 @@ class StrataServerProcess(ServerProcess):
         leader that leaves in 100 ms must not shorten its workers' drain. Success
         is reported only once the group is gone; a surviving group raises and
         keeps the handle, so a later ``stop()`` can retry instead of reporting a
-        stop that never happened.
+        stop that never happened. The engine is marked down as soon as the
+        shutdown begins, so a drain abandoned by cancellation cannot be reported
+        ready again — the retained handle is what lets the next ``stop()`` finish
+        it.
         """
         if self._launching:
             raise StrataAlreadyRunningError(
@@ -485,6 +504,13 @@ class StrataServerProcess(ServerProcess):
         # concurrent start() must not install a replacement the sweep would then
         # clear, nor delete the replacement's ready file.
         self._stopping = True
+        # Down from the moment the shutdown begins, not when it completes: the
+        # SIGTERM below goes out before the next await, so a cancelled or failed
+        # drain cannot undo it, and a ready file or buffered 200 that outlives it
+        # must not be trusted. ``finally`` releases ``_stopping`` only; the down
+        # state does not depend on it. The handle is kept until the group is
+        # confirmed gone, so a second stop() retries what this one abandoned.
+        self._engine_down = True
         self._generation += 1         # a probe in flight now describes a dead engine
         try:
             if proc.returncode is None:
@@ -516,8 +542,10 @@ class StrataServerProcess(ServerProcess):
 
             await self._sweep_group(proc, deadline)
             self._clear_ready_file(_env("CARETAKER_STRATA_READY_FILE") or None, strict=False)
+            # Last step: only a confirmed-dead group may drop the handle. Until
+            # here (including every cancelled or failed attempt above) it stays,
+            # so the engine is down *and* stoppable rather than neither.
             self._proc = None
-            self._engine_down = True
         finally:
             self._stopping = False
 

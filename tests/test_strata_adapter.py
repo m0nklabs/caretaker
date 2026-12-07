@@ -603,6 +603,92 @@ async def test_unparseable_ready_file_is_not_ready_and_never_raises(
     assert await process.health_ok() is False
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param("[" * 200_000 + "]" * 200_000, id="nested-past-the-recursion-limit"),
+        pytest.param(b"\xff\xfe\x00ready", id="invalid-utf8"),
+    ],
+)
+async def test_a_ready_file_that_cannot_be_decoded_is_not_ready(
+    clean_strata_env, tmp_path, raw
+):
+    """The parse is part of the probe: a decode failure is a No, not an exception.
+
+    ``json.loads`` raises ``RecursionError`` (a ``RuntimeError``) on a payload
+    nested past the recursion limit; the old ``(OSError, ValueError)`` tuple let it
+    escape ``health_ok()``. Invalid UTF-8 (``UnicodeDecodeError``) is the same
+    class of failure and is pinned here next to it: whatever the file holds, a
+    probe answers "not ready".
+    """
+    path = tmp_path / "strata.ready.json"
+    path.write_bytes(raw if isinstance(raw, bytes) else raw.encode())
+    clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", str(path))
+
+    process = StrataServerProcess()
+    process._proc = _FakeChild()
+
+    assert await process.health_ok() is False
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param(PermissionError(13, "Permission denied"), id="permission-denied"),
+        pytest.param(IsADirectoryError(21, "Is a directory"), id="path-is-a-directory"),
+        pytest.param(MemoryError(), id="file-too-large-to-read"),
+    ],
+)
+async def test_a_ready_file_that_cannot_be_read_is_not_ready(
+    clean_strata_env, tmp_path, monkeypatch, failure
+):
+    """The read side of the same class: exhausted memory and a bad path are a No."""
+    path = tmp_path / "strata.ready.json"
+    path.write_text(json.dumps(READY_PAYLOAD), encoding="utf-8")
+    clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", str(path))
+
+    def read_text(self, *args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+
+    process = StrataServerProcess()
+    process._proc = _FakeChild()
+
+    assert await process.health_ok() is False
+
+
+@pytest.mark.parametrize(
+    "stop",
+    [
+        pytest.param(KeyboardInterrupt(), id="keyboard-interrupt"),
+        pytest.param(SystemExit(1), id="system-exit"),
+        pytest.param(asyncio.CancelledError(), id="cancelled"),
+    ],
+)
+async def test_the_ready_file_probe_lets_base_exceptions_propagate(
+    clean_strata_env, tmp_path, monkeypatch, stop
+):
+    """The probe's boundary is ``Exception``, never ``BaseException``.
+
+    Swallowing these would turn a cancelled task into a "not ready" answer and
+    hide a Ctrl-C: cancellation and shutdown must reach the caller untouched.
+    """
+    path = tmp_path / "strata.ready.json"
+    clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", str(path))
+
+    def read_text(self, *args, **kwargs):
+        raise stop
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+
+    process = StrataServerProcess()
+    process._proc = _FakeChild()
+
+    with pytest.raises(type(stop)):
+        await process.health_ok()
+
+
 async def test_missing_ready_file_is_not_ready_and_uses_no_http(clean_strata_env, tmp_path):
     """Configured but not written yet means "not started", not "probing elsewhere"."""
     clean_strata_env.setenv(
@@ -647,6 +733,15 @@ async def test_connection_error_is_not_ready(clean_strata_env):
 
     assert await StrataServerProcess().health_ok() is False
     assert probes == ["/v1/models"]
+
+
+async def test_a_probe_endpoint_that_cannot_be_resolved_is_not_ready(clean_strata_env):
+    """Resolving the endpoint is inside the probe guard: bad config is a No too."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PORT", "soon")
+    probes = _fake_http(clean_strata_env, lambda request: httpx.Response(200))
+
+    assert await StrataServerProcess().health_ok() is False
+    assert probes == [], "an unusable endpoint must not send a request"
 
 
 async def test_endpoint_derives_from_host_and_port_when_no_url_is_set(clean_strata_env):
@@ -1152,6 +1247,49 @@ async def test_stop_is_refused_while_a_launch_is_in_flight(clean_strata_env, mon
     assert process._proc is not None and process._proc.pid == 6200
 
 
+async def test_a_cancelled_launch_leaves_the_adapter_down_and_startable(
+    clean_strata_env, monkeypatch
+):
+    """The launch reserves its state before the spawn awaits, so a cancel cannot
+    leave a stale "ready" or a half-claimed adapter behind.
+
+    ``asyncio`` kills a child whose ``create_subprocess_exec`` is cancelled, so
+    there is nothing to reap here — but no handle may be installed and the
+    adapter must stay down until a later spawn actually lands.
+    """
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    gate = asyncio.Event()
+    calls: list[tuple] = []
+
+    async def yielding_exec(*args, **kwargs):
+        calls.append(args)
+        await gate.wait()
+        return _FakeChild(pid=6300)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", yielding_exec)
+    process = StrataServerProcess()
+    launch = asyncio.create_task(process.start())
+    for _ in range(20):
+        await asyncio.sleep(0)
+        if calls:
+            break
+    assert calls, "the launch must be suspended in the spawn"
+
+    launch.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await launch
+
+    assert process._launching is False, "the reservation is released, not stuck"
+    assert process._proc is None, "a cancelled spawn installs no handle"
+    assert process._engine_down is True
+    assert await process.health_ok() is False, "a cancelled launch is never ready"
+
+    gate.set()
+    await process.start()
+    assert process._proc is not None and process._proc.pid == 6300
+    assert process._engine_down is False, "only a landed spawn clears the down state"
+
+
 async def test_start_is_refused_while_a_stop_is_in_flight(clean_strata_env, monkeypatch):
     """A start during a drain must not install a handle the sweep would then clear."""
     clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
@@ -1199,6 +1337,58 @@ async def test_a_second_stop_is_refused_while_the_first_drains(clean_strata_env,
     child.release()
     await first
     assert process._proc is None
+
+
+async def test_a_cancelled_stop_leaves_the_engine_down_and_retryable(
+    clean_strata_env, tmp_path, monkeypatch
+):
+    """A drain that cannot be undone is down, and the handle makes it retryable.
+
+    Cancelling the stop task after SIGTERM must not resurrect readiness: the
+    signal is out and the engine is seconds from gone, whatever its unchanged
+    ready file says. The handle has to survive so a second ``stop()`` can finish
+    the bookkeeping the cancelled one abandoned.
+    """
+    ready = tmp_path / "strata.ready.json"
+    ready.write_text(json.dumps(READY_PAYLOAD), encoding="utf-8")
+    clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", str(ready))
+    clean_strata_env.setenv("CARETAKER_STRATA_STOP_TIMEOUT", "5")
+    child = _StubbornChild()
+    recorder = _record_signals(monkeypatch, child, release_on=set())
+
+    process = StrataServerProcess()
+    process._proc = child
+    assert await process.health_ok() is True, "the engine is ready before the stop"
+
+    stopping = asyncio.create_task(process.stop())
+    for _ in range(20):
+        await asyncio.sleep(0)
+        if process._stopping and recorder.signals:
+            break
+    assert [sig for _, sig, _ in recorder.signals] == [signal.SIGTERM], (
+        "the cancellation must land after SIGTERM, during the drain"
+    )
+
+    stopping.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stopping
+
+    assert process._stopping is False, "finally still releases the lifecycle lock"
+    assert process._proc is child, "the handle must survive so stop() can be retried"
+    assert await process.health_ok() is False, (
+        "the SIGTERM is out and cannot be undone: the engine is down"
+    )
+
+    child.release()                  # the abandoned drain finishes on its own
+    await process.stop()             # the retry completes the bookkeeping
+
+    assert process._proc is None
+    assert process._engine_down is True
+    assert [sig for _, sig, _ in recorder.signals] == [signal.SIGTERM, signal.SIGTERM]
+    probes = _fake_http(clean_strata_env, lambda request: httpx.Response(200))
+    assert await process.health_ok() is False
+    assert probes == []
+    assert not ready.exists(), "the retry removes the ready file it owns"
 
 
 async def test_a_probe_during_the_drain_is_never_ready(
@@ -1572,6 +1762,8 @@ async def test_a_leader_that_survives_sigkill_raises_and_keeps_the_handle(
         await asyncio.wait_for(process.stop(), timeout=2.0)
 
     assert process._proc is child, "a surviving process must stay stoppable"
+    assert process._engine_down is True, "a failed kill is still a shutdown"
+    assert await process.health_ok() is False, "an engine we cannot kill is not ready"
 
 
 async def test_a_group_that_survives_the_sweep_raises_and_keeps_the_handle(
@@ -1598,6 +1790,7 @@ async def test_a_group_that_survives_the_sweep_raises_and_keeps_the_handle(
 
     assert [sig for _, sig, _ in recorder.signals] == [signal.SIGTERM, signal.SIGKILL]
     assert process._proc is child
+    assert process._engine_down is True, "a sweep that failed is still a shutdown"
 
 
 # ------------------------------------------------- 4. crash introspection defaults
