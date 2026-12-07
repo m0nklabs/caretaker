@@ -339,12 +339,14 @@ class StrataServerProcess(ServerProcess):
     Lifecycle invariant: ``_engine_down`` is set *before* the first await of any
     transition that makes this adapter's engine unusable — a launch attempt or a
     stop — and is cleared only by a spawn that actually landed. ``_proc`` is
-    dropped only once the tracked group is confirmed gone. Together that makes
-    ``stop()`` retryable while a handle exists: a cancelled or failed drain
-    leaves the engine down with the handle in place, so the next ``stop()``
-    finishes the job (a second signal is harmless), and a ``stop()`` on a cleared
-    handle is a no-op. ``_launching``/``_stopping`` additionally keep the two
-    operations from interleaving across their awaits.
+    dropped only once the tracked group is confirmed gone, and a cancelled spawn
+    that already produced a child keeps its handle (down) instead of discarding
+    it. Together that makes ``stop()`` retryable while a handle exists: a
+    cancelled or failed drain leaves the engine down with the handle in place, so
+    the next ``stop()`` finishes the job (a second signal is harmless), a
+    ``stop()`` on a cleared handle is a no-op, and a cancelled launch is not a
+    way to orphan a process group. ``_launching``/``_stopping`` additionally keep
+    the two operations from interleaving across their awaits.
 
     This adapter pins no GPU, because Strata's placement is not predictable:
     measured, an unlooped run put everything on the 3060 and ``--loop on`` put
@@ -381,7 +383,15 @@ class StrataServerProcess(ServerProcess):
         return _validate_launch().argv()
 
     async def start(self) -> None:
-        """Spawn ``strata serve`` in its own session; the argv comes from the env contract."""
+        """Spawn ``strata serve`` in its own session; the argv comes from the env contract.
+
+        The spawn is shielded: a cancellation cannot discard a child that already
+        exists (asyncio's own cleanup SIGKILLs the direct child only, so a
+        supervisor that forked workers would leave them in a group no handle can
+        reach). When the cancellation wins the await, the handle is still taken
+        from the spawn and installed — the engine stays down, because this start
+        never returned — so ``stop()`` can reap the group instead.
+        """
         # Every input this method could reject before spawning, validated first —
         # and by the same function the dry run uses, so the two cannot diverge.
         spec = _validate_launch()
@@ -402,17 +412,59 @@ class StrataServerProcess(ServerProcess):
             # the probe would read it as the replacement's own readiness — so it
             # must go, and if it cannot go, the replacement must not start.
             self._clear_ready_file(spec.ready_file, strict=True)
-            proc = await asyncio.create_subprocess_exec(
-                *argv,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-                start_new_session=True,
+            spawn = asyncio.ensure_future(
+                asyncio.create_subprocess_exec(
+                    *argv,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                    start_new_session=True,
+                )
             )
+            try:
+                proc = await asyncio.shield(spawn)
+            except asyncio.CancelledError:
+                proc = await self._spawned_handle(spawn)
+                if proc is not None:
+                    # Adopted, but down: this start never returned, so nothing
+                    # vouches for the engine. The handle is what makes the group
+                    # reachable for stop() instead of leaking it untracked.
+                    self._proc = proc
+                    logger.warning(
+                        "strata: start cancelled after spawning pid %s; the engine "
+                        "is down and stop() can still reap its group",
+                        proc.pid,
+                    )
+                raise
         finally:
             self._launching = False
         self._proc = proc
         self._engine_down = False
         logger.info("strata: started pid %s (%s)", proc.pid, argv[0])
+
+    @staticmethod
+    async def _spawned_handle(
+        spawn: asyncio.Future[asyncio.subprocess.Process],
+    ) -> asyncio.subprocess.Process | None:
+        """Wait out a shielded spawn and return the handle it produced, if any.
+
+        Only the outer await is cancellable — ``start()`` shielded the task — so
+        every cancellation is re-awaited instead of discarding a child that may
+        already exist. ``None`` means the spawn itself failed while the
+        cancellation was in flight: there is no child to adopt.
+        """
+        while True:
+            try:
+                return await asyncio.shield(spawn)
+            except asyncio.CancelledError:
+                if spawn.cancelled():
+                    # The task itself was cancelled (loop teardown), not the
+                    # await: there is no handle coming, and re-awaiting would
+                    # spin forever.
+                    return None
+                # Our cancellation, not the spawn's: its result is still owed.
+                continue
+            except Exception:  # noqa: BLE001 - the spawn produced no child
+                return None
 
     async def health_ok(self, url: str | None = None) -> bool:
         """Return True when Strata reports ready.
