@@ -1,0 +1,305 @@
+"""Strata engine adapter — the ``ServerProcess`` implementation for Strata.
+
+Caretaker is "one controller, many engines": it owns the lifecycle contract
+(start, stop, readiness, crash introspection) and nothing about how a
+particular engine launches. This module is the Strata side of that seam,
+sibling to the llama.cpp processes in :mod:`caretaker.manager` — it is not a
+consumer module: it adds no control endpoint, and ``caretaker.server`` keeps
+talking to ``ServerProcess`` only. The profile is a *start* parameter, because
+``strata serve`` requires ``--profile CONFIG.json``: switching profiles is a
+restart, never a runtime call.
+
+Launch contract (see issue #36 for the measured ``strata serve --help``):
+``strata serve --profile CONFIG.json [--engine ...] [--host ...] [--port ...]
+[--ready-file ...]``, plus optional ``CARETAKER_STRATA_EXTRA_ARGS``. Strata
+exposes no ``/health``: readiness is the ``--ready-file`` payload (whose
+``api_state`` and ``model_state`` are deliberately separate) or
+``GET /v1/models``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import shlex
+import signal
+from dataclasses import dataclass
+from pathlib import Path
+
+import httpx
+
+from .manager import DEFAULT_HEALTH_TIMEOUT, ServerProcess
+
+logger = logging.getLogger("caretaker.manager_strata")
+
+# The two states Strata reports separately in its ready file. They are not
+# redundant: ``api_state`` is the HTTP layer (port bound, serving) and
+# ``model_state`` is the model behind it, so "api up, model still loading" is a
+# real and frequent state. Only both at ``ready`` means the engine is usable.
+READY_STATE = "ready"
+READY_STATE_FIELDS = ("api_state", "model_state")
+
+# Defaults that match this host: the control-tree binary, and port 11460 — the
+# reserved Strata port (8080/8081, the distribution defaults, are taken).
+DEFAULT_STRATA_BIN = "/home/flip/strata/control/bin/strata"
+DEFAULT_STRATA_HOST = "127.0.0.1"
+DEFAULT_STRATA_PORT = 11460
+DEFAULT_STRATA_ENGINE = "strata"
+
+# Strata's own ``--shutdown-timeout`` default is 30 s: the host drains its
+# in-flight work before exiting. The stop budget must outlive that drain, or
+# caretaker would SIGKILL a shutdown it deliberately asked for; hence 35 s
+# instead of ``DirectServerProcess``'s 5 s.
+DEFAULT_STRATA_STOP_TIMEOUT = 35.0
+
+# Strata's OpenAI-compatible model listing is its readiness probe: there is no
+# ``/health`` endpoint in the distribution.
+READY_PATH = "/v1/models"
+
+# SIGKILL is unblockable, so the group dies near-instantly; this only bounds
+# the reap so a wedged kernel state cannot hang ``stop()`` forever.
+SIGKILL_REAP_TIMEOUT = 5.0
+
+
+class StrataConfigError(ValueError):
+    """A required Strata launch value is missing or unusable.
+
+    Raised from ``start()`` *before* anything is spawned, so a misconfigured
+    launch never leaves a half-started engine behind.
+    """
+
+
+@dataclass(frozen=True)
+class _LaunchSpec:
+    """The resolved ``strata serve`` argv inputs, built from the env contract."""
+
+    binary: str
+    profile: str
+    host: str
+    port: int
+    engine: str
+    ready_file: str | None
+    extra_args: tuple[str, ...]
+
+    def argv(self) -> list[str]:
+        """Return the exact argv list — no shell, no string interpolation."""
+        argv = [
+            self.binary,
+            "serve",
+            "--profile",
+            self.profile,
+            "--host",
+            self.host,
+            "--port",
+            str(self.port),
+            "--engine",
+            self.engine,
+        ]
+        if self.ready_file:
+            # Passing this is what makes the ready-file probe meaningful: the
+            # file only appears because the engine was told where to write it.
+            argv.extend(["--ready-file", self.ready_file])
+        argv.extend(self.extra_args)
+        return argv
+
+
+def _env(name: str, default: str = "") -> str:
+    """Read an env var, treating whitespace-only as unset."""
+    return os.environ.get(name, default).strip()
+
+
+def _env_int(name: str, default: int) -> int:
+    """Read an integer env var, rejecting non-numeric values instead of guessing."""
+    raw = _env(name)
+    if not raw:
+        return default
+    try:
+        return int(raw, 10)
+    except ValueError as exc:
+        raise StrataConfigError(f"{name} must be an integer, got {raw!r}") from exc
+
+
+def _env_float(name: str, default: float) -> float:
+    """Read a float env var, rejecting non-numeric values instead of guessing."""
+    raw = _env(name)
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError as exc:
+        raise StrataConfigError(f"{name} must be a number, got {raw!r}") from exc
+
+
+def _launch_spec() -> _LaunchSpec:
+    """Resolve the env contract into a launch spec, or fail with a typed error.
+
+    Only presence of ``CARETAKER_STRATA_PROFILE`` is validated here: whether the
+    ``CONFIG.json`` behind it parses is Strata's own verdict, and caretaker must
+    not second-guess a path it does not own.
+    """
+    profile = _env("CARETAKER_STRATA_PROFILE")
+    if not profile:
+        raise StrataConfigError(
+            "CARETAKER_STRATA_PROFILE is required: `strata serve` takes a "
+            "CONFIG.json profile and cannot start without one"
+        )
+
+    port = _env_int("CARETAKER_STRATA_PORT", DEFAULT_STRATA_PORT)
+    if not 1 <= port <= 65535:
+        raise StrataConfigError(f"CARETAKER_STRATA_PORT must be 1-65535, got {port}")
+
+    extra_raw = _env("CARETAKER_STRATA_EXTRA_ARGS")
+    return _LaunchSpec(
+        binary=_env("CARETAKER_STRATA_BIN", DEFAULT_STRATA_BIN),
+        profile=profile,
+        host=_env("CARETAKER_STRATA_HOST", DEFAULT_STRATA_HOST),
+        port=port,
+        engine=_env("CARETAKER_STRATA_ENGINE", DEFAULT_STRATA_ENGINE),
+        ready_file=_env("CARETAKER_STRATA_READY_FILE") or None,
+        extra_args=tuple(shlex.split(extra_raw)) if extra_raw else (),
+    )
+
+
+def _stop_timeout() -> float:
+    """Resolve the SIGTERM drain budget, honoring env at call time."""
+    timeout = _env_float("CARETAKER_STRATA_STOP_TIMEOUT", DEFAULT_STRATA_STOP_TIMEOUT)
+    if timeout <= 0:
+        raise StrataConfigError(
+            f"CARETAKER_STRATA_STOP_TIMEOUT must be positive, got {timeout}"
+        )
+    return timeout
+
+
+def _base_url() -> str:
+    """Resolve the Strata endpoint: explicit ``CARETAKER_STRATA_URL``, else host/port."""
+    explicit = _env("CARETAKER_STRATA_URL")
+    if explicit:
+        return explicit.rstrip("/")
+    host = _env("CARETAKER_STRATA_HOST", DEFAULT_STRATA_HOST)
+    port = _env_int("CARETAKER_STRATA_PORT", DEFAULT_STRATA_PORT)
+    return f"http://{host}:{port}"
+
+
+def _ready_from_file(path: str) -> bool:
+    """Return True only when Strata's ready file says both layers are ready.
+
+    The measured payload (issue #36) carries ``api_state`` and ``model_state``
+    as distinct fields, deliberately: the HTTP layer binds the port long before
+    the model finishes loading. "The file exists" is therefore not readiness —
+    reporting ready here would let ``ensure`` skip a model that is still
+    loading. Anything the probe cannot read as ready (missing file, empty file,
+    invalid JSON, a missing field, a different string) is not ready; this is a
+    probe, so it returns ``False`` and never raises.
+    """
+    try:
+        payload = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(payload, dict):
+        return False
+    return all(payload.get(field) == READY_STATE for field in READY_STATE_FIELDS)
+
+
+class StrataServerProcess(ServerProcess):
+    """Start and stop the Strata API layer as a ``ServerProcess``.
+
+    The engine runs in its own session/process group (``start_new_session``) so
+    ``stop()`` terminates the whole tree, workers included, exactly like
+    ``DirectServerProcess``. Readiness reads the ready file's ``api_state`` and
+    ``model_state`` (no HTTP) when one is configured, and otherwise probes
+    ``GET /v1/models``; the distribution has no ``/health``.
+
+    One CLI starts both layers: ``strata serve --profile CONFIG.json`` brings up
+    the engine child, the port binding and the ready file, so there is no second
+    entry point to launch.
+
+    Crash introspection (``restart_count``/``is_failed``/``crash_error``/
+    ``service_exit_code``) stays on the ``ServerProcess`` defaults on purpose:
+    those answer from systemd and journald, and this engine is a bare child
+    process with neither — the ABC defaults are the honest answer, and
+    inventing a private log scraper would claim evidence caretaker does not
+    have.
+    """
+
+    def __init__(self) -> None:
+        self._proc: asyncio.subprocess.Process | None = None
+
+    def build_argv(self) -> list[str]:
+        """Return the argv ``start()`` would exec, or raise :class:`StrataConfigError`."""
+        return _launch_spec().argv()
+
+    async def start(self) -> None:
+        """Spawn ``strata serve`` in its own session; the argv comes from the env contract."""
+        argv = self.build_argv()
+        self._proc = await asyncio.create_subprocess_exec(
+            *argv,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        logger.info("strata: started pid %s (%s)", self._proc.pid, argv[0])
+
+    async def health_ok(self, url: str | None = None) -> bool:
+        """Return True when Strata reports ready.
+
+        A configured ``CARETAKER_STRATA_READY_FILE`` is authoritative and costs
+        no network call: the file must parse and say ``api_state == "ready"``
+        *and* ``model_state == "ready"``. A missing, empty, malformed or
+        still-loading file is ``False`` — no HTTP fallback, because the engine
+        told us its own state and guessing past it would hide a load in
+        progress. With no ready file configured, ``GET /v1/models`` is the
+        probe (200 = ready) — never ``/health``, which Strata does not serve.
+        ``url`` overrides the env-derived base, so a caller that injected its
+        own endpoint (``Caretaker.server_url``) stays authoritative.
+        """
+        ready_file = _env("CARETAKER_STRATA_READY_FILE")
+        if ready_file:
+            return _ready_from_file(ready_file)
+        try:
+            async with httpx.AsyncClient(timeout=DEFAULT_HEALTH_TIMEOUT) as client:
+                resp = await client.get(f"{url.rstrip('/') if url else _base_url()}{READY_PATH}")
+            return resp.status_code == 200
+        except Exception:  # noqa: BLE001 - unreachable/!200 is "not ready", not an error
+            return False
+
+    async def stop(self) -> None:
+        """Drain-then-kill the engine's process group, logging which route ran."""
+        proc = self._proc
+        if proc is None:
+            return
+        if proc.returncode is None:
+            timeout = _stop_timeout()
+            self._signal_group(proc, signal.SIGTERM)
+            logger.info(
+                "strata: SIGTERM to group of pid %s; drain budget %.1fs", proc.pid, timeout
+            )
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=timeout)
+                logger.info("strata: stopped on SIGTERM within the drain budget")
+            except TimeoutError:
+                self._signal_group(proc, signal.SIGKILL)
+                logger.warning(
+                    "strata: SIGTERM drain exceeded %.1fs; SIGKILL to group of pid %s",
+                    timeout,
+                    proc.pid,
+                )
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=SIGKILL_REAP_TIMEOUT)
+                except TimeoutError:
+                    logger.error("strata: group of pid %s survived SIGKILL", proc.pid)
+        self._proc = None
+
+    @staticmethod
+    def _signal_group(proc: asyncio.subprocess.Process, sig: signal.Signals) -> None:
+        """Signal the whole process group, tolerating an already-gone group."""
+        try:
+            os.killpg(os.getpgid(proc.pid), sig)
+        except ProcessLookupError:
+            return
+        except Exception:  # noqa: BLE001 - degrade to the single process we own
+            try:
+                proc.kill() if sig == signal.SIGKILL else proc.terminate()
+            except ProcessLookupError:
+                pass
