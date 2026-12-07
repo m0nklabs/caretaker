@@ -263,10 +263,15 @@ class StrataServerProcess(ServerProcess):
     async def start(self) -> None:
         """Spawn ``strata serve`` in its own session; the argv comes from the env contract."""
         spec = _launch_spec()
+        # Validate the stop budget before spawning: an engine this adapter could
+        # not stop (every stop() would raise on the bad value) is worse than no
+        # engine at all.
+        _stop_timeout()
         # A ready file left by a previous instance still reports THAT instance's
         # api_state/model_state. Until the replacement rewrites it, the probe
-        # would read it as the replacement's own readiness, so drop it first.
-        self._clear_ready_file(spec.ready_file)
+        # would read it as the replacement's own readiness — so it must go, and
+        # if it cannot go, the replacement must not start.
+        self._clear_ready_file(spec.ready_file, strict=True)
         argv = spec.argv()
         self._proc = await asyncio.create_subprocess_exec(
             *argv,
@@ -351,7 +356,7 @@ class StrataServerProcess(ServerProcess):
                     ) from exc
 
         await self._sweep_group(proc, deadline)
-        self._clear_ready_file(_env("CARETAKER_STRATA_READY_FILE") or None)
+        self._clear_ready_file(_env("CARETAKER_STRATA_READY_FILE") or None, strict=False)
         self._proc = None
 
     async def _sweep_group(self, proc: asyncio.subprocess.Process, deadline: float) -> None:
@@ -379,13 +384,24 @@ class StrataServerProcess(ServerProcess):
         )
 
     @staticmethod
-    def _clear_ready_file(ready_file: str | None) -> None:
-        """Remove a ready file this adapter owns; a stale "ready" outliving its engine lies."""
+    def _clear_ready_file(ready_file: str | None, *, strict: bool) -> None:
+        """Remove a ready file this adapter owns; a stale "ready" outliving its engine lies.
+
+        ``strict`` is for ``start()``: readiness that cannot be disowned must block
+        the start, or the probe would report the previous instance's states for the
+        replacement. ``stop()`` only warns — the process is already gone, and the
+        next ``start()`` is the gate that refuses to inherit the file.
+        """
         if not ready_file:
             return
         try:
             Path(ready_file).expanduser().unlink(missing_ok=True)
-        except OSError as exc:  # pragma: no cover - depends on an unwritable path
+        except OSError as exc:
+            if strict:
+                raise StrataConfigError(
+                    f"cannot remove the stale Strata ready file {ready_file!r} ({exc}); "
+                    "it would report a previous instance's readiness"
+                ) from exc
             logger.warning("strata: cannot remove ready file %s: %s", ready_file, exc)
 
     @staticmethod

@@ -28,6 +28,7 @@ import logging
 import os
 import signal
 import time
+from contextlib import contextmanager
 
 import httpx
 import pytest
@@ -118,6 +119,24 @@ class _StubbornChild(_FakeChild):
     async def wait(self) -> int | None:
         await self._released.wait()
         return self.returncode
+
+
+@contextmanager
+def caplog_at_warning():
+    """Collect WARNING records from this module for one block."""
+    records: list[logging.LogRecord] = []
+
+    class _Collector(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    handler = _Collector(level=logging.WARNING)
+    logger = logging.getLogger("caretaker.manager_strata")
+    logger.addHandler(handler)
+    try:
+        yield records
+    finally:
+        logger.removeHandler(handler)
 
 
 class _GroupRecorder:
@@ -780,6 +799,54 @@ async def test_start_discards_a_previous_instances_ready_file(clean_strata_env, 
     probes = _fake_http(clean_strata_env, lambda request: httpx.Response(200))
     assert await process.health_ok() is False
     assert probes == []
+
+
+async def test_start_refuses_when_stale_readiness_cannot_be_removed(clean_strata_env, tmp_path):
+    """An undeletable ready file must block the start, not be inherited.
+
+    A directory is used instead of a mode bit: ``unlink`` fails on it for root
+    too, so the test does not depend on the runner's privileges.
+    """
+    ready = tmp_path / "strata.ready.json"
+    ready.mkdir()
+    clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", str(ready))
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    calls, _ = _capture_spawn(clean_strata_env)
+
+    with pytest.raises(StrataConfigError, match="ready file"):
+        await StrataServerProcess().start()
+
+    assert calls == [], "an engine must not start while stale readiness survives it"
+
+
+async def test_stop_still_completes_when_cleanup_fails(clean_strata_env, tmp_path, monkeypatch):
+    """A failed cleanup after a real stop is a warning; the start path is the gate."""
+    ready = tmp_path / "strata.ready.json"
+    ready.mkdir()
+    clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", str(ready))
+    child = _StubbornChild()
+    _record_signals(monkeypatch, child, release_on={signal.SIGTERM})
+
+    process = StrataServerProcess()
+    process._proc = child
+
+    with caplog_at_warning() as records:
+        await process.stop()
+
+    assert process._proc is None
+    assert any("cannot remove ready file" in r.message for r in records)
+
+
+@pytest.mark.parametrize("value", ["0", "nan", "soon"])
+async def test_invalid_stop_budget_blocks_the_start(clean_strata_env, value):
+    """An engine this adapter cannot stop must not be launched in the first place."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    clean_strata_env.setenv("CARETAKER_STRATA_STOP_TIMEOUT", value)
+    calls, _ = _capture_spawn(clean_strata_env)
+
+    with pytest.raises(StrataConfigError, match="CARETAKER_STRATA_STOP_TIMEOUT"):
+        await StrataServerProcess().start()
+    assert calls == []
 
 
 async def test_stop_discards_the_ready_file_it_owns(clean_strata_env, tmp_path, monkeypatch):
