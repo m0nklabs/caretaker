@@ -310,6 +310,10 @@ class StrataServerProcess(ServerProcess):
         self._engine_down = False
         self._launching = False
         self._stopping = False
+        # Monotone lifecycle counter: start() and stop() bump it before their
+        # first await, so a probe can tell that the engine generation it started
+        # against is gone — even when the replacement is healthy again.
+        self._generation = 0
 
     def build_argv(self) -> list[str]:
         """Return the argv ``start()`` would exec, or raise for anything ``start()``
@@ -336,6 +340,7 @@ class StrataServerProcess(ServerProcess):
         # concurrent start() calls would otherwise both pass the guard and
         # overwrite each other's handle, orphaning one process group.
         self._launching = True
+        self._generation += 1         # the engine this probe may see is now gone
         self._engine_down = True      # nothing of ours is usable until the spawn lands
         try:
             # A ready file left by a previous instance still reports THAT
@@ -378,11 +383,16 @@ class StrataServerProcess(ServerProcess):
         if ready_file and self._proc is not None:
             return _ready_from_file(ready_file)
         try:
+            generation = self._generation
             async with httpx.AsyncClient(timeout=DEFAULT_HEALTH_TIMEOUT) as client:
                 resp = await client.get(f"{url.rstrip('/') if url else _base_url()}{READY_PATH}")
-            # The request is an await: a stop (or a failed restart) can complete
-            # while it is in flight, and then this 200 describes an engine that no
-            # longer exists. Re-check before believing a buffered response.
+            # The request is an await: a stop, or a stop followed by a replacement
+            # start, can complete while it is in flight. A buffered 200 then
+            # describes an engine of an earlier generation, and with the
+            # replacement alive the down/exit re-check below cannot see that —
+            # so the generation must not have moved either.
+            if self._generation != generation:
+                return False
             if self._engine_unusable():
                 return False
             return resp.status_code == 200
@@ -426,6 +436,7 @@ class StrataServerProcess(ServerProcess):
         # concurrent start() must not install a replacement the sweep would then
         # clear, nor delete the replacement's ready file.
         self._stopping = True
+        self._generation += 1         # a probe in flight now describes a dead engine
         try:
             if proc.returncode is None:
                 self._signal_group(proc, signal.SIGTERM)

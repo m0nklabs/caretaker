@@ -740,6 +740,83 @@ async def test_a_probe_overtaken_by_a_stop_is_not_ready(clean_strata_env, monkey
     assert await probe is False, "the response describes an engine that is gone"
 
 
+async def test_a_probe_overtaken_by_a_stop_and_restart_is_not_ready(
+    clean_strata_env, monkeypatch
+):
+    """A buffered 200 from engine A must not report its replacement B as ready.
+
+    The stop() above is caught by the re-check because it leaves nothing tracked
+    and marks the adapter down. This is the harder shape: the probe starts
+    against A, A is stopped, B is started, and only then does A's response
+    arrive. The tracked child (B) is alive and ``_engine_down`` is clear, so the
+    process/down re-check alone cannot tell that the 200 belongs to a generation
+    that is gone.
+    """
+    gate = asyncio.Event()
+    transport = _GatedTransport(gate, httpx.Response(200, json={"object": "list"}))
+    monkeypatch.setattr(
+        manager_strata.httpx,
+        "AsyncClient",
+        lambda **kwargs: _REAL_ASYNC_CLIENT(transport=transport, **kwargs),
+    )
+    old_child = _StubbornChild(pid=4242)
+    _record_signals(monkeypatch, old_child, release_on={signal.SIGTERM})
+
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    replacement = _FakeChild(pid=5252)
+    calls, _ = _capture_spawn(clean_strata_env, replacement)
+
+    process = StrataServerProcess()
+    process._proc = old_child
+    probe = asyncio.create_task(process.health_ok())
+    for _ in range(20):
+        await asyncio.sleep(0)
+        if transport.requests:
+            break
+    assert transport.requests, "the probe must be in flight before the restart"
+
+    await process.stop()             # engine A is gone ...
+    await process.start()            # ... and B is up, still loading
+    assert len(calls) == 1
+    assert process._proc is replacement
+    assert replacement.returncode is None
+
+    gate.set()
+    assert await probe is False, "the buffered 200 came from the stopped engine"
+
+
+async def test_a_probe_overtaken_by_a_child_crash_is_not_ready(
+    clean_strata_env, monkeypatch
+):
+    """A crash needs no start/stop: the generation is unchanged, the exit is not.
+
+    Kept separate from the restart race so the process/exit re-check stays pinned
+    on its own — the generation counter must not be the only guard.
+    """
+    gate = asyncio.Event()
+    transport = _GatedTransport(gate, httpx.Response(200, json={"object": "list"}))
+    monkeypatch.setattr(
+        manager_strata.httpx,
+        "AsyncClient",
+        lambda **kwargs: _REAL_ASYNC_CLIENT(transport=transport, **kwargs),
+    )
+
+    child = _FakeChild()
+    process = StrataServerProcess()
+    process._proc = child
+    probe = asyncio.create_task(process.health_ok())
+    for _ in range(20):
+        await asyncio.sleep(0)
+        if transport.requests:
+            break
+    assert transport.requests
+
+    child.returncode = 1             # the tracked engine died mid-probe
+    gate.set()
+
+    assert await probe is False, "a 200 buffered before the crash is stale"
+
+
 async def test_ready_file_path_that_cannot_be_expanded_is_not_ready(clean_strata_env):
     """``~missing-user/...`` raises RuntimeError from expanduser; a probe must not."""
     clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", "~no-such-user-zz/ready.json")
