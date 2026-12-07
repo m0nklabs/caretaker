@@ -34,7 +34,7 @@ from pathlib import Path
 import httpx
 import pytest
 from caretaker import manager_strata
-from caretaker.manager import DirectServerProcess, SystemdServerProcess
+from caretaker.manager_llamacpp import DirectServerProcess, SystemdServerProcess
 from caretaker.manager_strata import (
     StrataAlreadyRunningError,
     StrataConfigError,
@@ -493,10 +493,53 @@ async def test_ready_file_with_both_states_ready_is_ready_without_any_http(
     clean_strata_env, tmp_path
 ):
     """Both layers ready is the only ready state, and it costs no HTTP call."""
-    clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", _write_ready_file(tmp_path, READY_PAYLOAD))
+    clean_strata_env.setenv(
+        "CARETAKER_STRATA_READY_FILE", _write_ready_file(tmp_path, READY_PAYLOAD)
+    )
     probes = _fake_http(clean_strata_env, lambda request: httpx.Response(200))
 
-    assert await StrataServerProcess().health_ok() is True
+    process = StrataServerProcess()
+    process._proc = _FakeChild()      # the child whose engine wrote this file
+
+    assert await process.health_ok() is True
+    assert probes == []
+
+
+async def test_a_fresh_adapter_does_not_trust_a_ready_file_it_did_not_earn(
+    clean_strata_env, tmp_path
+):
+    """A "ready" file left by a killed engine must not vouch for the next adapter.
+
+    A fresh instance has ``_proc is None`` and ``_engine_down is False``, so the
+    payload alone would be the verdict — and a consumer's ``ensure`` would take its
+    idempotent fast path and never start an engine. With no handle, readiness is the
+    live probe, which a leftover file cannot imitate.
+    """
+    clean_strata_env.setenv(
+        "CARETAKER_STRATA_READY_FILE", _write_ready_file(tmp_path, READY_PAYLOAD)
+    )
+    probes = _fake_http(
+        clean_strata_env,
+        lambda request: (_ for _ in ()).throw(httpx.ConnectError("connection refused")),
+    )
+
+    assert await StrataServerProcess().health_ok() is False
+    assert probes == ["/v1/models"], "the live probe decides, not the leftover file"
+
+
+async def test_a_ready_file_is_authoritative_for_an_engine_that_has_a_handle(
+    clean_strata_env, tmp_path
+):
+    """The mirror case: a tracked live child makes the file authoritative, no HTTP."""
+    clean_strata_env.setenv(
+        "CARETAKER_STRATA_READY_FILE", _write_ready_file(tmp_path, READY_PAYLOAD)
+    )
+    probes = _fake_http(clean_strata_env, lambda request: httpx.Response(200))
+
+    process = StrataServerProcess()
+    process._proc = _FakeChild()
+
+    assert await process.health_ok() is True
     assert probes == []
 
 
@@ -512,7 +555,10 @@ async def test_ready_file_with_the_model_still_loading_is_not_ready(
     clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", _write_ready_file(tmp_path, payload))
     probes = _fake_http(clean_strata_env, lambda request: httpx.Response(200))
 
-    assert await StrataServerProcess().health_ok() is False
+    process = StrataServerProcess()
+    process._proc = _FakeChild()
+
+    assert await process.health_ok() is False
     assert probes == [], "a configured ready file must answer, not be raced by HTTP"
 
 
@@ -535,7 +581,10 @@ async def test_ready_file_without_both_states_ready_is_not_ready(
     clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", _write_ready_file(tmp_path, payload))
     probes = _fake_http(clean_strata_env, lambda request: httpx.Response(200))
 
-    assert await StrataServerProcess().health_ok() is False
+    process = StrataServerProcess()
+    process._proc = _FakeChild()
+
+    assert await process.health_ok() is False
     assert probes == []
 
 
@@ -548,7 +597,10 @@ async def test_unparseable_ready_file_is_not_ready_and_never_raises(
     path.write_text(raw, encoding="utf-8")
     clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", str(path))
 
-    assert await StrataServerProcess().health_ok() is False
+    process = StrataServerProcess()
+    process._proc = _FakeChild()
+
+    assert await process.health_ok() is False
 
 
 async def test_missing_ready_file_is_not_ready_and_uses_no_http(clean_strata_env, tmp_path):
@@ -558,7 +610,10 @@ async def test_missing_ready_file_is_not_ready_and_uses_no_http(clean_strata_env
     )
     probes = _fake_http(clean_strata_env, lambda request: httpx.Response(200))
 
-    assert await StrataServerProcess().health_ok() is False
+    process = StrataServerProcess()
+    process._proc = _FakeChild()
+
+    assert await process.health_ok() is False
     assert probes == []
 
 
@@ -685,11 +740,91 @@ async def test_a_probe_overtaken_by_a_stop_is_not_ready(clean_strata_env, monkey
     assert await probe is False, "the response describes an engine that is gone"
 
 
+async def test_a_probe_overtaken_by_a_stop_and_restart_is_not_ready(
+    clean_strata_env, monkeypatch
+):
+    """A buffered 200 from engine A must not report its replacement B as ready.
+
+    The stop() above is caught by the re-check because it leaves nothing tracked
+    and marks the adapter down. This is the harder shape: the probe starts
+    against A, A is stopped, B is started, and only then does A's response
+    arrive. The tracked child (B) is alive and ``_engine_down`` is clear, so the
+    process/down re-check alone cannot tell that the 200 belongs to a generation
+    that is gone.
+    """
+    gate = asyncio.Event()
+    transport = _GatedTransport(gate, httpx.Response(200, json={"object": "list"}))
+    monkeypatch.setattr(
+        manager_strata.httpx,
+        "AsyncClient",
+        lambda **kwargs: _REAL_ASYNC_CLIENT(transport=transport, **kwargs),
+    )
+    old_child = _StubbornChild(pid=4242)
+    _record_signals(monkeypatch, old_child, release_on={signal.SIGTERM})
+
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    replacement = _FakeChild(pid=5252)
+    calls, _ = _capture_spawn(clean_strata_env, replacement)
+
+    process = StrataServerProcess()
+    process._proc = old_child
+    probe = asyncio.create_task(process.health_ok())
+    for _ in range(20):
+        await asyncio.sleep(0)
+        if transport.requests:
+            break
+    assert transport.requests, "the probe must be in flight before the restart"
+
+    await process.stop()             # engine A is gone ...
+    await process.start()            # ... and B is up, still loading
+    assert len(calls) == 1
+    assert process._proc is replacement
+    assert replacement.returncode is None
+
+    gate.set()
+    assert await probe is False, "the buffered 200 came from the stopped engine"
+
+
+async def test_a_probe_overtaken_by_a_child_crash_is_not_ready(
+    clean_strata_env, monkeypatch
+):
+    """A crash needs no start/stop: the generation is unchanged, the exit is not.
+
+    Kept separate from the restart race so the process/exit re-check stays pinned
+    on its own — the generation counter must not be the only guard.
+    """
+    gate = asyncio.Event()
+    transport = _GatedTransport(gate, httpx.Response(200, json={"object": "list"}))
+    monkeypatch.setattr(
+        manager_strata.httpx,
+        "AsyncClient",
+        lambda **kwargs: _REAL_ASYNC_CLIENT(transport=transport, **kwargs),
+    )
+
+    child = _FakeChild()
+    process = StrataServerProcess()
+    process._proc = child
+    probe = asyncio.create_task(process.health_ok())
+    for _ in range(20):
+        await asyncio.sleep(0)
+        if transport.requests:
+            break
+    assert transport.requests
+
+    child.returncode = 1             # the tracked engine died mid-probe
+    gate.set()
+
+    assert await probe is False, "a 200 buffered before the crash is stale"
+
+
 async def test_ready_file_path_that_cannot_be_expanded_is_not_ready(clean_strata_env):
     """``~missing-user/...`` raises RuntimeError from expanduser; a probe must not."""
     clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", "~no-such-user-zz/ready.json")
 
-    assert await StrataServerProcess().health_ok() is False
+    process = StrataServerProcess()
+    process._proc = _FakeChild()
+
+    assert await process.health_ok() is False
 
 
 async def test_an_unexpandable_ready_file_path_blocks_the_start(clean_strata_env):
@@ -1196,6 +1331,23 @@ async def test_invalid_stop_budget_blocks_the_start(clean_strata_env, value):
     assert calls == []
 
 
+@pytest.mark.parametrize("value", ["0", "-1", "abc"])
+async def test_build_argv_rejects_a_stop_budget_start_would_refuse(clean_strata_env, value):
+    """A dry run must refuse what ``start()`` refuses before it spawns.
+
+    A consumer preflights the launch with ``build_argv()`` before it unloads the
+    host's own engine, so a stop budget ``start()`` rejects must fail here and not
+    after the unload.
+    """
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    clean_strata_env.setenv("CARETAKER_STRATA_STOP_TIMEOUT", value)
+    calls, _ = _capture_spawn(clean_strata_env)
+
+    with pytest.raises(StrataConfigError, match="CARETAKER_STRATA_STOP_TIMEOUT"):
+        StrataServerProcess().build_argv()
+    assert calls == []
+
+
 async def test_stop_discards_the_ready_file_it_owns(clean_strata_env, tmp_path, monkeypatch):
     """After a clean stop the engine is gone, so its ready file must be gone too."""
     ready = tmp_path / "strata.ready.json"
@@ -1440,5 +1592,8 @@ async def test_ready_file_is_authoritative_over_an_explicit_url(clean_strata_env
     clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", _write_ready_file(tmp_path, payload))
     probes = _fake_http(clean_strata_env, lambda request: httpx.Response(200))
 
-    assert await StrataServerProcess().health_ok("http://192.0.2.20:9999") is False
+    process = StrataServerProcess()
+    process._proc = _FakeChild()
+
+    assert await process.health_ok("http://192.0.2.20:9999") is False
     assert probes == []

@@ -3,7 +3,7 @@
 Caretaker is "one controller, many engines": it owns the lifecycle contract
 (start, stop, readiness, crash introspection) and nothing about how a
 particular engine launches. This module is the Strata side of that seam,
-sibling to the llama.cpp processes in :mod:`caretaker.manager` — it is not a
+sibling to the llama.cpp processes in :mod:`caretaker.manager_llamacpp` — it is not a
 consumer module: it adds no control endpoint, and ``caretaker.server`` keeps
 talking to ``ServerProcess`` only. The profile is a *start* parameter, because
 ``strata serve`` requires ``--profile CONFIG.json``: switching profiles is a
@@ -32,7 +32,7 @@ from pathlib import Path
 
 import httpx
 
-from .manager import DEFAULT_HEALTH_TIMEOUT, ServerProcess
+from .manager_llamacpp import DEFAULT_HEALTH_TIMEOUT, ServerProcess
 
 logger = logging.getLogger("caretaker.manager_strata")
 
@@ -278,8 +278,9 @@ class StrataServerProcess(ServerProcess):
     The engine runs in its own session/process group (``start_new_session``) so
     ``stop()`` terminates the whole tree, workers included, exactly like
     ``DirectServerProcess``. Readiness reads the ready file's ``api_state`` and
-    ``model_state`` (no HTTP) when one is configured, and otherwise probes
-    ``GET /v1/models``; the distribution has no ``/health``.
+    ``model_state`` (no HTTP) when one is configured *and* this adapter holds the
+    child handle, and otherwise probes ``GET /v1/models``; the distribution has no
+    ``/health``.
 
     One CLI starts both layers: ``strata serve --profile CONFIG.json`` brings up
     the engine child, the port binding and the ready file, so there is no second
@@ -309,10 +310,19 @@ class StrataServerProcess(ServerProcess):
         self._engine_down = False
         self._launching = False
         self._stopping = False
+        # Monotone lifecycle counter: start() and stop() bump it before their
+        # first await, so a probe can tell that the engine generation it started
+        # against is gone — even when the replacement is healthy again.
+        self._generation = 0
 
     def build_argv(self) -> list[str]:
-        """Return the argv ``start()`` would exec, or raise :class:`StrataConfigError`."""
-        return _launch_spec().argv()
+        """Return the argv ``start()`` would exec, or raise for anything ``start()``
+        would reject before spawning."""
+        spec = _launch_spec()
+        # The same pre-spawn validation start() does: a dry run that accepts a launch
+        # start() refuses is not a preflight, and the refusal would land too late.
+        _stop_timeout()
+        return spec.argv()
 
     async def start(self) -> None:
         """Spawn ``strata serve`` in its own session; the argv comes from the env contract."""
@@ -330,6 +340,7 @@ class StrataServerProcess(ServerProcess):
         # concurrent start() calls would otherwise both pass the guard and
         # overwrite each other's handle, orphaning one process group.
         self._launching = True
+        self._generation += 1         # the engine this probe may see is now gone
         self._engine_down = True      # nothing of ours is usable until the spawn lands
         try:
             # A ready file left by a previous instance still reports THAT
@@ -352,27 +363,36 @@ class StrataServerProcess(ServerProcess):
     async def health_ok(self, url: str | None = None) -> bool:
         """Return True when Strata reports ready.
 
-        A configured ``CARETAKER_STRATA_READY_FILE`` is authoritative and costs
-        no network call: the file must parse and say ``api_state == "ready"``
-        *and* ``model_state == "ready"``. A missing, empty, malformed or
-        still-loading file is ``False`` — no HTTP fallback, because the engine
-        told us its own state and guessing past it would hide a load in
-        progress. With no ready file configured, ``GET /v1/models`` is the
-        probe (200 = ready) — never ``/health``, which Strata does not serve.
-        ``url`` overrides the env-derived base, so a caller that injected its
-        own endpoint (``Caretaker.server_url``) stays authoritative.
+        A configured ``CARETAKER_STRATA_READY_FILE`` is authoritative for an engine
+        this adapter started (``self._proc`` is set) and costs no network call: the
+        file must parse and say ``api_state == "ready"`` *and* ``model_state ==
+        "ready"``. A missing, empty, malformed or still-loading file is ``False`` —
+        no HTTP fallback, because the engine told us its own state and guessing past
+        it would hide a load in progress. With no ready file configured — or no child
+        handle to vouch for it — ``GET /v1/models`` is the probe (200 = ready), which
+        is live and cannot be imitated by a file a killed engine left behind. Never
+        ``/health``, which Strata does not serve. ``url`` overrides the env-derived
+        base, so a caller that injected its own endpoint (``Caretaker.server_url``)
+        stays authoritative.
         """
         if self._engine_unusable():
             return False
         ready_file = _env("CARETAKER_STRATA_READY_FILE")
-        if ready_file:
+        # Only a handle this adapter owns may speak through the file; the payload's
+        # pid is no witness (unattributed, and a pid can be reused), so probe live.
+        if ready_file and self._proc is not None:
             return _ready_from_file(ready_file)
         try:
+            generation = self._generation
             async with httpx.AsyncClient(timeout=DEFAULT_HEALTH_TIMEOUT) as client:
                 resp = await client.get(f"{url.rstrip('/') if url else _base_url()}{READY_PATH}")
-            # The request is an await: a stop (or a failed restart) can complete
-            # while it is in flight, and then this 200 describes an engine that no
-            # longer exists. Re-check before believing a buffered response.
+            # The request is an await: a stop, or a stop followed by a replacement
+            # start, can complete while it is in flight. A buffered 200 then
+            # describes an engine of an earlier generation, and with the
+            # replacement alive the down/exit re-check below cannot see that —
+            # so the generation must not have moved either.
+            if self._generation != generation:
+                return False
             if self._engine_unusable():
                 return False
             return resp.status_code == 200
@@ -416,6 +436,7 @@ class StrataServerProcess(ServerProcess):
         # concurrent start() must not install a replacement the sweep would then
         # clear, nor delete the replacement's ready file.
         self._stopping = True
+        self._generation += 1         # a probe in flight now describes a dead engine
         try:
             if proc.returncode is None:
                 self._signal_group(proc, signal.SIGTERM)
