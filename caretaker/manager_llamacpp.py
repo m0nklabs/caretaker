@@ -8,6 +8,11 @@ of being hardcoded.
 
 The gateway keeps the registry/choice/pinning/switch-allowlist (F4); the
 caretaker only executes: spawn, stop, reload (drift-aware), health, unload.
+
+This module is the llama.cpp engine adapter, but it also carries the
+engine-agnostic orchestrator (`Caretaker`, `ServerProcess` ABC, `CrashRecord`,
+death-cause classification, config knobs, VRAM lease). That belongs in a
+neutral home once more engines exist — a known open trade-off, not a defect.
 """
 
 from __future__ import annotations

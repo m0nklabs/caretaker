@@ -7,8 +7,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from caretaker import manager as manager_mod
-from caretaker.manager import Caretaker, ModelLoadError
+from caretaker import manager_llamacpp as manager_mod
+from caretaker.manager_llamacpp import Caretaker, ModelLoadError
 
 
 class MemoryProcess:

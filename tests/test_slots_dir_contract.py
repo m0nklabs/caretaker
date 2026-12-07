@@ -42,7 +42,7 @@ from fastapi.testclient import TestClient
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from caretaker.manager import CrashRecord, ModelLoadError, SystemdServerProcess
+from caretaker.manager_llamacpp import CrashRecord, ModelLoadError, SystemdServerProcess
 from caretaker.server import app, init
 
 from test_phase_a import FakeServerProcess, _make_manager
@@ -189,7 +189,7 @@ def slots_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     slots = tmp_path / "slots"
     monkeypatch.setenv("CARETAKER_LLAMA_SLOTS_DIR", str(slots))
     monkeypatch.setenv("CARETAKER_SERVER_URL", "http://127.0.0.1:11440")
-    import caretaker.manager as manager_mod
+    import caretaker.manager_llamacpp as manager_mod
 
     monkeypatch.setattr(manager_mod, "CURRENT_MODEL_ARGS_FILE", tmp_path / "current_model.args")
     monkeypatch.setattr(manager_mod, "CURRENT_MODEL_ENV_FILE", tmp_path / "current_model.env")

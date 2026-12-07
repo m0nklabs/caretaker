@@ -3,9 +3,9 @@
 from unittest.mock import AsyncMock
 
 import pytest
-from caretaker import manager as manager_mod
+from caretaker import manager_llamacpp as manager_mod
 from caretaker import server
-from caretaker.manager import CrashRecord
+from caretaker.manager_llamacpp import CrashRecord
 from fastapi.testclient import TestClient
 
 from test_phase_a import FakeServerProcess, _make_manager
