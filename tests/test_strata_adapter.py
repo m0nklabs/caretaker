@@ -860,6 +860,70 @@ async def test_a_second_start_is_allowed_once_the_group_is_gone(
     assert process._proc is spawned
 
 
+async def test_concurrent_starts_cannot_both_spawn(clean_strata_env, monkeypatch):
+    """Spawn suspends: without a reservation both callers pass the guard and one
+    handle is lost. The fake spawn here yields, which a synchronous one cannot."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    gate = asyncio.Event()
+    calls: list[tuple] = []
+
+    async def yielding_exec(*args, **kwargs):
+        calls.append(args)
+        await gate.wait()
+        return _FakeChild(pid=6000)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", yielding_exec)
+
+    process = StrataServerProcess()
+    first = asyncio.create_task(process.start())
+    for _ in range(20):
+        await asyncio.sleep(0)
+        if calls:
+            break
+
+    with pytest.raises(StrataAlreadyRunningError, match="in progress"):
+        await process.start()
+
+    gate.set()
+    await first
+
+    assert len(calls) == 1, "only one spawn may win the reservation"
+    assert process._proc is not None and process._proc.pid == 6000
+    assert process._launching is False
+
+
+async def test_a_failed_restart_still_denies_readiness(
+    clean_strata_env, tmp_path, monkeypatch
+):
+    """A dead leader plus a denied cleanup: the restart aborts and readiness stays No.
+
+    Dropping the exited handle before the cleanup would leave a readable "ready"
+    file with no child to contradict it — the adapter would report ready without
+    anything running.
+    """
+    ready = tmp_path / "strata.ready.json"
+    ready.write_text(json.dumps(READY_PAYLOAD), encoding="utf-8")
+    clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", str(ready))
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    calls, _ = _capture_spawn(clean_strata_env)
+    def killpg(pgid: int, sig: int) -> None:
+        raise ProcessLookupError("the group is empty")   # nothing left of the old engine
+
+    monkeypatch.setattr(os, "killpg", killpg)
+    _deny_unlink(monkeypatch)
+
+    process = StrataServerProcess()
+    old = _FakeChild(pid=6100, returncode=0)
+    process._proc = old
+
+    with pytest.raises(StrataConfigError, match="ready file"):
+        await process.start()
+
+    assert calls == []
+    assert process._proc is old, "the exited handle must survive a failed restart"
+    assert await process.health_ok() is False
+
+
 async def test_start_discards_a_previous_instances_ready_file(clean_strata_env, tmp_path):
     """A stale ready file reports the OLD instance; the replacement must not inherit it."""
     ready = tmp_path / "strata.ready.json"

@@ -269,6 +269,7 @@ class StrataServerProcess(ServerProcess):
         # clearing _proc would erase the only record that the engine is gone, and
         # a ready file we could not delete would keep reporting it as ready.
         self._stopped = False
+        self._launching = False
 
     def build_argv(self) -> list[str]:
         """Return the argv ``start()`` would exec, or raise :class:`StrataConfigError`."""
@@ -285,20 +286,28 @@ class StrataServerProcess(ServerProcess):
         # before the cleanup below, so a refused start leaves the running engine's
         # ready file alone.
         self._guard_single_instance()
-        # A ready file left by a previous instance still reports THAT instance's
-        # api_state/model_state. Until the replacement rewrites it, the probe
-        # would read it as the replacement's own readiness — so it must go, and
-        # if it cannot go, the replacement must not start.
-        self._clear_ready_file(spec.ready_file, strict=True)
         argv = spec.argv()
-        self._proc = await asyncio.create_subprocess_exec(
-            *argv,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
-            start_new_session=True,
-        )
+        # Reserve the launch before the first await: spawn suspends, so two
+        # concurrent start() calls would otherwise both pass the guard and
+        # overwrite each other's handle, orphaning one process group.
+        self._launching = True
+        try:
+            # A ready file left by a previous instance still reports THAT
+            # instance's api_state/model_state. Until the replacement rewrites it
+            # the probe would read it as the replacement's own readiness — so it
+            # must go, and if it cannot go, the replacement must not start.
+            self._clear_ready_file(spec.ready_file, strict=True)
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        finally:
+            self._launching = False
+        self._proc = proc
         self._stopped = False
-        logger.info("strata: started pid %s (%s)", self._proc.pid, argv[0])
+        logger.info("strata: started pid %s (%s)", proc.pid, argv[0])
 
     async def health_ok(self, url: str | None = None) -> bool:
         """Return True when Strata reports ready.
@@ -404,7 +413,11 @@ class StrataServerProcess(ServerProcess):
         )
 
     def _guard_single_instance(self) -> None:
-        """Refuse a second start while a previous group may still be running."""
+        """Refuse a start while another launch is in flight or a group may still run."""
+        if self._launching:
+            raise StrataAlreadyRunningError(
+                "strata: another launch is already in progress on this adapter"
+            )
         proc = self._proc
         if proc is None:
             return
@@ -413,8 +426,10 @@ class StrataServerProcess(ServerProcess):
                 f"strata: pid {proc.pid} is still tracked (group {proc.pid}); "
                 "stop it before starting another instance"
             )
-        # The tracked child exited and its group is empty: nothing is leaked.
-        self._proc = None
+        # The tracked child exited and its group is empty: nothing is leaked. The
+        # exited handle is kept on purpose — health_ok() uses it to stay "not
+        # ready" if the launch below fails, and only a successful spawn replaces
+        # it (a failed restart must not erase the evidence that the engine is gone).
 
     @staticmethod
     def _clear_ready_file(ready_file: str | None, *, strict: bool) -> None:
