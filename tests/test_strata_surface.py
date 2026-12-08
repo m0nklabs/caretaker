@@ -189,6 +189,7 @@ def _surface_reset(monkeypatch):
     monkeypatch.setattr(strata, "_last_use_monotonic", None)
     monkeypatch.setattr(strata, "_watcher_task", None)
     monkeypatch.setattr(strata, "_process", None)
+    monkeypatch.setattr(strata, "_owns_engine", False, raising=False)
     monkeypatch.setattr(strata, "_lifecycle_lock", asyncio.Lock())
     monkeypatch.setattr(strata, "READY_POLL_SECONDS", 0.001)
     monkeypatch.delenv("CARETAKER_STRATA_IDLE_SECONDS", raising=False)
@@ -941,6 +942,108 @@ async def test_init_async_arms_one_watcher_and_shutdown_cancels_it(monkeypatch):
 
     await strata.shutdown_async()  # a second shutdown is a no-op
     assert strata._watcher_task is None
+
+
+# ------------------------------------------------- shutdown drain (owned engine)
+
+
+async def test_shutdown_releases_the_engine_this_caretaker_started(monkeypatch):
+    """A restart must not turn our own engine into one nobody can stop.
+
+    The child handle and the idle timer live in this process. After a restart the
+    replacement recognises readiness through the probe, but ``stop()`` has no
+    child to sign for — so neither ``/strata/release`` nor the idle watcher could
+    ever reclaim that VRAM. Draining before the handle goes away is what keeps a
+    clean restart from losing ownership of an engine this caretaker spawned.
+    """
+    fake_engine = _FakeEngine(health=(False, True))
+    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_manager_getter", lambda: _FakeManager())
+
+    await strata.ensure_strata()
+    assert fake_engine.starts == 1  # spawned by this caretaker, not adopted
+    assert strata._process is fake_engine
+
+    await strata.shutdown_async()
+
+    assert fake_engine.stops == 1
+    assert fake_engine.drains == 1
+    assert strata._last_use_monotonic is None
+    assert strata._process is None
+
+
+async def test_shutdown_without_an_engine_is_a_no_op(monkeypatch):
+    """Nothing was ever ensured: no adapter is built, nothing is stopped."""
+    await strata.shutdown_async()
+
+    assert strata._process is None
+    assert strata._last_use_monotonic is None
+
+
+async def test_shutdown_leaves_an_adopted_engine_alone(monkeypatch):
+    """Adoption stays correct for a stranger's engine: draining it is not ours."""
+    fake_engine = _FakeEngine(health=(True,))
+    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_manager_getter", lambda: _FakeManager())
+
+    result = await strata.ensure_strata()
+    assert result["already_running"] is True
+
+    await strata.shutdown_async()
+
+    assert fake_engine.stops == 0
+
+
+async def test_shutdown_drain_failure_does_not_break_the_shutdown(monkeypatch, caplog):
+    """A failed drain is logged and swallowed: a shutdown never turns into a crash."""
+    fake_engine = _FakeEngine(
+        health=(False, True), stop_error=RuntimeError("group survived")
+    )
+    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_manager_getter", lambda: _FakeManager())
+    await strata.ensure_strata()
+
+    with caplog.at_level("WARNING", logger="caretaker.strata"):
+        await strata.shutdown_async()  # must not raise
+
+    assert any("could not release" in r.getMessage() for r in caplog.records)
+    assert strata._process is fake_engine  # the handle is kept for a retry
+
+
+async def test_shutdown_survives_an_unexpected_drain_error(monkeypatch, caplog):
+    """An error outside the typed lifecycle contract is swallowed as well."""
+    fake_engine = _FakeEngine(health=(False, True))
+    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_manager_getter", lambda: _FakeManager())
+    await strata.ensure_strata()
+
+    async def _boom() -> dict:
+        raise RuntimeError("adapter exploded")
+
+    monkeypatch.setattr(strata, "release_strata", _boom)
+    with caplog.at_level("WARNING", logger="caretaker.strata"):
+        await strata.shutdown_async()  # must not raise
+
+    assert any("shutdown release failed" in r.getMessage() for r in caplog.records)
+
+
+async def test_shutdown_drain_is_bounded(monkeypatch, caplog):
+    """A stop that never returns cannot hold the shutdown open."""
+    fake_engine = _FakeEngine(health=(False, True))
+    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_manager_getter", lambda: _FakeManager())
+    await strata.ensure_strata()
+    fake_engine.stop_gate = asyncio.Event()  # the drain now hangs
+    monkeypatch.setattr(strata, "SHUTDOWN_DRAIN_TIMEOUT", 0.05, raising=False)
+
+    started = time.monotonic()
+    with caplog.at_level("WARNING", logger="caretaker.strata"):
+        await strata.shutdown_async()
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 1.0
+    assert any("shutdown drain exceeded" in r.getMessage() for r in caplog.records)
+    assert strata._process is fake_engine  # still running, but we are on our way out
 
 
 # --------------------------------------------------------------- the API routes

@@ -28,6 +28,13 @@ loop that releases the engine after ``CARETAKER_STRATA_IDLE_SECONDS`` without an
 ensure. It touches nothing while the engine is down: no timer armed, no probe
 and no adapter built.
 
+``shutdown_async()`` (the FastAPI shutdown) disarms that loop and then drains an
+engine *this* caretaker spawned, because the child handle that lets ``stop()``
+sign for it does not survive the process: after a restart the replacement would
+adopt our own engine through the readiness probe and be unable to stop it. An
+engine it did not spawn is left alone on purpose (see ``_drain_owned_engine``,
+which also names the case this does not cover: a hard crash).
+
 Configuration (env, read at call time, in the module's ``_env`` idiom). The
 launch contract itself — binary, profile, host, port, engine, ready file,
 parallel, stop timeout, extra args — belongs to :mod:`caretaker.manager_strata`
@@ -84,6 +91,12 @@ READY_POLL_SECONDS = 1.0
 IDLE_WATCH_MIN_TICK = 0.01
 IDLE_WATCH_MAX_TICK = 5.0
 
+# Upper bound for the shutdown drain (see ``_drain_owned_engine``). The adapter's
+# ``stop()`` bounds each phase by its own ``CARETAKER_STRATA_STOP_TIMEOUT`` (35 s
+# default) plus a 5 s SIGKILL reap, so this ceiling sits above a healthy drain; it
+# exists only so a wedged stop cannot hold the shutdown open.
+SHUTDOWN_DRAIN_TIMEOUT = 60.0
+
 # Replaced by tests to inject the process double; the real default is the PR #37
 # adapter, which spawns ``strata serve`` from the env contract.
 _process_factory = StrataServerProcess
@@ -92,6 +105,14 @@ _process: object | None = None
 _watcher_task: asyncio.Task | None = None
 _last_use_monotonic: float | None = None
 _manager_getter = None  # set by init(): lazy access to the Caretaker singleton
+
+# True while this caretaker holds the child handle of the engine *it* started:
+# set when a spawn lands, cleared once a stop confirmed the group is gone. The
+# adapter keeps its handle private, so this is the surface's own record of
+# ownership. It decides two things: an engine adopted after a restart is never
+# claimed as ours (there is nothing to sign for), and an engine we did start is
+# not silently lost at shutdown.
+_owns_engine = False
 
 # Serializes ensure and release. A release that waits for an in-flight start to
 # finish is honest ("stop it, then report the truth"); a release racing the
@@ -307,11 +328,13 @@ async def _abandon_start(proc) -> BaseException | None:
     attempts the stop unconditionally. A failing stop is reported to the caller
     instead of being swallowed: "we tried" is not "it is gone".
     """
+    global _owns_engine
     try:
         await proc.stop()
     except Exception as exc:  # noqa: BLE001 — reported to the caller, not hidden
         logger.error("strata: stopping the unready engine failed: %r", exc)
         return exc
+    _owns_engine = False  # the group is gone, so there is no handle left to lose
     return None
 
 
@@ -355,6 +378,7 @@ async def ensure_strata() -> dict:
 
 
 async def _ensure_locked() -> dict:
+    global _owns_engine
     proc = _process_or_new()
     if await proc.health_ok():
         # The health probe is the contract, not the pid: this may be our child,
@@ -384,6 +408,9 @@ async def _ensure_locked() -> dict:
         raise StrataLifecycleError(str(exc), code=CODE_START_CONFLICT) from exc
     except OSError as exc:
         raise StrataLifecycleError(f"spawn failed: {exc}", code=CODE_START_FAILED) from exc
+    # The spawn landed, so this caretaker now holds a handle: the engine is ours
+    # to stop, and the shutdown hook has to know that before it discards anything.
+    _owns_engine = True
 
     try:
         ready = await _wait_until_ready(proc, wake_timeout)
@@ -426,6 +453,7 @@ async def release_strata() -> dict:
 
 async def _stop_locked() -> dict:
     """Stop the engine and report the truth; the caller holds the lifecycle lock."""
+    global _owns_engine
     proc = _process_or_new()
     try:
         await proc.stop()
@@ -454,8 +482,10 @@ async def _stop_locked() -> dict:
             code=CODE_STOP_FAILED,
         )
     # Nothing is left that a later tick could release: disarm the timer so the
-    # watcher stays quiet until the next ensure arms it again.
+    # watcher stays quiet until the next ensure arms it again — and forget that
+    # this caretaker owns an engine, because the group it held is gone.
     _disarm_idle_timer()
+    _owns_engine = False
     return {"ok": True, **_snapshot(up=False)}
 
 
@@ -508,22 +538,67 @@ async def init_async() -> None:
 
 
 async def shutdown_async() -> None:
-    """Cancel the idle watcher (called from the FastAPI shutdown).
+    """Cancel the idle watcher, then drain the engine this caretaker started.
 
-    The engine is deliberately not stopped here: a caretaker restart must not
-    kill a warm engine mid-load, and the next caretaker adopts a running engine
-    through the readiness probe. Left running, it is exactly what the idle
-    watcher exists for.
+    The watcher goes first: a release it is running must not race the drain below.
+    An engine this caretaker did *not* spawn (adopted after a restart, or started
+    by hand) is left alone — adoption is exactly what the readiness probe is for,
+    and the adapter has no handle to stop it with anyway. An engine this
+    caretaker *did* spawn must be drained here: see ``_drain_owned_engine`` for
+    why losing that handle leaks 11-15 GB on the next start.
     """
     global _watcher_task
     task, _watcher_task = _watcher_task, None
-    if task is None:
+    if task is not None:
+        task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):  # Shutdown is best-effort.
+            logger.debug("Strata idle watcher stopped during shutdown", exc_info=True)
+    await _drain_owned_engine()
+
+
+async def _drain_owned_engine() -> None:
+    """Stop the engine this caretaker spawned, before shutdown discards its handle.
+
+    Everything that can reclaim an engine's VRAM lives in this process: the child
+    handle, the idle timer, the process object. A restart that merely drops them
+    leaves the replacement probing an engine no handle can sign for — it reports
+    readiness, ``stop()`` is a no-op, and neither ``/strata/release`` nor the idle
+    watcher can free that VRAM. Draining first is what keeps a clean restart from
+    turning our own engine into a stranger's.
+
+    Best-effort and bounded on purpose: a drain that fails, or that outlives
+    ``SHUTDOWN_DRAIN_TIMEOUT``, is logged and swallowed. A shutdown must never be
+    blocked, crashed or rolled back by an engine that will not stop.
+
+    What this deliberately does NOT cover: a hard crash. A SIGKILL of caretaker
+    itself never runs this hook, so that engine still leaks — reclaiming it needs
+    an ownership witness that outlives this process (a lease the replacement can
+    verify against the engine), not a handle. That is a conscious residual bound,
+    not an overlooked case: this hook closes the clean-shutdown half only.
+    """
+    global _process
+    if not _owns_engine or _process is None:
         return
-    task.cancel()
     try:
-        await task
-    except (asyncio.CancelledError, Exception):  # Shutdown is best-effort.
-        logger.debug("Strata idle watcher stopped during shutdown", exc_info=True)
+        async with asyncio.timeout(SHUTDOWN_DRAIN_TIMEOUT):
+            await release_strata()
+    except TimeoutError:
+        logger.warning(
+            "strata: shutdown drain exceeded %gs — the engine may still hold VRAM",
+            SHUTDOWN_DRAIN_TIMEOUT,
+        )
+        return
+    except StrataLifecycleError as exc:
+        logger.warning("strata: shutdown could not release the engine: %s", exc)
+        return
+    except Exception as exc:  # noqa: BLE001 — a shutdown stays best-effort
+        logger.warning("strata: shutdown release failed: %r", exc)
+        return
+    # The group is gone and the timer is disarmed: drop the adapter object as
+    # well, so a later startup in this process cannot inherit a stale handle.
+    _process = None
 
 
 async def _idle_watcher_loop() -> None:
