@@ -12,8 +12,14 @@ contract pinned here is deliberately narrow:
   the field, before anything is written — no half profile and no invented
   default;
 - only the explicit keys in :data:`caretaker.strata_profile.PROFILE_FIELDS` plus
-  ``gpu``/``layer_split`` reach the profile; other entry keys are ignored and
-  pinned absent.
+  ``gpu``/``layer_split`` reach the profile, with the profile's ``model_name``
+  either the catalog key or the entry's explicit ``strata.model_name`` override;
+  other entry keys are ignored and pinned absent.
+
+The fixtures below are shaped after a **real** engine run config, not after this
+module's allowlist: a fixture built from the generator's own schema agrees with
+the generator and not with the engine, which is how a profile the engine refuses
+once passed here (see :func:`_strata_block`).
 
 The output location is the state dir (``$XDG_STATE_HOME/caretaker/strata``,
 falling back to ``~/.local/state``), never the operator-owned ``config/``. The
@@ -38,27 +44,84 @@ from caretaker.strata_profile import (
 
 MODEL_NAME = "qwen4-35b-a3b-strata"
 
-# The measured GGUF argv of the Qwen4-35B-A3B route (see the tuning session's
-# profile): the generator copies an explicit argv verbatim and never derives one.
+#: The name this host's engine has actually registered for the Qwen4-35B-A3B
+#: route: the ``model_name`` of the tuning session's working run config. It is
+#: deliberately not :data:`MODEL_NAME` — the catalog key and the engine's
+#: registered name really do differ here, and a profile carrying the wrong one
+#: makes the server fall back to ``pack/full``, die on a missing
+#: ``native_experts.txt`` and surface only as ``strata_wake_timeout``.
+REGISTERED_MODEL_NAME = "qwen4-35b-a3b-ud-q4_k_xl"
+
+#: The tokenizer directory the working run config names.
+QWEN4_TOKENIZER = "/home/flip/models/strata/packs/qwen4-35b-a3b-ud-q4_k_xl/tokenizer"
+
+#: The engine's working directory, from the same working run config.
+QWEN4_CWD = "/home/flip/strata/control"
+
+#: The engine *inputs* every valid Strata entry must carry — without a tokenizer
+#: path ``strata serve`` refuses the config, and it needs ``cwd`` alongside it.
+#: Defined once, in the file that owns the engine's shape, and imported by
+#: ``tests/test_strata_model_targets.py`` and ``tests/test_strata_surface.py``:
+#: three copies of this shape is how the generator came to agree with its own
+#: fixtures and not with the engine.
+STRATA_ENGINE_INPUTS = {"tokenizer": QWEN4_TOKENIZER, "cwd": QWEN4_CWD}
+
+#: The engine's own argv for that route, copied verbatim from the working run
+#: config: the generator copies an explicit argv and never derives one.
 QWEN4_ARGS = [
     "--pack",
     "/home/flip/models/strata/packs/qwen4-35b-a3b-ud-q4_k_xl",
     "--native",
     "/home/flip/models/strata/models/qwen4-35b-a3b/trunk40.gguf",
-    "--max-context",
-    "262144",
+    "--native-dense-gguf",
+    "/home/flip/models/strata/models/qwen4-35b-a3b/trunk40.gguf",
+    "--ple-gguf",
+    "/home/flip/models/strata/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+    "--expert-profile",
+    "/home/flip/models/strata/models/qwen4-35b-a3b/expert-profile-40x256.bin",
+    "--expert-cache",
+    "auto",
+    "--prefill",
+    "4096",
+    "--vram-reserve-mib",
+    "512",
     "--kv",
     "int8",
-    "--layer-split",
-    "auto",
+    "--vision",
+    "--spec",
+    "2",
+    "--max-context",
+    "262144",
+    "--kv-resident",
+    "16384",
 ]
 
 
 def _strata_block(**overrides):
-    """A complete ``strata:`` block from the tuning session's schema."""
+    """A complete ``strata:`` block shaped like a *real* Strata run config.
+
+    Provenance: field names, types and values come from the tuning session's
+    working profile,
+    ``/home/flip/strata/profiles/qwen4-ud-q4_k_xl-split-262k.json`` — the config
+    that reached ready on this host in ~64 s (``layer split across GPUs [0, 1]
+    (auto)``, 24,186 MiB VRAM, a completion answered in 729 ms with
+    ``finish_reason: stop``).
+
+    It is derived from the engine's file rather than from this module's own
+    allowlist on purpose. The previous version was written against the schema the
+    generator implements, so fixture and generator agreed with each other and
+    neither agreed with the engine; ``tokenizer`` and ``cwd`` never appeared in a
+    test entry, and a profile that ``strata serve`` refuses outright was green.
+    """
     block = {
+        # Entry-side identity: this module requires both, and neither is a Strata
+        # run-config key of its own (the engine reads its argv instead).
         "model": "UD-Q4_K_XL",
         "data_dir": "/home/flip/models/strata",
+        # Engine inputs, spelled exactly as the working run config spells them.
+        **STRATA_ENGINE_INPUTS,
+        "model_name": REGISTERED_MODEL_NAME,
+        # Run-config fields caretaker owns and copies verbatim.
         "gpu": [0, 1],
         "layer_split": "auto",
         "exe": "component:strata-q4-lite/strata",
@@ -68,11 +131,35 @@ def _strata_block(**overrides):
         "host": "127.0.0.1",
         "port": 11460,
         "log": "/home/flip/.local/state/caretaker/strata/qwen4-35b-a3b-strata.log",
-        # Entry-side launch options and an unknown key: none of these may leak
-        # into the Strata run config (they are argv material, or nothing at all).
+        # Keys the real run config carries that are not caretaker's to emit:
+        # operator-side engine tuning, or state the engine derives and writes
+        # itself. None of them may leak into a generated profile.
+        "args_written": list(QWEN4_ARGS),
+        "drafting": "off",
+        "effort": "high",
+        "gpus_asked": True,
+        "lib_dirs": [],
+        "open_browser": False,
+        "qwen4_mtp": "/home/flip/models/strata/models/qwen4-35b-a3b/mtp-rt",
+        "qwen4_mtp_mode": "auto",
+        "qwen4_mtp_spec": 3,
+        "shape_title": "Qwen Qwen4-35B-A3B",
+        "state_epoch": 1,
+        "thinking": "on",
+        "ui_thinking_written": "on",
+        "vision": {
+            "exe": "/home/flip/.local/share/strata/components/shapes/q4_lite/engine/"
+            "0.1.77-linux-x86_64-cuda-cuda13/strata-vision",
+            "gpu": False,
+            "max_tokens": 300,
+            "mmproj": "/home/flip/models/strata/models/qwen4-35b-a3b/mmproj-BF16.gguf",
+            "model": "/home/flip/models/strata/models/qwen4-35b-a3b/trunk40.gguf",
+            "threads": 16,
+        },
+        # Entry-side launch options from earlier revisions, plus an explicit
+        # unknown key: none of these may reach the Strata run config either.
         "family": "qwen4-35b-a3b",
         "kv": "int8",
-        "vision": "on",
         "mtp": "auto",
         "parallel": 1,
         "prefill": None,
@@ -106,12 +193,13 @@ def _expected_profile():
         "args": list(QWEN4_ARGS),
         "args_derived": list(QWEN4_ARGS),
         "arch": "qwen4exp_q4_lite",
+        **STRATA_ENGINE_INPUTS,
         "exe": "component:strata-q4-lite/strata",
         "gpu": [0, 1],
         "host": "127.0.0.1",
         "layer_split": "auto",
         "log": "/home/flip/.local/state/caretaker/strata/qwen4-35b-a3b-strata.log",
-        "model_name": MODEL_NAME,
+        "model_name": REGISTERED_MODEL_NAME,
         "port": 11460,
     }
 
@@ -132,13 +220,14 @@ def test_generates_profile_at_the_target_dir(tmp_path):
 
 
 def test_minimal_valid_entry_still_writes_a_parseable_profile(tmp_path):
-    """The five required fields are the contract; optional fields are not invented."""
+    """The required fields are the contract; optional fields are not invented."""
     entry = {
         "kind": "strata",
         "engine": "strata",
         "strata": {
             "model": "UD-Q4_K_XL",
             "data_dir": "/home/flip/models/strata",
+            **STRATA_ENGINE_INPUTS,
             "gpu": 0,
             "layer_split": "auto",
         },
@@ -147,6 +236,7 @@ def test_minimal_valid_entry_still_writes_a_parseable_profile(tmp_path):
     path = generate_profile(entry, "minimal", tmp_path)
 
     assert json.loads(path.read_text(encoding="utf-8")) == {
+        **STRATA_ENGINE_INPUTS,
         "gpu": 0,
         "layer_split": "auto",
         "model_name": "minimal",
@@ -309,6 +399,98 @@ def test_non_mapping_entry_is_a_typed_error(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# The engine's start inputs: tokenizer and cwd
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("leaf", ["tokenizer", "cwd"])
+def test_missing_engine_input_raises_and_writes_nothing(tmp_path, leaf):
+    """Without these the engine refuses the config; generation must fail first.
+
+    Measured on this host: ``strata serve --profile <generated>`` answers
+    ``run config needs a nonempty tokenizer path`` when the field is absent, and
+    needs ``cwd`` alongside it. A generator that omits either one hands the
+    operator a profile that cannot start.
+    """
+    entry = _entry()
+    del entry["strata"][leaf]
+    target_dir = tmp_path / "state"
+
+    with pytest.raises(StrataProfileError, match=rf"strata\.{leaf}"):
+        generate_profile(entry, MODEL_NAME, target_dir)
+
+    assert not target_dir.exists()
+
+
+@pytest.mark.parametrize("leaf", ["tokenizer", "cwd"])
+def test_blank_engine_input_raises_and_writes_nothing(tmp_path, leaf):
+    entry = _entry()
+    entry["strata"][leaf] = "  \t "
+    target_dir = tmp_path / "state"
+
+    with pytest.raises(StrataProfileError, match=rf"strata\.{leaf}"):
+        generate_profile(entry, MODEL_NAME, target_dir)
+
+    assert not target_dir.exists()
+
+
+@pytest.mark.parametrize("leaf", ["tokenizer", "cwd"])
+def test_each_engine_input_reaches_the_profile(tmp_path, leaf):
+    path = generate_profile(_entry(), MODEL_NAME, tmp_path)
+    profile = json.loads(path.read_text(encoding="utf-8"))
+
+    assert profile[leaf] == _strata_block()[leaf]
+
+
+# ---------------------------------------------------------------------------
+# The model name: the catalog key by default, an entry override when named
+# ---------------------------------------------------------------------------
+
+
+def test_model_name_override_wins_over_the_catalog_key(tmp_path):
+    """A catalog key the engine does not know is not reported as a name error.
+
+    Caretaker's key and the engine's registered name differ on this host, so the
+    profile has to carry the entry's ``strata.model_name``. The file itself is
+    still named after the catalog key — the override is engine input, not a
+    file name.
+    """
+    entry = _entry()
+    entry["strata"]["model_name"] = REGISTERED_MODEL_NAME
+    assert MODEL_NAME != REGISTERED_MODEL_NAME
+
+    path = generate_profile(entry, MODEL_NAME, tmp_path)
+    profile = json.loads(path.read_text(encoding="utf-8"))
+
+    assert profile["model_name"] == REGISTERED_MODEL_NAME
+    assert path.name == f"{MODEL_NAME}{PROFILE_SUFFIX}"
+
+
+def test_model_name_defaults_to_the_catalog_key_when_absent(tmp_path):
+    """Existing entries do not change: no override means today's behaviour."""
+    entry = _entry()
+    del entry["strata"]["model_name"]
+
+    path = generate_profile(entry, MODEL_NAME, tmp_path)
+    profile = json.loads(path.read_text(encoding="utf-8"))
+
+    assert profile["model_name"] == MODEL_NAME
+
+
+@pytest.mark.parametrize("value", ["", "   ", None, 7, ["qwen4-35b-a3b-ud-q4_k_xl"]])
+def test_a_present_but_unusable_model_name_override_is_refused(tmp_path, value):
+    """An explicit override never degrades silently into the default."""
+    entry = _entry()
+    entry["strata"]["model_name"] = value
+    target_dir = tmp_path / "state"
+
+    with pytest.raises(StrataProfileError, match=r"strata\.model_name"):
+        generate_profile(entry, MODEL_NAME, target_dir)
+
+    assert not target_dir.exists()
+
+
+# ---------------------------------------------------------------------------
 # (e) unknown and extra keys are not copied into the profile
 # ---------------------------------------------------------------------------
 
@@ -335,6 +517,21 @@ def test_only_explicit_profile_fields_are_copied(tmp_path):
         "prefill",
         "vram_reserve_mib",
         "bogus",
+        # keys the real run config carries that are the operator's engine-side
+        # tuning or the engine's own derived state, never caretaker's to emit
+        "args_written",
+        "drafting",
+        "effort",
+        "gpus_asked",
+        "lib_dirs",
+        "open_browser",
+        "qwen4_mtp",
+        "qwen4_mtp_mode",
+        "qwen4_mtp_spec",
+        "shape_title",
+        "state_epoch",
+        "thinking",
+        "ui_thinking_written",
         # the schema's identity fields are entry-side only: Strata has no such
         # profile key, and this module does not synthesize argv from them
         "model",
