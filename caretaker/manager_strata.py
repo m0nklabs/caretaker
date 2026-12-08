@@ -100,6 +100,11 @@ OUTPUT_DETAIL_CHARS = 512
 # ends: bounded work per iteration, and a pathological line cannot grow the buffer.
 OUTPUT_READ_CHUNK = 65536
 OUTPUT_LINE_LIMIT = 4096
+# How long output capture is given to reach EOF on its own before it is cancelled:
+# a reader needs a few loop iterations to consume what the kernel already buffered,
+# and cancelling first would discard exactly the refusal line this capture exists
+# for. Bounded, because a worker that outlived its leader can hold the pipe open.
+OUTPUT_DRAIN_GRACE = 1.0
 
 # The child streams captured, in the order they are attached. ``PIPE`` keeps them
 # readable; DEVNULL would be the discard this capture replaces.
@@ -433,8 +438,10 @@ class StrataServerProcess(ServerProcess):
         self._tail_sequence = 0
         self._readers: list[asyncio.Task[None]] = []
         # The (generation, pid) whose exit was already reported, so a probe loop
-        # logs the reason once instead of once per poll.
+        # logs the reason once instead of once per poll, and the deadline until
+        # which the readers may still be delivering that reason.
         self._reported_exit: tuple[int, int] | None = None
+        self._exit_drain_deadline: float | None = None
 
     def build_argv(self) -> list[str]:
         """Return the argv ``start()`` would exec, or raise for anything ``start()``
@@ -654,6 +661,7 @@ class StrataServerProcess(ServerProcess):
         for bucket in self._tail.values():
             bucket.clear()
         self._tail_sequence = 0
+        self._exit_drain_deadline = None
 
     async def _stop_output_capture(self) -> None:
         """Cancel and await every reader; nothing may outlive the generation.
@@ -664,12 +672,18 @@ class StrataServerProcess(ServerProcess):
         generation's lines to the new one's tail.
         """
         readers, self._readers = self._readers, []
-        for task in readers:
+        if not readers:
+            return
+        # Give the readers ``OUTPUT_DRAIN_GRACE`` to finish on their own first: the
+        # child's last line can already be in the kernel buffer with EOF behind it,
+        # and cancelling before it is read would throw away the very evidence this
+        # capture keeps — a stop is exactly when an operator wants to read it.
+        # Readers that are already done cost nothing here (``wait`` returns at once).
+        _, pending = await asyncio.wait(readers, timeout=OUTPUT_DRAIN_GRACE)
+        for task in pending:
             task.cancel()
-        if readers:
-            # ``return_exceptions`` so a reader's own cancellation is a result, not
-            # an error; a cancellation of *this* coroutine still propagates.
-            await asyncio.gather(*readers, return_exceptions=True)
+        if pending:
+            await asyncio.wait(pending)
 
     def _report_exited_child(self) -> None:
         """Log why a tracked child that exited before readiness never came up.
@@ -691,9 +705,17 @@ class StrataServerProcess(ServerProcess):
         marker = (self._generation, proc.pid)
         if self._reported_exit == marker:
             return
+        if any(not task.done() for task in self._readers):
+            # A reader has not reached EOF yet, so the refusal may still be on its
+            # way — and reporting a *startup* line now would mark the generation
+            # reported and suppress the refusal for good. Wait, but only for a
+            # bounded price: a worker that outlived its leader can hold the pipe
+            # open indefinitely, and a report that never comes is worse.
+            if self._exit_drain_deadline is None:
+                self._exit_drain_deadline = time.monotonic() + OUTPUT_DRAIN_GRACE
+            if time.monotonic() < self._exit_drain_deadline:
+                return
         detail = self.last_output_detail()
-        if not detail and any(not task.done() for task in self._readers):
-            return                     # the reason may still be in the pipe
         self._reported_exit = marker
         logger.warning(
             "strata: pid %s exited with code %s before it was ready%s",
