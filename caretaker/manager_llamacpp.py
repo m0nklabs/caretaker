@@ -732,8 +732,14 @@ def resolve_model_id(
 
     The counterpart of :func:`exported_model_ids`, and what a later ``/ensure``
     uses to accept ``name@engine``: a suffixed id yields that variant, a bare
-    name yields its entry's ``default_engine`` (the implicit ``llama`` for a
-    flat entry).
+    name yields its entry's default engine — ``default_engine``, or the entry's
+    own ``kind`` for a flat ``kind: strata`` entry, or the implicit ``llama``
+    for a plain one.
+
+    Round trip: every id :func:`exported_model_ids` emits resolves back to the
+    entry that emitted it. That holds because the hot-reload gate refuses a model
+    KEY ending in a known engine suffix, so a published catalog cannot contain a
+    name the parser would steal for a variant.
 
     ``models`` is the catalog the id is resolved against — the manager's own
     ``models`` mapping, or any ``name → entry`` mapping a caller holds. An id
@@ -756,12 +762,17 @@ def _expected_engines() -> str:
 def _default_engine(entry: Any) -> str:
     """The engine a bare model name resolves to, given its catalog entry.
 
-    ``default_engine`` when the entry declares engine variants and names a
-    usable default; the only variant when there is exactly one (it is the
-    default by definition, which is why a single-variant entry may omit the
-    field); the implicit :data:`DEFAULT_MODEL_ENGINE` otherwise — the flat
-    entry's single llama variant, and the fallback for a name the catalog does
-    not carry (which the caller rejects as unserved).
+    Precedence, and each step is a different form of the same catalog:
+
+    - an ``engines`` entry: ``default_engine`` when it names a usable default,
+      otherwise its only variant (which is the default by definition — the
+      reason a single-variant entry may omit the field);
+    - a FLAT entry: its own ``kind`` discriminator, because ``kind: strata``
+      (#43) is a strata entry with no ``engines`` block — reporting it as llama
+      would name an engine that does not serve it;
+    - anything else: the implicit :data:`DEFAULT_MODEL_ENGINE`, i.e. the
+      historical flat llama model and the fallback for a name the catalog does
+      not carry (which the caller rejects as unserved).
     """
     if isinstance(entry, Mapping):
         engines = entry.get("engines")
@@ -771,6 +782,10 @@ def _default_engine(entry: Any) -> str:
                 return configured
             if len(engines) == 1:
                 return next(iter(engines))
+            return DEFAULT_MODEL_ENGINE
+        kind = entry.get("kind")
+        if isinstance(kind, str) and kind in KNOWN_MODEL_ENGINES:
+            return kind
     return DEFAULT_MODEL_ENGINE
 
 
@@ -884,12 +899,25 @@ def _config_validation_errors(loaded: config_mod.ModelsConfig) -> list[str]:
     by its engine, plus the ``default_engine`` and form-exclusivity rules. The
     flat path stays the flat form, so a config with no ``engines`` anywhere sees
     byte-identical messages.
+
+    One rule belongs to the NAMESPACE rather than to a form: a model key must
+    not end in a known engine suffix. Such a key exports an id that
+    :func:`parse_model_id` reads as a different model on a pinned engine — the
+    id would not round-trip to the entry that emitted it, which is exactly the
+    ambiguity the suffix introduces.
     """
     errors: list[str] = []
     for name, entry in loaded["models"].items():
         if not isinstance(name, str) or not name.strip():
             errors.append(f"model key {name!r} is not a non-empty string")
             continue
+        prefix, suffix_engine = parse_model_id(name)
+        if suffix_engine is not None:
+            errors.append(
+                f"model key {name!r} ends in the known engine suffix "
+                f"'{MODEL_ID_ENGINE_SEPARATOR}{suffix_engine}': its exported id "
+                f"would parse as model {prefix!r} on engine {suffix_engine!r}"
+            )
         if not isinstance(entry, dict):
             errors.append(
                 f"model entry {name!r} is not a mapping (got {type(entry).__name__})"

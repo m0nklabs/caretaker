@@ -44,6 +44,13 @@ STRATA_DATA_DIR = "/home/flip/models/strata"
 # The historical shape every existing models file uses: no ``engines`` at all.
 FLAT = {"path": LLAMA_PATH, "context": 32768}
 
+# #43's flat Strata form: a discriminator on the SAME level, still one variant.
+FLAT_STRATA = {
+    "kind": "strata",
+    "engine": "strata",
+    "strata": {"data_dir": STRATA_DATA_DIR},
+}
+
 # The issue's example, verbatim in structure: one name, two engines, an explicit
 # default.
 QWEN4 = {
@@ -87,13 +94,26 @@ def test_flat_catalog_validates_green() -> None:
         "minimal": dict(FLAT),
         "qwen3-4b": {"path": "/home/flip/models/qwen3-4b.gguf"},
         # A flat ``kind: strata`` entry (#43) stays valid next to them.
-        "qwen4-gguf": {"kind": "strata", "engine": "strata", "strata": {"data_dir": STRATA_DATA_DIR}},
+        "qwen4-gguf": dict(FLAT_STRATA),
     }
     assert _errors(models) == []
 
 
 def test_flat_entry_resolves_to_the_implicit_llama_variant() -> None:
     assert resolve_model_id("minimal", {"minimal": FLAT}) == ("minimal", DEFAULT_MODEL_ENGINE)
+
+
+def test_flat_strata_entry_resolves_to_the_strata_engine() -> None:
+    """``kind: strata`` (#43) is a strata entry, not a llama one with no path.
+
+    Missing this makes the resolver name an engine that does not serve the
+    model — the identity Guardian will route to (review finding 1 on #47).
+    """
+    assert resolve_model_id("qwen4-gguf", {"qwen4-gguf": FLAT_STRATA}) == (
+        "qwen4-gguf",
+        "strata",
+    )
+    assert exported_model_ids("qwen4-gguf", FLAT_STRATA) == ["qwen4-gguf"]
 
 
 # ------------------------------------------------------- (b) two variants → three ids
@@ -204,6 +224,50 @@ def test_engine_variant_that_is_not_a_mapping_is_rejected() -> None:
     broken = {"engines": {"llama": LLAMA_PATH}}
     errors = _errors({NAME: broken})
     assert any("engine 'llama'" in error and "not a mapping" in error for error in errors), errors
+
+
+# ------------------------ the id namespace: a key may not carry an engine suffix
+def test_model_key_ending_in_a_known_engine_suffix_is_rejected() -> None:
+    """Otherwise the exported id round-trips to a DIFFERENT model (finding 2 on #47).
+
+    ``minimal@strata`` passes every per-form rule, exports ``minimal@strata``,
+    and that id parses as model ``minimal`` on engine ``strata`` — a name that
+    may not exist. The gate is the only layer that can keep the namespace
+    unambiguous, so it refuses the KEY.
+    """
+    errors = _errors({"minimal@strata": dict(FLAT)})
+    assert any(
+        "minimal@strata" in error and "engine suffix" in error and "'minimal'" in error
+        for error in errors
+    ), errors
+    assert len(errors) == 1, errors
+
+
+def test_engine_variant_entry_with_a_suffixed_key_is_rejected_too() -> None:
+    """The rule is about the namespace, not about one form."""
+    errors = _errors({f"{NAME}@llama": QWEN4})
+    assert any("engine suffix" in error for error in errors), errors
+
+
+def test_a_separator_that_is_not_a_known_suffix_is_a_legal_name() -> None:
+    """Only ``@<known engine>`` collides; ``a@b`` parses as itself, so it is allowed."""
+    assert _errors({"a@b": dict(FLAT)}) == []
+    assert resolve_model_id("a@b", {"a@b": FLAT}) == ("a@b", DEFAULT_MODEL_ENGINE)
+
+
+def test_every_exported_id_round_trips_across_all_forms() -> None:
+    """The invariant behind both findings: an exported id names the entry that emitted it."""
+    catalog = {
+        "minimal": dict(FLAT),
+        "qwen4-gguf": dict(FLAT_STRATA),
+        NAME: QWEN4,
+    }
+    for name, entry in catalog.items():
+        variants = set(entry.get("engines") or {}) or {entry.get("kind", DEFAULT_MODEL_ENGINE)}
+        for model_id in exported_model_ids(name, entry):
+            resolved_name, engine = resolve_model_id(model_id, catalog)
+            assert resolved_name == name, (model_id, resolved_name)
+            assert engine in variants, (model_id, engine, variants)
 
 
 # ------------------------------- (g) the two forms are mutually exclusive, by design
