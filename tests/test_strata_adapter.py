@@ -2699,6 +2699,64 @@ async def test_a_ready_engine_that_is_stopped_is_not_reported_as_a_failed_start(
     )
 
 
+async def test_a_refusal_is_reported_when_the_readers_finish_before_the_exit(
+    clean_strata_env, monkeypatch
+):
+    """EOF can arrive before ``returncode`` does: cleanup is the last chance.
+
+    Both readers then have nothing to report when they finish (the exit is not
+    observable yet) and no poll sees it either, so the stop has to publish the
+    refusal it drained instead of dropping it with the handle.
+    """
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    refusal = "[strata] Qwen4-35B-A3B needs a newer engine than the one installed."
+    child = _ScriptedChild(stdout=f"{refusal}\n")        # no returncode yet
+    _capture_spawn(clean_strata_env, child)
+    _record_signals(monkeypatch, child, release_on={signal.SIGTERM})
+
+    process = StrataServerProcess()
+    await process.start()
+    with caplog_at_warning() as early:
+        await _drain_capture(process)     # readers finish; the exit is not visible
+    assert not [r for r in early if "before it was ready" in r.getMessage()]
+
+    child.returncode = 0                  # the exit becomes observable afterwards
+    with caplog_at_warning() as late:
+        await process.stop()
+
+    reported = [r for r in late if "before it was ready" in r.getMessage()]
+    assert len(reported) == 1, "cleanup must not drop the diagnosis it drained"
+    assert refusal in reported[0].getMessage()
+
+
+async def test_one_failed_launch_is_reported_once_even_after_a_stop(
+    clean_strata_env, monkeypatch
+):
+    """A poll and the stop that follows it must not report the same launch twice."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    monkeypatch.setattr(manager_strata, "OUTPUT_DRAIN_GRACE", 0.05)
+    fragment = _FragmentStream(b"[strata] refused: needs a newer engine")
+    child = _ScriptedChild(stdout=fragment, stderr=None, pid=4395, returncode=0)
+    _capture_spawn(clean_strata_env, child)
+    _record_signals(monkeypatch, child, release_on=set())
+
+    process = StrataServerProcess()
+    await process.start()
+    for _ in range(20):
+        await asyncio.sleep(0)
+        if fragment.sent:
+            break
+
+    with caplog_at_warning() as records:
+        assert await process.health_ok() is False       # deferred
+        await asyncio.sleep(0.1)
+        assert await process.health_ok() is False       # grace spent: reported once
+        await process.stop()                            # cancelling the reader again
+
+    reported = [r for r in records if "before it was ready" in r.getMessage()]
+    assert len(reported) == 1, "the stop must recognise the launch it already logged"
+
+
 async def test_a_reader_error_is_logged_and_never_breaks_the_lifecycle(clean_strata_env):
     """A capture problem is a logging problem: the start must be unaffected."""
     clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")

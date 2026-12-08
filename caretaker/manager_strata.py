@@ -444,10 +444,11 @@ class StrataServerProcess(ServerProcess):
         # error message before the reader is ever cancelled.
         self._pending: dict[str, bytes] = {name: b"" for name in OUTPUT_STREAMS}
         self._readers: list[asyncio.Task[None]] = []
-        # The (generation, pid) whose exit was already reported, so a probe loop
-        # logs the reason once instead of once per poll, and the deadline until
-        # which the readers may still be delivering that reason.
-        self._reported_exit: tuple[int, int] | None = None
+        # The handle whose exit was already reported, so a probe loop and a stop
+        # that follows it log the reason once instead of once per call. Identity,
+        # not the generation: a stop advances the counter, and the same failed
+        # launch must not be reported twice because of it.
+        self._reported_exit: asyncio.subprocess.Process | None = None
         self._exit_drain_deadline: float | None = None
         # The handle that was once observed serving. Its exit is a shutdown, not a
         # failed start, and must not be reported as one.
@@ -813,8 +814,7 @@ class StrataServerProcess(ServerProcess):
             # "exited before it was ready" would be a wrong diagnosis on every
             # normal stop.
             return
-        marker = (self._generation, proc.pid)
-        if self._reported_exit == marker:
+        if proc is self._reported_exit:
             return
         if any(not task.done() for task in self._readers if task is not reader):
             # A reader has not reached EOF yet, so the refusal may still be on its
@@ -827,7 +827,7 @@ class StrataServerProcess(ServerProcess):
             if time.monotonic() < self._exit_drain_deadline:
                 return
         detail = self.last_output_detail()
-        self._reported_exit = marker
+        self._reported_exit = proc
         logger.warning(
             "strata: pid %s exited with code %s before it was ready%s",
             proc.pid,
@@ -979,6 +979,11 @@ class StrataServerProcess(ServerProcess):
             # keeps the handle for a retry and with it the readers that keep a
             # surviving child from blocking on a full pipe.
             await self._stop_output_capture()
+            # The readers can finish before the exit is observable (EOF on the pipes
+            # first, ``returncode`` a moment later), and their finalizer had nothing
+            # to report at that point. Now the tail is complete and the handle is
+            # still ours: this is the last chance to put the reason in the log.
+            self._report_exited_child()
             self._close_child_pipes(proc)
             self._clear_ready_file(_env("CARETAKER_STRATA_READY_FILE") or None, strict=False)
             # Last step: only a confirmed-dead group may drop the handle. Until
