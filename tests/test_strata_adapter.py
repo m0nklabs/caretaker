@@ -27,8 +27,9 @@ import json
 import logging
 import os
 import signal
+import threading
 import time
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 
 import httpx
@@ -91,6 +92,11 @@ def clean_strata_env(monkeypatch):
 # --------------------------------------------------------------------------- fakes
 class _FakeChild:
     """Minimal stand-in for ``asyncio.subprocess.Process``."""
+
+    # A child spawned without pipes has neither stream; the adapter must attach
+    # no reader for it (and the pre-#41 doubles had no such attribute at all).
+    stdout: asyncio.StreamReader | None = None
+    stderr: asyncio.StreamReader | None = None
 
     def __init__(self, pid: int = 4242, returncode: int | None = None) -> None:
         self.pid = pid
@@ -295,6 +301,156 @@ def _fake_http(monkeypatch, handler):
         ),
     )
     return probes
+
+
+def _scripted_stream(payload: bytes | str = b"") -> asyncio.StreamReader:
+    """A finished stream: the payload is buffered, then EOF.
+
+    A real child's pipe *is* an ``asyncio.StreamReader``, so feeding one directly
+    makes the capture observable without a process, a file descriptor or a thread.
+    """
+    reader = asyncio.StreamReader()
+    reader.feed_data(payload.encode() if isinstance(payload, str) else payload)
+    reader.feed_eof()
+    return reader
+
+
+def _as_stream(value: object) -> asyncio.StreamReader:
+    """Wrap a payload as a finished stream; a stream (or a double) is used as given."""
+    if isinstance(value, (bytes, str)):
+        return _scripted_stream(value)
+    return value                      # type: ignore[return-value]
+
+
+class _ScriptedChild(_FakeChild):
+    """A child whose streams carry exactly what the test wrote."""
+
+    def __init__(
+        self,
+        *,
+        stdout: object = b"",
+        stderr: object = b"",
+        pid: int = 4310,
+        returncode: int | None = None,
+    ) -> None:
+        super().__init__(pid=pid, returncode=returncode)
+        self.stdout = _as_stream(stdout)
+        self.stderr = _as_stream(stderr)
+
+
+class _BrokenStream:
+    """A stream whose read fails; capture must log that, never fail the start."""
+
+    async def read(self, size: int) -> bytes:
+        raise OSError(5, "Input/output error")
+
+
+class _IdleStream:
+    """Never produces data and never EOFs, so only a cancellation ends its reader."""
+
+    def __init__(self) -> None:
+        self.entered = False
+        self.cancelled = False
+
+    async def read(self, size: int) -> bytes:
+        self.entered = True
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+        return b""                      # unreachable: the wait never returns
+
+
+class _FragmentStream:
+    """Yields one unterminated fragment, then blocks: only a cancellation ends it."""
+
+    def __init__(self, fragment: bytes) -> None:
+        self.fragment = fragment
+        self.sent = False
+        self.cancelled = False
+
+    async def read(self, size: int) -> bytes:
+        if not self.sent:
+            self.sent = True
+            return self.fragment        # deliberately no newline
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+        return b""                      # unreachable: the wait never returns
+
+
+class _FakePipe:
+    """Records a close() the way asyncio's read-pipe transport would."""
+
+    def __init__(self) -> None:
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeTransport:
+    """The part of an asyncio subprocess transport this adapter touches."""
+
+    def __init__(self, pipes: dict[int, _FakePipe]) -> None:
+        self.pipes = pipes
+
+    def get_pipe_transport(self, fd: int):
+        return self.pipes.get(fd)
+
+
+async def _drain_capture(process: StrataServerProcess, *, rounds: int = 500) -> None:
+    """Yield until every attached reader reached EOF (readers are tasks, not calls)."""
+    for _ in range(rounds):
+        if all(task.done() for task in process._readers):
+            return
+        await asyncio.sleep(0)
+    raise AssertionError("the output readers never reached EOF")
+
+
+@asynccontextmanager
+async def _piped_stdout(total_bytes: int):
+    """A real OS pipe as a child's stdout, plus a writer thread that must drain it.
+
+    The kernel pipe buffer is finite (64 KiB on this host), so a writer that
+    outruns its reader blocks in ``write()`` exactly like a child that logs more
+    than the buffer holds. ``written`` is set only after every byte went through —
+    that is the evidence a reader was draining. No process is started and no
+    port is bound; the pipe and the thread belong to the test.
+    """
+    read_fd, write_fd = os.pipe()
+    reader = asyncio.StreamReader()
+    # ``connect_read_pipe`` returns ``(transport, protocol)``, not the transport.
+    transport, _ = await asyncio.get_running_loop().connect_read_pipe(
+        lambda: asyncio.StreamReaderProtocol(reader), os.fdopen(read_fd, "rb", buffering=0)
+    )
+    written = threading.Event()
+
+    def write_everything() -> None:
+        try:
+            with os.fdopen(write_fd, "wb", buffering=0) as writer:
+                line = b"x" * 4095 + b"\n"
+                for _ in range(total_bytes // len(line)):
+                    writer.write(line)
+            written.set()
+        except BrokenPipeError:
+            # Only reachable when the reader went away, which is the symptom under
+            # test: the thread ends here instead of wedging at interpreter exit.
+            return
+
+    thread = threading.Thread(target=write_everything, daemon=True)
+    thread.start()
+    try:
+        yield reader, written
+    finally:
+        if not written.is_set():
+            transport.close()          # unblock a writer nobody drained
+        # Never a bare ``thread.join``: it would block the loop for as long as
+        # the writer is stuck, which is the very symptom under test.
+        await asyncio.to_thread(thread.join, 5.0)
 
 
 # --------------------------------------------------------------- 1. argv building
@@ -507,8 +663,10 @@ async def test_start_spawns_its_own_session_and_never_a_shell(clean_strata_env):
     args, kwargs = calls[0]
     assert isinstance(args, tuple) and all(isinstance(part, str) for part in args)
     assert kwargs["start_new_session"] is True
-    assert kwargs["stdout"] is asyncio.subprocess.DEVNULL
-    assert kwargs["stderr"] is asyncio.subprocess.DEVNULL
+    # PIPE, not DEVNULL: a refused start explains itself on the child's own
+    # streams (issue #41), so both must be readable.
+    assert kwargs["stdout"] is asyncio.subprocess.PIPE
+    assert kwargs["stderr"] is asyncio.subprocess.PIPE
 
 
 # ---------------------------------------------------------------- 2. readiness
@@ -2119,3 +2277,760 @@ async def test_ready_file_is_authoritative_over_an_explicit_url(clean_strata_env
 
     assert await process.health_ok("http://192.0.2.20:9999") is False
     assert probes == []
+
+
+# ------------------------------------- 6. child output capture (issue #41)
+# ``strata serve`` can refuse to start **with exit code 0** and put the only
+# explanation on stdout: "[strata] Qwen4-35B-A3B needs a newer engine than the
+# one installed. Run `strata update` …". Discarding that line (the pre-#41
+# ``stdout=DEVNULL, stderr=DEVNULL``) leaves caretaker with "the process ended
+# without becoming ready", which the consumer reports as a wake timeout — the
+# wrong diagnosis at the wrong moment. The tail is the evidence; these tests pin
+# that it is captured, bounded, drained continuously, and never leaks across
+# generations.
+async def test_both_streams_are_captured_in_arrival_order(clean_strata_env):
+    """stdout and stderr both reach the tail; blank lines carry nothing and are dropped."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    child = _ScriptedChild(
+        stdout="  loading engine  \n\n   \nready: no\n",
+        stderr="warn: engine component too old\n",
+        returncode=0,
+    )
+    _capture_spawn(clean_strata_env, child)
+
+    process = StrataServerProcess()
+    await process.start()
+    await _drain_capture(process)
+
+    tail = process.last_output_tail()
+    assert sorted(tail) == sorted(
+        ["loading engine", "ready: no", "warn: engine component too old"]
+    ), "every non-empty line is kept, stripped, and blanks are not lines"
+    assert "" not in tail
+
+
+async def test_the_tail_keeps_only_the_last_lines_of_each_stream(clean_strata_env):
+    """1,000 lines in, a fixed number out: Strata logs heavily, the buffer must not grow."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    thousands = "".join(f"out {i}\n" for i in range(1000))
+    child = _ScriptedChild(
+        stdout=thousands, stderr="".join(f"err {i}\n" for i in range(1000))
+    )
+    _capture_spawn(clean_strata_env, child)
+
+    process = StrataServerProcess()
+    await process.start()
+    await _drain_capture(process)
+
+    tail = process.last_output_tail(limit=10**6)
+    bounded = manager_strata.OUTPUT_TAIL_LINES
+    assert len(tail) == 2 * bounded
+    assert [line for line in tail if line.startswith("out ")] == [
+        f"out {i}" for i in range(1000 - bounded, 1000)
+    ]
+    assert [line for line in tail if line.startswith("err ")] == [
+        f"err {i}" for i in range(1000 - bounded, 1000)
+    ]
+    # The consumer-facing form is shorter still: a reason, not a transcript.
+    assert process.last_output_detail().count(" | ") == manager_strata.OUTPUT_DETAIL_LINES - 1
+
+
+async def test_a_chatty_stderr_cannot_evict_the_stdout_refusal(clean_strata_env):
+    """The per-stream buffer choice, measured: the reason survives a noisy neighbour."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    refusal = "[strata] Qwen4-35B-A3B needs a newer engine than the one installed."
+    child = _ScriptedChild(
+        stdout=f"{refusal}\n",
+        stderr="".join(f"engine log line {i}\n" for i in range(500)),
+    )
+    _capture_spawn(clean_strata_env, child)
+
+    process = StrataServerProcess()
+    await process.start()
+    await _drain_capture(process)
+
+    assert refusal in process.last_output_tail(limit=10**6), (
+        "one shared ring buffer would have pushed the refusal out 500 stderr lines ago"
+    )
+
+
+async def test_a_refused_start_with_exit_code_zero_keeps_its_reason(clean_strata_env):
+    """The measured defect: exit code 0, one line on stdout, no listener.
+
+    Nothing but the child's own line says *why*; the exit code says "fine".
+    """
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    refusal = (
+        "[strata] Qwen4-35B-A3B needs a newer engine than the one installed. "
+        "Run `strata update` (or Download / repair in the app) to fetch the engine for it."
+    )
+    child = _ScriptedChild(stdout=f"{refusal}\n", returncode=0)
+    _capture_spawn(clean_strata_env, child)
+
+    process = StrataServerProcess()
+    await process.start()
+    await _drain_capture(process)
+
+    assert process.last_output_tail() == [refusal]
+    assert process.last_output_detail() == refusal
+    assert await process.health_ok() is False, "an exited engine is not ready"
+    assert process.last_output_tail() == [refusal], "the probe does not consume it"
+
+
+async def test_the_refusal_is_logged_once_so_the_timeout_has_a_cause(
+    clean_strata_env,
+):
+    """A wake timeout must not be the only record: the exit reason is logged once."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    refusal = "[strata] Qwen4-35B-A3B needs a newer engine than the one installed."
+    child = _ScriptedChild(stdout=f"{refusal}\n", returncode=0)
+    _capture_spawn(clean_strata_env, child)
+
+    process = StrataServerProcess()
+    await process.start()
+
+    # The last reader reports the exit as soon as it has the evidence, so the
+    # drain — not a later poll — is when the reason reaches the log.
+    with caplog_at_warning() as records:
+        await _drain_capture(process)
+        for _ in range(3):                 # a probe loop must not repeat it
+            assert await process.health_ok() is False
+
+    reported = [r for r in records if "before it was ready" in r.getMessage()]
+    assert len(reported) == 1, "one report per generation, not one per probe"
+    assert refusal in reported[0].getMessage()
+    assert "exited with code 0" in reported[0].getMessage()
+
+
+async def test_an_exit_without_output_is_reported_without_a_detail(clean_strata_env):
+    """Silence is a legal answer: the log line must not quote a fake reason."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    _capture_spawn(clean_strata_env, _ScriptedChild(returncode=1))
+    _fake_http(clean_strata_env, lambda request: httpx.Response(503))
+
+    process = StrataServerProcess()
+    await process.start()
+
+    with caplog_at_warning() as records:
+        await _drain_capture(process)  # its streams are at EOF: it truly said nothing
+        assert await process.health_ok() is False
+
+    assert process.last_output_detail() == ""
+    reported = [r for r in records if "before it was ready" in r.getMessage()]
+    assert len(reported) == 1
+    assert reported[0].getMessage().endswith("exited with code 1 before it was ready")
+
+
+async def test_a_line_longer_than_the_cap_is_kept_but_bounded(clean_strata_env):
+    """A newline-less flood is data, not an exception, and never an unbounded buffer."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    cap = manager_strata.OUTPUT_LINE_LIMIT
+    child = _ScriptedChild(stdout="z" * (cap * 3))       # one line, no newline at all
+    _capture_spawn(clean_strata_env, child)
+
+    process = StrataServerProcess()
+    await process.start()
+    await _drain_capture(process)
+
+    assert process.last_output_tail() == ["z" * cap], "the newest bytes, capped"
+    assert len(process.last_output_detail()) == manager_strata.OUTPUT_DETAIL_CHARS, (
+        "the consumer-facing form has its own character budget"
+    )
+
+
+async def test_a_terminated_line_longer_than_the_cap_is_bounded_too(clean_strata_env):
+    """The cap must hold for complete lines, not only for the unfinished remainder.
+
+    A newline-terminated 60 KiB line reaches the recorder whole; without a cap on
+    every line, a "fixed length" buffer of 40 entries would hold megabytes.
+    """
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    cap = manager_strata.OUTPUT_LINE_LIMIT
+    child = _ScriptedChild(stdout="y" * (cap * 15) + "\n")     # newline-terminated
+    _capture_spawn(clean_strata_env, child)
+
+    process = StrataServerProcess()
+    await process.start()
+    await _drain_capture(process)
+
+    assert process.last_output_tail() == ["y" * cap], "the newest bytes, capped"
+
+
+async def test_the_detail_budget_keeps_the_newest_output(clean_strata_env):
+    """A long progress line must not push the refusal out of the message budget."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    progress = "download progress " + "=" * 1200
+    refusal = "[strata] the installed engine component is too old"
+    _capture_spawn(clean_strata_env, _ScriptedChild(stdout=f"{progress}\n{refusal}\n"))
+
+    process = StrataServerProcess()
+    await process.start()
+    await _drain_capture(process)
+
+    detail = process.last_output_detail()
+    assert len(detail) <= manager_strata.OUTPUT_DETAIL_CHARS
+    assert detail.endswith(refusal), "the reason is the newest output, so it survives"
+    assert "download progress" not in detail, "the budget was spent from the end"
+
+
+async def test_an_exit_is_reported_after_its_output_arrives_not_before(
+    clean_strata_env,
+):
+    """A probe can land between the exit and the readers' last line.
+
+    Reporting then would quote nothing and mark the generation reported, so the
+    refusal would never reach the log — the defect this capture exists to fix.
+    """
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    refusal = "[strata] Qwen4-35B-A3B needs a newer engine than the one installed."
+    stream = asyncio.StreamReader()          # no data and no EOF yet
+    child = _ScriptedChild(stdout=stream, stderr=None, returncode=0)
+    _capture_spawn(clean_strata_env, child)
+
+    process = StrataServerProcess()
+    await process.start()
+    await asyncio.sleep(0)
+    assert any(not task.done() for task in process._readers), "the reader is waiting"
+
+    with caplog_at_warning() as early:
+        assert await process.health_ok() is False
+    assert not [r for r in early if "before it was ready" in r.getMessage()], (
+        "there is nothing to quote yet, so nothing may be reported yet"
+    )
+
+    stream.feed_data(f"{refusal}\n".encode())
+    stream.feed_eof()
+
+    with caplog_at_warning() as late:
+        await _drain_capture(process)
+        assert await process.health_ok() is False
+
+    reported = [r for r in late if "before it was ready" in r.getMessage()]
+    assert len(reported) == 1, "the reason is reported once, with the reason"
+    assert refusal in reported[0].getMessage()
+
+
+async def test_a_startup_line_does_not_suppress_the_refusal_that_follows(
+    clean_strata_env,
+):
+    """A partial tail is not the reason yet: reporting it would hide the real one.
+
+    The child exits while a startup line is already captured and the refusal is
+    still on its way. Reporting now marks the generation reported, so the refusal
+    never reaches the log — the defect this capture exists to fix, one round later.
+    """
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    stream = asyncio.StreamReader()
+    stream.feed_data(b"loading engine 0.1.0\n")        # the startup line, no EOF
+    child = _ScriptedChild(stdout=stream, stderr=None, returncode=0)
+    _capture_spawn(clean_strata_env, child)
+
+    process = StrataServerProcess()
+    await process.start()
+    for _ in range(50):
+        if process.last_output_tail():
+            break
+        await asyncio.sleep(0)
+    assert process.last_output_tail() == ["loading engine 0.1.0"]
+    assert any(not task.done() for task in process._readers), "the refusal is still coming"
+
+    with caplog_at_warning() as early:
+        assert await process.health_ok() is False
+    assert not [r for r in early if "before it was ready" in r.getMessage()], (
+        "a partial tail may not be marked reported: the refusal is still in flight"
+    )
+
+    stream.feed_data(b"[strata] needs a newer engine than the one installed\n")
+    stream.feed_eof()
+
+    with caplog_at_warning() as late:
+        await _drain_capture(process)
+        assert await process.health_ok() is False
+
+    reported = [r for r in late if "before it was ready" in r.getMessage()]
+    assert len(reported) == 1, "the reason is reported once, and it is the reason"
+    assert "needs a newer engine" in reported[0].getMessage()
+
+
+async def test_the_deferred_report_is_bounded_by_the_drain_grace(
+    clean_strata_env, monkeypatch
+):
+    """A worker that holds the pipe open must not silence the report forever."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    monkeypatch.setattr(manager_strata, "OUTPUT_DRAIN_GRACE", 0.05)
+    child = _ScriptedChild(stdout=_IdleStream(), stderr=None, returncode=0)
+    _capture_spawn(clean_strata_env, child)
+
+    process = StrataServerProcess()
+    await process.start()
+    await asyncio.sleep(0)
+
+    with caplog_at_warning() as records:
+        assert await process.health_ok() is False       # inside the grace: deferred
+        await asyncio.sleep(0.1)
+        assert await process.health_ok() is False       # grace spent: reported
+
+    reported = [r for r in records if "before it was ready" in r.getMessage()]
+    assert len(reported) == 1, "a reader that never reaches EOF must not suppress it"
+
+
+async def test_stop_keeps_the_last_line_the_child_wrote_before_it_exited(
+    clean_strata_env, monkeypatch
+):
+    """A stop right after a fast exit must not discard the line that explains it."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    child = _ScriptedChild(stdout="[strata] refused: needs a newer engine\n", returncode=0)
+    _capture_spawn(clean_strata_env, child)
+    _record_signals(monkeypatch, child, release_on=set())
+
+    process = StrataServerProcess()
+    await process.start()          # the readers have not consumed anything yet
+    await process.stop()
+
+    assert process.last_output_tail() == ["[strata] refused: needs a newer engine"]
+    assert process._readers == [], "the readers are still ended, just after the drain"
+
+
+async def test_a_chatty_stderr_cannot_hide_the_refusal_from_the_detail(
+    clean_strata_env,
+):
+    """The detail is the message an operator reads, so each stream keeps a slot.
+
+    Three stderr lines *after* a stdout refusal would fill a plain "last three
+    lines" budget with stderr and leave the refusal out of the log entry.
+    """
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    refusal = "[strata] Qwen4-35B-A3B needs a newer engine than the one installed."
+    child = _ScriptedChild(
+        stdout=f"{refusal}\n",
+        stderr="engine log 1\nengine log 2\nengine log 3\n",
+        returncode=0,
+    )
+    _capture_spawn(clean_strata_env, child)
+
+    process = StrataServerProcess()
+    await process.start()
+
+    with caplog_at_warning() as records:
+        await _drain_capture(process)
+        assert await process.health_ok() is False
+
+    detail = process.last_output_detail()
+    assert detail.count(" | ") == manager_strata.OUTPUT_DETAIL_LINES - 1
+    assert refusal in detail, "the reason survives the noise"
+    assert detail.endswith("engine log 3"), "and the newest line is still the last one"
+    reported = [r for r in records if "before it was ready" in r.getMessage()]
+    assert len(reported) == 1 and refusal in reported[0].getMessage()
+
+
+async def test_a_fragment_read_before_a_cancel_is_still_evidence(
+    clean_strata_env, monkeypatch
+):
+    """A refusal written without a newline must survive the reader's cancellation."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    fragment = _FragmentStream(b"[strata] refused: needs a newer engine")
+    child = _ScriptedChild(stdout=fragment, stderr=None, pid=4360, returncode=0)
+    _capture_spawn(clean_strata_env, child)
+    _record_signals(monkeypatch, child, release_on=set())
+
+    process = StrataServerProcess()
+    await process.start()
+    for _ in range(20):
+        await asyncio.sleep(0)
+        if fragment.sent:
+            break
+    assert fragment.sent, "the reader read the fragment before the stop"
+
+    # The reader is blocked on a pipe that never EOFs (an escaped descendant holds
+    # it): the drain grace expires and the reader is cancelled while it holds the
+    # fragment it already read.
+    monkeypatch.setattr(manager_strata, "OUTPUT_DRAIN_GRACE", 0.01)
+    await process.stop()
+
+    assert fragment.cancelled is True
+    assert process.last_output_tail() == ["[strata] refused: needs a newer engine"], (
+        "the fragment was already read, so cancelling must record it"
+    )
+
+
+async def test_the_detail_keeps_every_selected_stream_when_the_lines_are_long(
+    clean_strata_env,
+):
+    """The character budget is shared per line, not sliced off the joined text.
+
+    Two 300-character stderr lines would otherwise push the short stdout refusal
+    out of a 512-character slice — the reserved line slot would be honoured and
+    then thrown away by the slicing.
+    """
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    refusal = "[strata] needs a newer engine"
+    child = _ScriptedChild(
+        stdout=f"{refusal}\n",
+        stderr=f"err-a {'a' * 300}\nerr-b {'b' * 300}\n",
+        returncode=0,
+    )
+    _capture_spawn(clean_strata_env, child)
+
+    process = StrataServerProcess()
+    await process.start()
+    await _drain_capture(process)
+
+    detail = process.last_output_detail()
+    assert len(detail) <= manager_strata.OUTPUT_DETAIL_CHARS
+    assert refusal in detail, "a reserved slot must survive the character budget"
+    assert detail.endswith("b" * 160), "each line keeps its own newest bytes"
+
+
+async def test_a_stop_closes_the_pipe_transports_its_readers_left_open(
+    clean_strata_env, monkeypatch
+):
+    """Cancelling a reader ends the task, not asyncio's read-pipe transport.
+
+    A descendant that outlived the group keeps the write end open, so the read end
+    would stay in the event loop — one more descriptor per restart.
+    """
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    monkeypatch.setattr(manager_strata, "OUTPUT_DRAIN_GRACE", 0.01)
+    out_pipe = _FakePipe()
+    child = _ScriptedChild(stdout=_IdleStream(), stderr=None, pid=4370, returncode=0)
+    child._transport = _FakeTransport({1: out_pipe})   # fd 2 has no pipe: skipped
+    _capture_spawn(clean_strata_env, child)
+    _record_signals(monkeypatch, child, release_on=set())
+
+    process = StrataServerProcess()
+    await process.start()
+    await asyncio.sleep(0)
+    assert process._readers
+
+    await process.stop()
+
+    assert out_pipe.closed is True, "the pipe must not outlive the generation that read it"
+    assert process._readers == []
+
+
+async def test_an_unterminated_fragment_reaches_the_exit_report(
+    clean_strata_env, monkeypatch
+):
+    """A refusal without its newline must reach the log, not only the buffer.
+
+    The leader writes, exits, and a descendant keeps the pipe open: no EOF ever
+    arrives, so the fragment stays in the reader's pending buffer. When the drain
+    deadline is spent the report must quote it instead of logging an empty reason —
+    and a later stop must not be the first place it becomes visible.
+    """
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    monkeypatch.setattr(manager_strata, "OUTPUT_DRAIN_GRACE", 0.05)
+    fragment = _FragmentStream(b"[strata] refused: needs a newer engine")
+    child = _ScriptedChild(stdout=fragment, stderr=None, pid=4380, returncode=0)
+    _capture_spawn(clean_strata_env, child)
+
+    process = StrataServerProcess()
+    await process.start()
+    for _ in range(20):
+        await asyncio.sleep(0)
+        if fragment.sent:
+            break
+    assert fragment.sent, "the reader read the fragment, and is now blocked"
+
+    with caplog_at_warning() as records:
+        assert await process.health_ok() is False       # inside the grace: deferred
+        await asyncio.sleep(0.1)
+        assert await process.health_ok() is False       # grace spent: reported
+
+    reported = [r for r in records if "before it was ready" in r.getMessage()]
+    assert len(reported) == 1
+    assert "needs a newer engine" in reported[0].getMessage(), (
+        "the fragment is the only thing the engine said, so it is the reason"
+    )
+    assert process.last_output_tail() == ["[strata] refused: needs a newer engine"]
+
+
+async def test_a_deferred_exit_is_reported_when_its_readers_finish_in_cleanup(
+    clean_strata_env, monkeypatch
+):
+    """One poll, then the budget expires: the reason must still reach the log.
+
+    A single readiness poll can observe the exit before the readers have consumed
+    the refusal, which defers the report. If nothing polls again and the consumer
+    stops the engine, the deferred report must land as the readers finish — not
+    vanish with the handle.
+    """
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    refusal = "[strata] Qwen4-35B-A3B needs a newer engine than the one installed."
+    child = _ScriptedChild(stdout=f"{refusal}\n", returncode=0)
+    _capture_spawn(clean_strata_env, child)
+    _record_signals(monkeypatch, child, release_on=set())
+
+    process = StrataServerProcess()
+    await process.start()             # the readers have not consumed anything yet
+
+    with caplog_at_warning() as records:
+        assert await process.health_ok() is False        # deferred: readers pending
+        await process.stop()                             # the wake budget expired
+
+    reported = [r for r in records if "before it was ready" in r.getMessage()]
+    assert len(reported) == 1, "the deferred report must not die with the handle"
+    assert refusal in reported[0].getMessage()
+
+
+async def test_a_ready_engine_that_is_stopped_is_not_reported_as_a_failed_start(
+    clean_strata_env, monkeypatch, tmp_path
+):
+    """A normal shutdown must not be diagnosed as "exited before it was ready"."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    ready = tmp_path / "strata.ready.json"
+    clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", str(ready))
+    child = _ScriptedChild(stdout="shutting down\n", pid=4390)   # no returncode yet
+    _capture_spawn(clean_strata_env, child)
+    _record_signals(monkeypatch, child, release_on={signal.SIGTERM})
+
+    process = StrataServerProcess()
+    await process.start()             # start() removes a stale ready file first
+    ready.write_text(json.dumps(READY_PAYLOAD), encoding="utf-8")
+    assert await process.health_ok() is True, "it served before the stop"
+
+    child.returncode = 0              # it exits on the SIGTERM the stop sends
+    with caplog_at_warning() as records:
+        await process.stop()
+
+    assert not [r for r in records if "before it was ready" in r.getMessage()], (
+        "a deliberate stop of a ready engine is not a failed start"
+    )
+
+
+async def test_a_refusal_is_reported_when_the_readers_finish_before_the_exit(
+    clean_strata_env, monkeypatch
+):
+    """EOF can arrive before ``returncode`` does: cleanup is the last chance.
+
+    Both readers then have nothing to report when they finish (the exit is not
+    observable yet) and no poll sees it either, so the stop has to publish the
+    refusal it drained instead of dropping it with the handle.
+    """
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    refusal = "[strata] Qwen4-35B-A3B needs a newer engine than the one installed."
+    child = _ScriptedChild(stdout=f"{refusal}\n")        # no returncode yet
+    _capture_spawn(clean_strata_env, child)
+    _record_signals(monkeypatch, child, release_on={signal.SIGTERM})
+
+    process = StrataServerProcess()
+    await process.start()
+    with caplog_at_warning() as early:
+        await _drain_capture(process)     # readers finish; the exit is not visible
+    assert not [r for r in early if "before it was ready" in r.getMessage()]
+
+    child.returncode = 0                  # the exit becomes observable afterwards
+    with caplog_at_warning() as late:
+        await process.stop()
+
+    reported = [r for r in late if "before it was ready" in r.getMessage()]
+    assert len(reported) == 1, "cleanup must not drop the diagnosis it drained"
+    assert refusal in reported[0].getMessage()
+
+
+async def test_one_failed_launch_is_reported_once_even_after_a_stop(
+    clean_strata_env, monkeypatch
+):
+    """A poll and the stop that follows it must not report the same launch twice."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    monkeypatch.setattr(manager_strata, "OUTPUT_DRAIN_GRACE", 0.05)
+    fragment = _FragmentStream(b"[strata] refused: needs a newer engine")
+    child = _ScriptedChild(stdout=fragment, stderr=None, pid=4395, returncode=0)
+    _capture_spawn(clean_strata_env, child)
+    _record_signals(monkeypatch, child, release_on=set())
+
+    process = StrataServerProcess()
+    await process.start()
+    for _ in range(20):
+        await asyncio.sleep(0)
+        if fragment.sent:
+            break
+
+    with caplog_at_warning() as records:
+        assert await process.health_ok() is False       # deferred
+        await asyncio.sleep(0.1)
+        assert await process.health_ok() is False       # grace spent: reported once
+        await process.stop()                            # cancelling the reader again
+
+    reported = [r for r in records if "before it was ready" in r.getMessage()]
+    assert len(reported) == 1, "the stop must recognise the launch it already logged"
+
+
+async def test_a_reader_error_is_logged_and_never_breaks_the_lifecycle(clean_strata_env):
+    """A capture problem is a logging problem: the start must be unaffected."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    child = _ScriptedChild(stdout="kept line\n", returncode=0, stderr=_BrokenStream())
+    _capture_spawn(clean_strata_env, child)
+
+    process = StrataServerProcess()
+    with caplog_at_warning() as records:
+        await process.start()
+        await _drain_capture(process)
+
+    assert process.last_output_tail() == ["kept line"], "the other stream still captured"
+    assert process._engine_down is False, "the start itself succeeded"
+    assert any("stopped capturing pid output" in r.getMessage() for r in records)
+
+
+async def test_a_child_that_writes_more_than_the_pipe_buffer_is_never_blocked(
+    clean_strata_env,
+):
+    """The reason the readers are tasks, measured against a real kernel pipe.
+
+    The writer thread writes far more than the 64 KiB pipe buffer and can only
+    finish if something drains it. With no reader the child blocks in ``write()``
+    before it ever binds a port — a refused start turned into a started-forever.
+    """
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    total = 512 * 1024
+    async with _piped_stdout(total) as (stream, written):
+        child = _ScriptedChild(stdout=stream, pid=4320, returncode=0)
+        _capture_spawn(clean_strata_env, child)
+
+        process = StrataServerProcess()
+        await asyncio.wait_for(process.start(), timeout=10)
+        drained = await asyncio.to_thread(written.wait, 10)
+        assert drained, "the child blocked in write(): nothing drained its pipe"
+        await _drain_capture(process)
+
+    tail = process.last_output_tail(limit=10**6)
+    assert len(tail) == manager_strata.OUTPUT_TAIL_LINES, "bounded, not 128 lines"
+    assert all(line.startswith("x" * 100) for line in tail)
+
+
+async def test_stop_cancels_the_readers_it_started(clean_strata_env, monkeypatch):
+    """A reader that is still waiting for data must not outlive the stop."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    monkeypatch.setattr(manager_strata, "OUTPUT_DRAIN_GRACE", 0.01)
+    stream = _IdleStream()
+    child = _ScriptedChild(stdout=stream, stderr=None, pid=4330, returncode=0)
+    _capture_spawn(clean_strata_env, child)
+    _record_signals(monkeypatch, child, release_on=set())
+
+    process = StrataServerProcess()
+    await process.start()
+    await asyncio.sleep(0)
+    assert len(process._readers) == 1 and stream.entered
+
+    await process.stop()
+
+    assert process._readers == [], "no reader may survive the generation it read"
+    assert stream.cancelled is True, "the reader was cancelled, not abandoned"
+
+
+async def test_a_cancelled_stop_keeps_the_readers_registered_for_the_retry(
+    clean_strata_env, monkeypatch
+):
+    """Ending a generation is an await: a cancellation must not forget a reader.
+
+    If the drain grace is interrupted, clearing ``_readers`` up front would lose
+    the only handle on a reader that a surviving descendant can keep alive — and
+    that reader would go on appending an old generation's lines. The cancelled
+    stop keeps the handle for a retry, so it must keep the readers too.
+    """
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    monkeypatch.setattr(manager_strata, "OUTPUT_DRAIN_GRACE", 5.0)
+    stream = _IdleStream()
+    child = _ScriptedChild(stdout=stream, stderr=None, pid=4350, returncode=0)
+    _capture_spawn(clean_strata_env, child)
+    _record_signals(monkeypatch, child, release_on=set())
+
+    process = StrataServerProcess()
+    await process.start()
+    await asyncio.sleep(0)
+    assert len(process._readers) == 1 and stream.entered
+
+    stopping = asyncio.create_task(process.stop())
+    for _ in range(20):
+        await asyncio.sleep(0)
+        if process._stopping:
+            break
+    stopping.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stopping
+
+    assert process._readers, "a reader nobody can find again may outlive its generation"
+    assert process._proc is child, "the cancelled stop keeps the handle for a retry"
+
+    monkeypatch.setattr(manager_strata, "OUTPUT_DRAIN_GRACE", 0.01)
+    await process.stop()               # the retry finishes what the cancellation began
+
+    assert process._readers == []
+    assert stream.cancelled is True, "the retry ends the reader it inherited"
+    assert process._proc is None
+
+
+async def test_a_new_start_clears_the_tail_of_the_previous_generation(
+    clean_strata_env, monkeypatch
+):
+    """A ready file is not the only stale witness: the previous tail must not speak either."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    first = _ScriptedChild(stdout="fatal: the old generation said this\n", returncode=0)
+    _capture_spawn(clean_strata_env, first)
+    _record_signals(monkeypatch, first, release_on=set())
+
+    process = StrataServerProcess()
+    await process.start()
+    await _drain_capture(process)
+    assert process.last_output_tail() == ["fatal: the old generation said this"]
+
+    await process.stop()
+    assert process.last_output_tail() == [
+        "fatal: the old generation said this"
+    ], "stopping keeps the evidence; only a new generation drops it"
+
+    second = _ScriptedChild(stdout="", pid=4331)
+    _capture_spawn(clean_strata_env, second)
+
+    await process.start()
+    assert process.last_output_tail() == [], "a new generation starts from an empty tail"
+    await _drain_capture(process)
+
+
+async def test_a_cancelled_start_still_drains_the_child_it_adopted(
+    clean_strata_env, monkeypatch
+):
+    """An adopted child holds the same pipes; without a reader it would block."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    gate = asyncio.Event()
+    child = _ScriptedChild(stdout="adopted child said this\n", pid=4340, returncode=0)
+    calls: list[tuple] = []
+
+    async def spawning_exec(*args, **kwargs):
+        calls.append(args)                 # the child exists from this point on
+        await gate.wait()
+        return child
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawning_exec)
+    _record_signals(monkeypatch, child, release_on=set())
+
+    process = StrataServerProcess()
+    launch = asyncio.create_task(process.start())
+    for _ in range(20):
+        await asyncio.sleep(0)
+        if calls:
+            break
+
+    launch.cancel()
+    await asyncio.sleep(0)
+    gate.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await launch
+
+    assert process._readers, "the adopted child's pipe must be drained too"
+    await _drain_capture(process)
+    assert process.last_output_tail() == ["adopted child said this"]
+
+    await process.stop()
+    assert process._readers == []
+
+
+def test_the_tail_accessors_are_bounded_and_never_negative(clean_strata_env):
+    """``limit`` is a bound, not a promise: a non-positive one returns nothing."""
+    process = StrataServerProcess()
+
+    assert process.last_output_tail() == [], "a fresh adapter has no output"
+    assert process.last_output_detail() == ""
+    assert process.last_output_tail(limit=0) == []
+    assert process.last_output_tail(limit=-3) == []

@@ -27,6 +27,7 @@ import os
 import shlex
 import signal
 import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -90,6 +91,33 @@ SIGKILL_REAP_TIMEOUT = 5.0
 # How often ``stop()`` asks whether the process group still exists.
 GROUP_POLL_INTERVAL = 0.05
 
+# How much of the engine's own output caretaker keeps. A refused start explains
+# itself in one line and can still exit 0 (issue #41), so that line is the only
+# evidence "why" exists — it must not be discarded. Per stream, not one shared
+# buffer: a chatty stderr must not evict the single stdout line that carries the
+# reason. Non-empty lines only and a fixed length, so normal logging cannot grow it.
+OUTPUT_TAIL_LINES = 40
+# What an error message or log entry quotes: enough to name the reason, never a dump.
+OUTPUT_DETAIL_LINES = 3
+# …and a hard character budget on top of that, so one pathological line cannot
+# turn a single log entry or 503 message into kilobytes.
+OUTPUT_DETAIL_CHARS = 512
+# How the selected lines are joined; its length is part of that budget.
+DETAIL_SEPARATOR = " | "
+# Read chunk for draining a child's pipe, and the cap for one line that never
+# ends: bounded work per iteration, and a pathological line cannot grow the buffer.
+OUTPUT_READ_CHUNK = 65536
+OUTPUT_LINE_LIMIT = 4096
+# How long output capture is given to reach EOF on its own before it is cancelled:
+# a reader needs a few loop iterations to consume what the kernel already buffered,
+# and cancelling first would discard exactly the refusal line this capture exists
+# for. Bounded, because a worker that outlived its leader can hold the pipe open.
+OUTPUT_DRAIN_GRACE = 1.0
+
+# The child streams captured, in the order they are attached. ``PIPE`` keeps them
+# readable; DEVNULL would be the discard this capture replaces.
+OUTPUT_STREAMS = ("stdout", "stderr")
+
 
 class StrataAlreadyRunningError(RuntimeError):
     """A start was refused because a previous process group may still be running.
@@ -107,6 +135,20 @@ class StrataConfigError(ValueError):
     Raised from ``start()`` *before* anything is spawned, so a misconfigured
     launch never leaves a half-started engine behind.
     """
+
+
+@dataclass(frozen=True)
+class _TailLine:
+    """One non-empty line the engine wrote, with the order it arrived in.
+
+    The sequence is what makes two per-stream buffers readable as one transcript:
+    a stdout refusal and a stderr complaint keep their relative order even though
+    each stream has its own bounded buffer.
+    """
+
+    sequence: int
+    stream: str
+    text: str
 
 
 @dataclass(frozen=True)
@@ -380,6 +422,15 @@ class StrataServerProcess(ServerProcess):
     process with neither — the ABC defaults are the honest answer, and
     inventing a private log scraper would claim evidence caretaker does not
     have.
+
+    Output capture (issue #41): the child's stdout and stderr are piped and
+    drained into a fixed-length ring buffer per stream, so a refused start can be
+    explained by what the engine actually said. That matters because ``strata
+    serve`` refuses with *exit code 0* and puts the reason on stdout only — the
+    exit code proves nothing, and discarding the line turns a configuration
+    fault into a wake timeout. The readers are tasks of their own (an unread
+    ``PIPE`` would block the child), they never raise into the lifecycle, and
+    ``last_output_tail()``/``last_output_detail()`` expose the result.
     """
 
     def __init__(self) -> None:
@@ -395,11 +446,110 @@ class StrataServerProcess(ServerProcess):
         # first await, so a probe can tell that the engine generation it started
         # against is gone — even when the replacement is healthy again.
         self._generation = 0
+        # The last non-empty lines the engine wrote, per stream, and the tasks
+        # draining its pipes. Both belong to one process generation: ``start()``
+        # clears the buffer and attaches fresh readers, ``stop()`` ends them.
+        self._tail: dict[str, deque[_TailLine]] = {
+            name: deque(maxlen=OUTPUT_TAIL_LINES) for name in OUTPUT_STREAMS
+        }
+        self._tail_sequence = 0
+        # The unfinished line of each stream: read, not yet terminated by a newline.
+        # Published here because a descendant can hold a pipe open forever, and the
+        # refusal the leader wrote may be exactly that fragment — it must reach the
+        # error message before the reader is ever cancelled.
+        self._pending: dict[str, bytes] = {name: b"" for name in OUTPUT_STREAMS}
+        self._readers: list[asyncio.Task[None]] = []
+        # The handle whose exit was already reported, so a probe loop and a stop
+        # that follows it log the reason once instead of once per call. Identity,
+        # not the generation: a stop advances the counter, and the same failed
+        # launch must not be reported twice because of it.
+        self._reported_exit: asyncio.subprocess.Process | None = None
+        self._exit_drain_deadline: float | None = None
+        # The handle that was once observed serving. Its exit is a shutdown, not a
+        # failed start, and must not be reported as one.
+        self._ready_proc: asyncio.subprocess.Process | None = None
 
     def build_argv(self) -> list[str]:
         """Return the argv ``start()`` would exec, or raise for anything ``start()``
         would reject before spawning."""
         return _validate_launch().argv()
+
+    def last_output_tail(self, *, limit: int = OUTPUT_TAIL_LINES) -> list[str]:
+        """Return the last non-empty lines the engine wrote, oldest first.
+
+        This is the evidence a refused start leaves behind. ``strata serve`` can
+        decline *with exit code 0* and put the reason on stdout only (measured in
+        issue #41: "needs a newer engine than the one installed"), so an exit code
+        proves nothing and the child's own lines are the only answer to "why did it
+        not come up". Bounded three ways — ``OUTPUT_TAIL_LINES`` per stream,
+        non-empty lines only, and ``limit`` here — because Strata logs heavily
+        during normal operation and a consumer reading this must never receive a
+        transcript. Ordered by arrival across both streams. Empty means the engine
+        said nothing, or a start has just cleared the buffer: it is never output
+        from a previous generation.
+        """
+        if limit < 1:
+            return []
+        return [line.text for line in self._tail_lines()[-limit:]]
+
+    def _tail_lines(self) -> list[_TailLine]:
+        """Every recorded line, plus each stream's unfinished fragment as its newest.
+
+        A line is only recorded once its newline arrives, so the engine's last words
+        can still be sitting in a reader's pending buffer when the exit is reported —
+        and a refusal written without a trailing newline is exactly that. Treating
+        the fragment as the stream's newest line keeps it visible to the accessors
+        without inventing a record that the newline would later duplicate.
+        """
+        lines = [line for bucket in self._tail.values() for line in bucket]
+        sequence = self._tail_sequence
+        for name, fragment in self._pending.items():
+            text = fragment[-OUTPUT_LINE_LIMIT:].decode("utf-8", errors="replace").strip()
+            if text:
+                sequence += 1
+                lines.append(_TailLine(sequence, name, text))
+        return sorted(lines, key=lambda line: line.sequence)
+
+    def last_output_detail(self) -> str:
+        """Return the tail as one bounded line for an error message or log entry.
+
+        The shape ``strata_wake_timeout``/``strata_start_failed`` need: at most
+        ``OUTPUT_DETAIL_LINES`` non-empty lines, hard-capped at
+        ``OUTPUT_DETAIL_CHARS``, so the operator reads the engine's own reason
+        instead of a timeout with no cause. Empty when there is none.
+
+        The budget is spent by recency, with a slot reserved for every stream that
+        said anything: a chatty stderr that logs three lines must not be able to
+        hide the single stdout line carrying the refusal — that line is the whole
+        reason this detail exists. The character budget is applied from the **end**
+        for the same reason: when a long progress line and the refusal that follows
+        it do not both fit, the newest output is what survives.
+        """
+        merged = self._tail_lines()
+        if not merged:
+            return ""
+        streams = len({line.stream for line in merged})
+        # With two noisy streams and a three-line budget, the loudest may take two.
+        loudest = max(1, OUTPUT_DETAIL_LINES - (streams - 1))
+        picked: list[_TailLine] = []
+        per_stream: dict[str, int] = {}
+        for line in reversed(merged):
+            if len(picked) >= OUTPUT_DETAIL_LINES:
+                break
+            if per_stream.get(line.stream, 0) >= loudest:
+                continue
+            picked.append(line)
+            per_stream[line.stream] = per_stream.get(line.stream, 0) + 1
+        picked.reverse()
+        # The character budget is shared out over the selected lines *before* they
+        # are joined: slicing the joined string would drop whole lines, and the
+        # line it drops can be the refusal this detail exists to carry. Each line
+        # keeps its own newest bytes, where a reason written at the end lands.
+        share = max(
+            1,
+            (OUTPUT_DETAIL_CHARS - (len(picked) - 1) * len(DETAIL_SEPARATOR)) // len(picked),
+        )
+        return DETAIL_SEPARATOR.join(line.text[-share:] for line in picked)
 
     async def start(self) -> None:
         """Spawn ``strata serve`` in its own session; the argv comes from the env contract.
@@ -431,11 +581,20 @@ class StrataServerProcess(ServerProcess):
             # the probe would read it as the replacement's own readiness — so it
             # must go, and if it cannot go, the replacement must not start.
             self._clear_ready_file(spec.ready_file, strict=True)
+            # The refused launch above is the last word the *previous* generation
+            # gets: only now, immediately before the spawn, is it safe to end its
+            # readers and drop its lines, so the tail can never quote an instance
+            # this start replaced.
+            await self._reset_output_capture()
             spawn = asyncio.ensure_future(
                 asyncio.create_subprocess_exec(
                     *argv,
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL,
+                    # PIPE, not DEVNULL: the child's own lines are the only place a
+                    # refusal with exit code 0 explains itself. A PIPE nobody reads
+                    # would block the child on a full kernel buffer, so a reader task
+                    # is attached to each stream the moment the spawn lands.
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
                     start_new_session=True,
                 )
             )
@@ -448,6 +607,10 @@ class StrataServerProcess(ServerProcess):
                     # vouches for the engine. The handle is what makes the group
                     # reachable for stop() instead of leaking it untracked.
                     self._proc = proc
+                    # An adopted child holds the same pipes: without a reader a
+                    # chatty engine would block in write() before this stop() ever
+                    # gets to reap it.
+                    self._attach_output_capture(proc)
                     logger.warning(
                         "strata: start cancelled after spawning pid %s; the engine "
                         "is down and stop() can still reap its group",
@@ -458,6 +621,7 @@ class StrataServerProcess(ServerProcess):
             self._launching = False
         self._proc = proc
         self._engine_down = False
+        self._attach_output_capture(proc)
         logger.info("strata: started pid %s (%s)", proc.pid, argv[0])
 
     @staticmethod
@@ -485,6 +649,207 @@ class StrataServerProcess(ServerProcess):
             except Exception:  # noqa: BLE001 - the spawn produced no child
                 return None
 
+    def _attach_output_capture(self, proc: asyncio.subprocess.Process) -> None:
+        """Attach one reader per piped stream the child was spawned with.
+
+        ``PIPE`` is only safe with a reader: the kernel buffer is finite, so a
+        child that logs more than it holds blocks in ``write()`` before it ever
+        binds a port — turning "the engine refused" into "the start hung", the
+        opposite of what this capture is for. The tasks are tracked so ``stop()``
+        can end them; a stream that is not piped contributes no reader.
+        """
+        for name in OUTPUT_STREAMS:
+            stream = getattr(proc, name, None)
+            if stream is None:
+                continue
+            self._readers.append(asyncio.create_task(self._capture_stream(stream, name)))
+
+    async def _capture_stream(self, stream: asyncio.StreamReader, name: str) -> None:
+        """Drain one stream into the ring buffer until EOF; never break the lifecycle.
+
+        It runs as its own task because the caller must not wait for output, and it
+        ends at EOF (the child closed its end) or when ``stop()`` cancels it. Every
+        read error is logged and swallowed: a reader that raised would either leave
+        an exception nobody observes or turn a capture problem into a failed start.
+        Reading in chunks — rather than ``readline`` — means a line longer than the
+        stream's own limit is data, not an exception.
+        """
+        pending = b""
+        try:
+            while True:
+                chunk = await stream.read(OUTPUT_READ_CHUNK)
+                if not chunk:
+                    break
+                pending += chunk
+                *lines, pending = pending.split(b"\n")
+                for raw in lines:
+                    self._record_line(name, raw)
+                if len(pending) > OUTPUT_LINE_LIMIT:
+                    # A line that never ends must not grow the buffer unbounded;
+                    # its newest bytes are the part that carries the reason.
+                    pending = pending[-OUTPUT_LINE_LIMIT:]
+                # Publish the unfinished line: while this reader is blocked on a pipe
+                # a descendant keeps open, the fragment is all the engine has said,
+                # and the exit report must be able to quote it.
+                self._pending[name] = pending
+            # A last line without its newline is still a line the engine wrote.
+            self._record_line(name, pending)
+            self._pending[name] = b""
+        except asyncio.CancelledError:
+            # Text already read is evidence even without its newline. A stop that
+            # cancels this reader must not throw away the fragment it is holding —
+            # a refusal written without a trailing newline would otherwise vanish.
+            self._record_line(name, pending)
+            self._pending[name] = b""
+            raise
+        except Exception as exc:  # noqa: BLE001 - a reader must never break a start
+            self._record_line(name, pending)
+            self._pending[name] = b""
+            logger.warning(
+                "strata: stopped capturing pid output on %s (%r); the lifecycle "
+                "is unaffected",
+                name,
+                exc,
+            )
+        finally:
+            # An exit report deferred while this stream was still open is due now:
+            # this reader was the only thing still missing, and a stop that follows
+            # (the wake budget expiring) would otherwise drop the reason when it
+            # clears the handle. ``reader`` excludes this task, which is not
+            # finished until this block returns.
+            self._report_exited_child(reader=asyncio.current_task())  # type: ignore[arg-type]
+
+    def _record_line(self, name: str, raw: bytes) -> None:
+        """Keep one non-empty line, capped at ``OUTPUT_LINE_LIMIT`` bytes.
+
+        The cap applies to every line, not only to the unfinished remainder the
+        reader accumulates: a *newline-terminated* 60 KiB line arrives here whole,
+        and 40 of those per stream would make the "fixed length" buffer a lie.
+        The newest bytes are kept, because that is where a reason written at the
+        end of a long line lands.
+        """
+        text = raw[-OUTPUT_LINE_LIMIT:].decode("utf-8", errors="replace").strip()
+        if not text:
+            return
+        self._tail_sequence += 1
+        self._tail[name].append(_TailLine(self._tail_sequence, name, text))
+
+    async def _reset_output_capture(self) -> None:
+        """End the previous generation's readers and drop its lines.
+
+        Called immediately before a spawn, never earlier: a refused launch leaves
+        the previous tail intact, because that is still the last thing the engine
+        said.
+        """
+        await self._stop_output_capture()
+        if self._proc is not None:
+            # The previous generation's pipes belong to the handle the guard just
+            # let us replace; nothing will read them again.
+            self._close_child_pipes(self._proc)
+        for bucket in self._tail.values():
+            bucket.clear()
+        for name in OUTPUT_STREAMS:
+            self._pending[name] = b""
+        self._tail_sequence = 0
+        self._exit_drain_deadline = None
+
+    async def _stop_output_capture(self) -> None:
+        """Cancel and await every reader; nothing may outlive the generation.
+
+        A child that already closed its end has nothing left to read, so this is a
+        no-op for the common case and the guarantee for the rest: an orphaned
+        reader would keep a closed pipe open and, worse, append a replaced
+        generation's lines to the new one's tail.
+
+        Readers stay registered until they are *actually* finished. Ending a
+        generation is an await, so this stop (or the caller) can be cancelled
+        half-way; clearing the list up front would then forget a reader nobody can
+        find again — and a descendant that outlived its leader can hold the pipe
+        open, so that reader would go on appending an old generation's lines. A
+        cancelled stop leaves the handle too, so the next ``stop()`` finishes what
+        this one started.
+        """
+        if not self._readers:
+            return
+        try:
+            # Give the readers ``OUTPUT_DRAIN_GRACE`` to finish on their own first:
+            # the child's last line can already be in the kernel buffer with EOF
+            # behind it, and cancelling before it is read would throw away the very
+            # evidence this capture keeps — a stop is exactly when an operator
+            # wants to read it. Done readers cost nothing (``wait`` returns at once).
+            _, pending = await asyncio.wait(self._readers, timeout=OUTPUT_DRAIN_GRACE)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.wait(pending)
+        finally:
+            if all(task.done() for task in self._readers):
+                self._readers = []
+
+
+    @staticmethod
+    def _close_child_pipes(proc: asyncio.subprocess.Process) -> None:
+        """Close the pipe transports a cancelled reader does not close itself.
+
+        Cancelling a reader ends the *task*, not asyncio's read-pipe transport: while
+        a descendant that outlived the group still holds the write end, that
+        descriptor stays open in the event loop, and every restart would add one
+        more. ``_transport`` is the only handle asyncio exposes (``Process`` has no
+        public accessor); a double without one simply has no pipes to close.
+        """
+        transport = getattr(proc, "_transport", None)
+        if transport is None:
+            return
+        for fd in (1, 2):
+            pipe = transport.get_pipe_transport(fd)
+            if pipe is not None:
+                pipe.close()
+
+    def _report_exited_child(self, *, reader: asyncio.Task[None] | None = None) -> None:
+        """Log why a tracked child that exited before readiness never came up.
+
+        The consumer reports ``strata_wake_timeout`` — "too slow" — for a start
+        that was actually refused, and the exit code can be 0. The child's own last
+        lines are the only evidence; this puts them in the log once per generation
+        instead of once per probe.
+
+        A probe can land between "the child exited" and "its readers drained its
+        last line". Reporting then would quote *nothing* (or a startup line) and
+        still mark the generation reported, so the refusal would never reach the log
+        — the exact defect this capture exists to fix. While another reader is still
+        open the report waits, bounded, and the last reader that finishes calls this
+        again as ``reader`` — the task it runs in is not finished by definition, so
+        it must not count itself as still pending.
+        """
+        proc = self._proc
+        if proc is None or proc.returncode is None:
+            return
+        if proc is self._ready_proc:
+            # It was serving before it exited: this is a shutdown, and calling it
+            # "exited before it was ready" would be a wrong diagnosis on every
+            # normal stop.
+            return
+        if proc is self._reported_exit:
+            return
+        if any(not task.done() for task in self._readers if task is not reader):
+            # A reader has not reached EOF yet, so the refusal may still be on its
+            # way — and reporting a *startup* line now would mark the generation
+            # reported and suppress the refusal for good. Wait, but only for a
+            # bounded price: a worker that outlived its leader can hold the pipe
+            # open indefinitely, and a report that never comes is worse.
+            if self._exit_drain_deadline is None:
+                self._exit_drain_deadline = time.monotonic() + OUTPUT_DRAIN_GRACE
+            if time.monotonic() < self._exit_drain_deadline:
+                return
+        detail = self.last_output_detail()
+        self._reported_exit = proc
+        logger.warning(
+            "strata: pid %s exited with code %s before it was ready%s",
+            proc.pid,
+            proc.returncode,
+            f": {detail}" if detail else "",
+        )
+
     async def health_ok(self, url: str | None = None) -> bool:
         """Return True when Strata reports ready.
 
@@ -502,12 +867,15 @@ class StrataServerProcess(ServerProcess):
         never ready, whatever file or listener still answers for it.
         """
         if self._engine_unusable():
+            # Say *why* it is not ready while there is still someone to tell: a
+            # refused start has exited by now and its reason is in the tail.
+            self._report_exited_child()
             return False
         ready_file = _env("CARETAKER_STRATA_READY_FILE")
         # Only a handle this adapter owns may speak through the file; the payload's
         # pid is no witness (unattributed, and a pid can be reused), so probe live.
         if ready_file and self._proc is not None:
-            return _ready_from_file(ready_file)
+            return _ready_from_file(ready_file) and self._mark_ready()
         try:
             generation = self._generation
             async with httpx.AsyncClient(timeout=DEFAULT_HEALTH_TIMEOUT) as client:
@@ -521,9 +889,18 @@ class StrataServerProcess(ServerProcess):
                 return False
             if self._engine_unusable():
                 return False
-            return resp.status_code == 200
+            return resp.status_code == 200 and self._mark_ready()
         except Exception:  # noqa: BLE001 - unreachable/!200 is "not ready", not an error
             return False
+
+    def _mark_ready(self) -> bool:
+        """Record which handle was just observed serving, and answer True.
+
+        Kept per handle (identity, not pid) so a replacement generation is never
+        covered by the previous one's readiness.
+        """
+        self._ready_proc = self._proc
+        return True
 
     def _engine_unusable(self) -> bool:
         """True when this adapter has no engine it can vouch for as ready.
@@ -629,6 +1006,17 @@ class StrataServerProcess(ServerProcess):
                         )
 
             await self._sweep_group(proc, deadline)
+            # The group is confirmed gone, so its pipes are at EOF (or never will
+            # be): the readers end here, and only here — a stop that raised above
+            # keeps the handle for a retry and with it the readers that keep a
+            # surviving child from blocking on a full pipe.
+            await self._stop_output_capture()
+            # The readers can finish before the exit is observable (EOF on the pipes
+            # first, ``returncode`` a moment later), and their finalizer had nothing
+            # to report at that point. Now the tail is complete and the handle is
+            # still ours: this is the last chance to put the reason in the log.
+            self._report_exited_child()
+            self._close_child_pipes(proc)
             self._clear_ready_file(_env("CARETAKER_STRATA_READY_FILE") or None, strict=False)
             # Last step: only a confirmed-dead group may drop the handle. Until
             # here (including every cancelled or failed attempt above) it stays,
