@@ -473,18 +473,38 @@ class StrataServerProcess(ServerProcess):
     def last_output_detail(self) -> str:
         """Return the tail as one bounded line for an error message or log entry.
 
-        The shape ``strata_wake_timeout``/``strata_start_failed`` need: the last
+        The shape ``strata_wake_timeout``/``strata_start_failed`` need: at most
         ``OUTPUT_DETAIL_LINES`` non-empty lines, hard-capped at
         ``OUTPUT_DETAIL_CHARS``, so the operator reads the engine's own reason
         instead of a timeout with no cause. Empty when there is none.
 
-        The character budget is applied from the **end**: when a long progress line
-        and the refusal that follows it do not both fit, the refusal is what
-        survives — the newest output is the reason, the older line is context.
+        The budget is spent by recency, with a slot reserved for every stream that
+        said anything: a chatty stderr that logs three lines must not be able to
+        hide the single stdout line carrying the refusal — that line is the whole
+        reason this detail exists. The character budget is applied from the **end**
+        for the same reason: when a long progress line and the refusal that follows
+        it do not both fit, the newest output is what survives.
         """
-        return " | ".join(self.last_output_tail(limit=OUTPUT_DETAIL_LINES))[
-            -OUTPUT_DETAIL_CHARS:
-        ]
+        merged = sorted(
+            (line for bucket in self._tail.values() for line in bucket),
+            key=lambda line: line.sequence,
+        )
+        if not merged:
+            return ""
+        streams = len({line.stream for line in merged})
+        # With two noisy streams and a three-line budget, the loudest may take two.
+        loudest = max(1, OUTPUT_DETAIL_LINES - (streams - 1))
+        picked: list[_TailLine] = []
+        per_stream: dict[str, int] = {}
+        for line in reversed(merged):
+            if len(picked) >= OUTPUT_DETAIL_LINES:
+                break
+            if per_stream.get(line.stream, 0) >= loudest:
+                continue
+            picked.append(line)
+            per_stream[line.stream] = per_stream.get(line.stream, 0) + 1
+        picked.reverse()
+        return " | ".join(line.text for line in picked)[-OUTPUT_DETAIL_CHARS:]
 
     async def start(self) -> None:
         """Spawn ``strata serve`` in its own session; the argv comes from the env contract.
@@ -626,6 +646,10 @@ class StrataServerProcess(ServerProcess):
             # A last line without its newline is still a line the engine wrote.
             self._record_line(name, pending)
         except asyncio.CancelledError:
+            # Text already read is evidence even without its newline. A stop that
+            # cancels this reader must not throw away the fragment it is holding —
+            # a refusal written without a trailing newline would otherwise vanish.
+            self._record_line(name, pending)
             raise
         except Exception as exc:  # noqa: BLE001 - a reader must never break a start
             logger.warning(

@@ -345,6 +345,26 @@ class _IdleStream:
         return b""                      # unreachable: the wait never returns
 
 
+class _FragmentStream:
+    """Yields one unterminated fragment, then blocks: only a cancellation ends it."""
+
+    def __init__(self, fragment: bytes) -> None:
+        self.fragment = fragment
+        self.sent = False
+        self.cancelled = False
+
+    async def read(self, size: int) -> bytes:
+        if not self.sent:
+            self.sent = True
+            return self.fragment        # deliberately no newline
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+        return b""                      # unreachable: the wait never returns
+
+
 async def _drain_capture(process: StrataServerProcess, *, rounds: int = 500) -> None:
     """Yield until every attached reader reached EOF (readers are tasks, not calls)."""
     for _ in range(rounds):
@@ -2448,6 +2468,68 @@ async def test_stop_keeps_the_last_line_the_child_wrote_before_it_exited(
 
     assert process.last_output_tail() == ["[strata] refused: needs a newer engine"]
     assert process._readers == [], "the readers are still ended, just after the drain"
+
+
+async def test_a_chatty_stderr_cannot_hide_the_refusal_from_the_detail(
+    clean_strata_env,
+):
+    """The detail is the message an operator reads, so each stream keeps a slot.
+
+    Three stderr lines *after* a stdout refusal would fill a plain "last three
+    lines" budget with stderr and leave the refusal out of the log entry.
+    """
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    refusal = "[strata] Qwen4-35B-A3B needs a newer engine than the one installed."
+    child = _ScriptedChild(
+        stdout=f"{refusal}\n",
+        stderr="engine log 1\nengine log 2\nengine log 3\n",
+        returncode=0,
+    )
+    _capture_spawn(clean_strata_env, child)
+
+    process = StrataServerProcess()
+    await process.start()
+    await _drain_capture(process)
+
+    detail = process.last_output_detail()
+    assert detail.count(" | ") == manager_strata.OUTPUT_DETAIL_LINES - 1
+    assert refusal in detail, "the reason survives the noise"
+    assert detail.endswith("engine log 3"), "and the newest line is still the last one"
+
+    with caplog_at_warning() as records:
+        assert await process.health_ok() is False
+    reported = [r for r in records if "before it was ready" in r.getMessage()]
+    assert len(reported) == 1 and refusal in reported[0].getMessage()
+
+
+async def test_a_fragment_read_before_a_cancel_is_still_evidence(
+    clean_strata_env, monkeypatch
+):
+    """A refusal written without a newline must survive the reader's cancellation."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    fragment = _FragmentStream(b"[strata] refused: needs a newer engine")
+    child = _ScriptedChild(stdout=fragment, stderr=None, pid=4360, returncode=0)
+    _capture_spawn(clean_strata_env, child)
+    _record_signals(monkeypatch, child, release_on=set())
+
+    process = StrataServerProcess()
+    await process.start()
+    for _ in range(20):
+        await asyncio.sleep(0)
+        if fragment.sent:
+            break
+    assert fragment.sent, "the reader read the fragment before the stop"
+
+    # The reader is blocked on a pipe that never EOFs (an escaped descendant holds
+    # it): the drain grace expires and the reader is cancelled while it holds the
+    # fragment it already read.
+    monkeypatch.setattr(manager_strata, "OUTPUT_DRAIN_GRACE", 0.01)
+    await process.stop()
+
+    assert fragment.cancelled is True
+    assert process.last_output_tail() == ["[strata] refused: needs a newer engine"], (
+        "the fragment was already read, so cancelling must record it"
+    )
 
 
 async def test_a_reader_error_is_logged_and_never_breaks_the_lifecycle(clean_strata_env):
