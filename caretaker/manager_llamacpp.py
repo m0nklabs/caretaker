@@ -648,15 +648,27 @@ def _read_health_polls(config_path: str | None) -> int | None:
     return _read_optional_int_knob(config_path, "health_polls", reader="ensure health wait")
 
 
+def _is_non_empty_string(value: object) -> bool:
+    """True only for a string with something other than whitespace in it."""
+    return isinstance(value, str) and bool(value.strip())
+
+
 def _config_validation_errors(loaded: config_mod.ModelsConfig) -> list[str]:
     """Deep-validate a freshly loaded models config BEFORE publishing it.
 
     ``load_models_config`` only guarantees top-level mapping shapes. A
     hot-reload publishes the parsed dicts into a RUNNING daemon, so a
-    shallow-valid file with a ``null`` model entry, an entry missing its
-    ``path``, or a non-string alias target would replace the working config
-    and crash later ensure calls. This gate runs ONLY on hot-reload — boot
-    behavior (constructor load) is unchanged.
+    shallow-valid file with a ``null`` model entry, an entry missing a
+    required field, or a non-string alias target would replace the working
+    config and crash later ensure calls. This gate runs ONLY on hot-reload —
+    boot behavior (constructor load) is unchanged.
+
+    The required fields depend on the entry's ``kind`` discriminator
+    (``llama`` when absent, whose engine launches from a GGUF file):
+    ``llama`` requires ``path``; ``strata`` requires ``engine`` and
+    ``strata.data_dir`` and has no ``path`` at all. Anything else is refused
+    rather than silently defaulted — a typo must not turn a Strata model into
+    a llama entry that then fails at switch time.
     """
     errors: list[str] = []
     for name, entry in loaded["models"].items():
@@ -667,8 +679,28 @@ def _config_validation_errors(loaded: config_mod.ModelsConfig) -> list[str]:
             errors.append(
                 f"model entry {name!r} is not a mapping (got {type(entry).__name__})"
             )
-        elif not isinstance(entry.get("path"), str) or not entry["path"].strip():
-            errors.append(f"model entry {name!r} has no non-empty string 'path'")
+            continue
+        kind = entry.get("kind", "llama")
+        if kind == "llama":
+            if not _is_non_empty_string(entry.get("path")):
+                errors.append(f"model entry {name!r} has no non-empty string 'path'")
+        elif kind == "strata":
+            if not _is_non_empty_string(entry.get("engine")):
+                errors.append(
+                    f"model entry {name!r} (kind: strata) has no non-empty string 'engine'"
+                )
+            strata = entry.get("strata")
+            data_dir = strata.get("data_dir") if isinstance(strata, dict) else None
+            if not _is_non_empty_string(data_dir):
+                errors.append(
+                    f"model entry {name!r} (kind: strata) has no non-empty string "
+                    "'strata.data_dir'"
+                )
+        else:
+            errors.append(
+                f"model entry {name!r} has unknown kind {kind!r}: "
+                "expected 'llama' or 'strata'"
+            )
     for alias, target in loaded.get("aliases", {}).items():
         if not isinstance(alias, str) or not alias.strip():
             errors.append(f"alias key {alias!r} is not a non-empty string")

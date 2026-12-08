@@ -605,6 +605,62 @@ async def test_blank_profile_is_treated_as_missing(clean_strata_env):
     assert calls == []
 
 
+def test_a_per_start_profile_override_wins_over_the_env_profile(clean_strata_env):
+    """Per-model config: only the profile differs per start, so only it is overridable.
+
+    The rest of the argv stays the process-global env contract — host/port bind
+    one engine at a time, ``engine`` lives inside the profile, and ``parallel``
+    is a capacity choice, not a model property.
+    """
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/OTHER.json")
+    override = "/var/lib/caretaker/strata/qwen4-gguf.profile.json"
+
+    argv = StrataServerProcess(profile=override).build_argv()
+
+    expected = list(DEFAULT_ARGV)
+    expected[expected.index("--profile") + 1] = override
+    assert argv == expected
+
+
+async def test_a_per_start_profile_override_reaches_the_spawned_argv(clean_strata_env):
+    """The dry run and the real launch must resolve the same profile."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/OTHER.json")
+    override = "/var/lib/caretaker/strata/qwen4-gguf.profile.json"
+    calls, _ = _capture_spawn(clean_strata_env)
+
+    await StrataServerProcess(profile=override).start()
+
+    assert len(calls) == 1
+    argv = list(calls[0][0])
+    expected = list(DEFAULT_ARGV)
+    expected[expected.index("--profile") + 1] = override
+    assert argv == expected
+
+
+async def test_a_blank_profile_override_falls_back_to_the_env(clean_strata_env):
+    """Whitespace is "unset" for the override too: it must never reach the argv."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    calls, _ = _capture_spawn(clean_strata_env)
+
+    await StrataServerProcess(profile="   ").start()
+
+    assert list(calls[0][0]) == DEFAULT_ARGV
+
+
+async def test_a_missing_profile_names_both_the_argument_and_the_env(
+    clean_strata_env,
+):
+    """No override and no env is the same typed error, now naming both routes."""
+    calls, _ = _capture_spawn(clean_strata_env)
+
+    with pytest.raises(StrataConfigError, match="CARETAKER_STRATA_PROFILE is required") as excinfo:
+        await StrataServerProcess(profile=None).start()
+
+    message = str(excinfo.value)
+    assert "profile=" in message, "the per-start route must be named in the error"
+    assert calls == []
+
+
 async def test_blank_overrides_fall_back_to_the_documented_defaults(clean_strata_env):
     """Whitespace is "unset": a blank BIN/HOST/ENGINE must not reach the argv."""
     clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
