@@ -444,6 +444,30 @@ async def test_blank_overrides_fall_back_to_the_documented_defaults(clean_strata
     assert list(calls[0][0]) == DEFAULT_ARGV
 
 
+async def test_unknown_engine_is_rejected_before_spawning(clean_strata_env):
+    """``--engine`` is a closed enum: the measured CLI takes ``strata`` or ``mock``.
+
+    Anything else is rejected by ``strata serve`` itself *after* the spawn, so a
+    consumer would unload its own engine, launch, and then wait out its whole
+    wake budget for an engine that cannot start. The value has no separate
+    meaning to caretaker, so it belongs in the same pre-spawn validation the dry
+    run and ``start()`` share — both must refuse it without spawning.
+
+    Measured: ``strata serve --help`` prints ``--engine {strata,mock}``.
+    """
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    clean_strata_env.setenv("CARETAKER_STRATA_ENGINE", "bogus")
+    calls, _ = _capture_spawn(clean_strata_env)
+
+    with pytest.raises(StrataConfigError, match="CARETAKER_STRATA_ENGINE"):
+        StrataServerProcess().build_argv()
+    assert calls == [], "a preflight never spawns"
+
+    with pytest.raises(StrataConfigError, match="CARETAKER_STRATA_ENGINE"):
+        await StrataServerProcess().start()
+    assert calls == [], "the launch path must refuse the same value before spawning"
+
+
 @pytest.mark.parametrize("port", ["eighty eighty", "0", "70000"])
 async def test_invalid_port_raises_a_typed_error_and_never_spawns(clean_strata_env, port):
     """An override is validated, not interpolated blindly into the argv."""

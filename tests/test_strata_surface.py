@@ -28,7 +28,11 @@ import time
 
 import pytest
 from caretaker import server, strata
-from caretaker.manager_strata import StrataAlreadyRunningError, StrataConfigError
+from caretaker.manager_strata import (
+    StrataAlreadyRunningError,
+    StrataConfigError,
+    StrataServerProcess,
+)
 from caretaker.strata import StrataLifecycleError
 from fastapi.testclient import TestClient
 
@@ -517,6 +521,44 @@ async def test_ensure_preflight_config_error_keeps_llama_running(monkeypatch):
     assert info.value.code == strata.CODE_NOT_CONFIGURED
     assert fake_manager.unloads == 0
     assert fake_engine.starts == 0
+
+
+async def test_ensure_rejects_an_unknown_engine_before_unloading_llama(monkeypatch):
+    """``--engine`` is a closed enum, and the unload must not happen before it.
+
+    The measured CLI accepts exactly ``strata`` and ``mock`` (``strata serve
+    --help``); any other value is rejected by the engine *after* the spawn, so
+    the surface would unload llama-server, launch, and then wait out its whole
+    wake budget for a start that cannot happen. The real adapter is used on
+    purpose: the pre-flight is what has to refuse it, so a double's opinion
+    would prove nothing here.
+    """
+    spawned: list[str] = []
+
+    async def _never_ready(self, url: str | None = None) -> bool:
+        return False
+
+    async def _record_spawn(self) -> None:
+        spawned.append("start")
+
+    monkeypatch.setattr(StrataServerProcess, "health_ok", _never_ready)
+    monkeypatch.setattr(StrataServerProcess, "start", _record_spawn)
+    monkeypatch.setattr(strata, "_process", StrataServerProcess())
+    fake_manager = _FakeManager()
+    monkeypatch.setattr(strata, "_manager_getter", lambda: fake_manager)
+    monkeypatch.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    monkeypatch.setenv("CARETAKER_STRATA_ENGINE", "bogus")
+    # Only reached when the pre-flight misses the value (the old behaviour): the
+    # readiness wait must not sit out the 120 s default before the test fails.
+    monkeypatch.setenv("CARETAKER_STRATA_WAKE_TIMEOUT", "0.02")
+
+    with pytest.raises(StrataLifecycleError) as info:
+        await strata.ensure_strata()
+
+    assert info.value.code == strata.CODE_NOT_CONFIGURED
+    assert "CARETAKER_STRATA_ENGINE" in str(info.value)
+    assert fake_manager.unloads == 0
+    assert spawned == []
 
 
 async def test_ensure_accepts_a_double_without_build_argv(monkeypatch):

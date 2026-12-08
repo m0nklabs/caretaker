@@ -77,6 +77,12 @@ DEFAULT_STRATA_STOP_TIMEOUT = 35.0
 # ``/health`` endpoint in the distribution.
 READY_PATH = "/v1/models"
 
+# The measured ``strata serve --help`` (issue #36) spells ``--engine`` as a closed
+# choice: ``{strata,mock}``. The CLI refuses anything else, so caretaker refuses it
+# before a spawn — a consumer would otherwise unload its own engine for a launch
+# that cannot start and then wait out its whole readiness budget for it.
+KNOWN_ENGINES = ("strata", "mock")
+
 # SIGKILL is unblockable, so the group dies near-instantly; this only bounds
 # the reap so a wedged kernel state cannot hang ``stop()`` forever.
 SIGKILL_REAP_TIMEOUT = 5.0
@@ -268,6 +274,15 @@ def _validate_launch() -> _LaunchSpec:
     remains ``start()``'s authoritative gate.
     """
     spec = _launch_spec()
+    # The engine is a closed enum the CLI owns (see KNOWN_ENGINES): refusing it
+    # here keeps a consumer's unload from happening for a value ``strata serve``
+    # would reject only after the spawn, where the caller would learn about it as
+    # a wake timeout instead of a configuration error.
+    if spec.engine not in KNOWN_ENGINES:
+        raise StrataConfigError(
+            "CARETAKER_STRATA_ENGINE must be one of "
+            f"{', '.join(KNOWN_ENGINES)}, got {spec.engine!r}"
+        )
     # A stop budget this adapter would reject: every stop() would raise on the bad
     # value, so an engine launched under it is worse than no engine at all.
     _stop_timeout()
