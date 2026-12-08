@@ -670,20 +670,32 @@ class StrataServerProcess(ServerProcess):
         no-op for the common case and the guarantee for the rest: an orphaned
         reader would keep a closed pipe open and, worse, append a replaced
         generation's lines to the new one's tail.
+
+        Readers stay registered until they are *actually* finished. Ending a
+        generation is an await, so this stop (or the caller) can be cancelled
+        half-way; clearing the list up front would then forget a reader nobody can
+        find again — and a descendant that outlived its leader can hold the pipe
+        open, so that reader would go on appending an old generation's lines. A
+        cancelled stop leaves the handle too, so the next ``stop()`` finishes what
+        this one started.
         """
-        readers, self._readers = self._readers, []
-        if not readers:
+        if not self._readers:
             return
-        # Give the readers ``OUTPUT_DRAIN_GRACE`` to finish on their own first: the
-        # child's last line can already be in the kernel buffer with EOF behind it,
-        # and cancelling before it is read would throw away the very evidence this
-        # capture keeps — a stop is exactly when an operator wants to read it.
-        # Readers that are already done cost nothing here (``wait`` returns at once).
-        _, pending = await asyncio.wait(readers, timeout=OUTPUT_DRAIN_GRACE)
-        for task in pending:
-            task.cancel()
-        if pending:
-            await asyncio.wait(pending)
+        try:
+            # Give the readers ``OUTPUT_DRAIN_GRACE`` to finish on their own first:
+            # the child's last line can already be in the kernel buffer with EOF
+            # behind it, and cancelling before it is read would throw away the very
+            # evidence this capture keeps — a stop is exactly when an operator
+            # wants to read it. Done readers cost nothing (``wait`` returns at once).
+            _, pending = await asyncio.wait(self._readers, timeout=OUTPUT_DRAIN_GRACE)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.wait(pending)
+        finally:
+            if all(task.done() for task in self._readers):
+                self._readers = []
+
 
     def _report_exited_child(self) -> None:
         """Log why a tracked child that exited before readiness never came up.

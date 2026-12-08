@@ -2512,6 +2512,48 @@ async def test_stop_cancels_the_readers_it_started(clean_strata_env, monkeypatch
     assert stream.cancelled is True, "the reader was cancelled, not abandoned"
 
 
+async def test_a_cancelled_stop_keeps_the_readers_registered_for_the_retry(
+    clean_strata_env, monkeypatch
+):
+    """Ending a generation is an await: a cancellation must not forget a reader.
+
+    If the drain grace is interrupted, clearing ``_readers`` up front would lose
+    the only handle on a reader that a surviving descendant can keep alive — and
+    that reader would go on appending an old generation's lines. The cancelled
+    stop keeps the handle for a retry, so it must keep the readers too.
+    """
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    monkeypatch.setattr(manager_strata, "OUTPUT_DRAIN_GRACE", 5.0)
+    stream = _IdleStream()
+    child = _ScriptedChild(stdout=stream, stderr=None, pid=4350, returncode=0)
+    _capture_spawn(clean_strata_env, child)
+    _record_signals(monkeypatch, child, release_on=set())
+
+    process = StrataServerProcess()
+    await process.start()
+    await asyncio.sleep(0)
+    assert len(process._readers) == 1 and stream.entered
+
+    stopping = asyncio.create_task(process.stop())
+    for _ in range(20):
+        await asyncio.sleep(0)
+        if process._stopping:
+            break
+    stopping.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stopping
+
+    assert process._readers, "a reader nobody can find again may outlive its generation"
+    assert process._proc is child, "the cancelled stop keeps the handle for a retry"
+
+    monkeypatch.setattr(manager_strata, "OUTPUT_DRAIN_GRACE", 0.01)
+    await process.stop()               # the retry finishes what the cancellation began
+
+    assert process._readers == []
+    assert stream.cancelled is True, "the retry ends the reader it inherited"
+    assert process._proc is None
+
+
 async def test_a_new_start_clears_the_tail_of_the_previous_generation(
     clean_strata_env, monkeypatch
 ):
