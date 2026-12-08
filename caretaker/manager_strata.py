@@ -7,7 +7,10 @@ sibling to the llama.cpp processes in :mod:`caretaker.manager_llamacpp` — it i
 consumer module: it adds no control endpoint, and ``caretaker.server`` keeps
 talking to ``ServerProcess`` only. The profile is a *start* parameter, because
 ``strata serve`` requires ``--profile CONFIG.json``: switching profiles is a
-restart, never a runtime call.
+restart, never a runtime call. It is also the one launch input that differs per
+model, so ``StrataServerProcess(profile=...)`` overrides the process-wide
+``CARETAKER_STRATA_PROFILE`` for its own starts; host/port/engine/parallel stay
+process-global.
 
 Launch contract (see issue #36 for the measured ``strata serve --help``):
 ``strata serve --profile CONFIG.json [--engine ...] [--host ...] [--port ...]
@@ -153,7 +156,12 @@ class _TailLine:
 
 @dataclass(frozen=True)
 class _LaunchSpec:
-    """The resolved ``strata serve`` argv inputs, built from the env contract."""
+    """The resolved ``strata serve`` argv inputs.
+
+    Built from the env contract plus an optional per-start profile override:
+    the profile is the one launch input that differs per model, everything else
+    stays process-global.
+    """
 
     binary: str
     profile: str
@@ -227,18 +235,25 @@ def _reject_contract_overrides(extra_args: tuple[str, ...]) -> None:
             )
 
 
-def _launch_spec() -> _LaunchSpec:
+def _launch_spec(profile: str | None = None) -> _LaunchSpec:
     """Resolve the env contract into a launch spec, or fail with a typed error.
 
-    Only presence of ``CARETAKER_STRATA_PROFILE`` is validated here: whether the
-    ``CONFIG.json`` behind it parses is Strata's own verdict, and caretaker must
-    not second-guess a path it does not own.
+    ``profile`` overrides ``CARETAKER_STRATA_PROFILE`` for this start only: it is
+    the single per-model input (host/port bind one engine at a time, the engine
+    lives inside the profile, and parallelism is a capacity choice). ``None`` —
+    and a blank value, matching the env contract's whitespace-is-unset rule —
+    keeps the pre-existing env behavior.
+
+    Only presence of the profile is validated here: whether the ``CONFIG.json``
+    behind it parses is Strata's own verdict, and caretaker must not
+    second-guess a path it does not own.
     """
-    profile = _env("CARETAKER_STRATA_PROFILE")
-    if not profile:
+    resolved_profile = (profile or "").strip() or _env("CARETAKER_STRATA_PROFILE")
+    if not resolved_profile:
         raise StrataConfigError(
-            "CARETAKER_STRATA_PROFILE is required: `strata serve` takes a "
-            "CONFIG.json profile and cannot start without one"
+            "CARETAKER_STRATA_PROFILE is required (or pass profile= to "
+            "StrataServerProcess): `strata serve` takes a CONFIG.json profile and "
+            "cannot start without one"
         )
 
     port = _env_int("CARETAKER_STRATA_PORT", DEFAULT_STRATA_PORT)
@@ -262,7 +277,7 @@ def _launch_spec() -> _LaunchSpec:
     _reject_contract_overrides(extra_args)
     return _LaunchSpec(
         binary=_env("CARETAKER_STRATA_BIN", DEFAULT_STRATA_BIN),
-        profile=profile,
+        profile=resolved_profile,
         host=_env("CARETAKER_STRATA_HOST", DEFAULT_STRATA_HOST),
         port=port,
         engine=_env("CARETAKER_STRATA_ENGINE", DEFAULT_STRATA_ENGINE),
@@ -302,8 +317,11 @@ def _resolve_ready_file(ready_file: str) -> Path:
         ) from exc
 
 
-def _validate_launch() -> _LaunchSpec:
+def _validate_launch(profile: str | None = None) -> _LaunchSpec:
     """Resolve every launch input ``start()`` can reject before spawning, or raise.
+
+    ``profile`` is the per-start override forwarded to :func:`_launch_spec`;
+    everything else stays process-global.
 
     Both ``build_argv()`` and ``start()`` call this first, and nothing else
     validates a launch input: one entry point means a new check cannot be added
@@ -315,7 +333,7 @@ def _validate_launch() -> _LaunchSpec:
     unlinks it, because a dry run may not mutate the filesystem. The unlink itself
     remains ``start()``'s authoritative gate.
     """
-    spec = _launch_spec()
+    spec = _launch_spec(profile)
     # The engine is a closed enum the CLI owns (see KNOWN_ENGINES): refusing it
     # here keeps a consumer's unload from happening for a value ``strata serve``
     # would reject only after the spawn, where the caller would learn about it as
@@ -391,7 +409,9 @@ class StrataServerProcess(ServerProcess):
 
     One CLI starts both layers: ``strata serve --profile CONFIG.json`` brings up
     the engine child, the port binding and the ready file, so there is no second
-    entry point to launch.
+    entry point to launch. ``profile`` is the per-start override of
+    ``CARETAKER_STRATA_PROFILE``: the profile is the only input a per-model
+    caretaker needs to vary, while the endpoint stays one engine at a time.
 
     Lifecycle invariant: ``_engine_down`` is set *before* the first await of any
     transition that makes this adapter's engine unusable — a launch attempt or a
@@ -433,7 +453,11 @@ class StrataServerProcess(ServerProcess):
     ``last_output_tail()``/``last_output_detail()`` expose the result.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, profile: str | None = None) -> None:
+        # Per-start profile override — the one launch input that differs per
+        # model. ``None`` (or blank) keeps the ``CARETAKER_STRATA_PROFILE``
+        # behavior, so a process-wide profile still works unchanged.
+        self._profile_override = profile
         self._proc: asyncio.subprocess.Process | None = None
         # True while this adapter has no usable engine of its own: set when it
         # stops one, and from the moment a launch begins (a launch that fails must
@@ -472,7 +496,7 @@ class StrataServerProcess(ServerProcess):
     def build_argv(self) -> list[str]:
         """Return the argv ``start()`` would exec, or raise for anything ``start()``
         would reject before spawning."""
-        return _validate_launch().argv()
+        return _validate_launch(self._profile_override).argv()
 
     def last_output_tail(self, *, limit: int = OUTPUT_TAIL_LINES) -> list[str]:
         """Return the last non-empty lines the engine wrote, oldest first.
@@ -563,7 +587,7 @@ class StrataServerProcess(ServerProcess):
         """
         # Every input this method could reject before spawning, validated first —
         # and by the same function the dry run uses, so the two cannot diverge.
-        spec = _validate_launch()
+        spec = _validate_launch(self._profile_override)
         # Never overwrite a handle that may still own a running group — and do it
         # before the cleanup below, so a refused start leaves the running engine's
         # ready file alone.
