@@ -2289,9 +2289,11 @@ async def test_the_refusal_is_logged_once_so_the_timeout_has_a_cause(
 
     process = StrataServerProcess()
     await process.start()
-    await _drain_capture(process)
 
+    # The last reader reports the exit as soon as it has the evidence, so the
+    # drain — not a later poll — is when the reason reaches the log.
     with caplog_at_warning() as records:
+        await _drain_capture(process)
         for _ in range(3):                 # a probe loop must not repeat it
             assert await process.health_ok() is False
 
@@ -2309,9 +2311,9 @@ async def test_an_exit_without_output_is_reported_without_a_detail(clean_strata_
 
     process = StrataServerProcess()
     await process.start()
-    await _drain_capture(process)      # its streams are at EOF: it truly said nothing
 
     with caplog_at_warning() as records:
+        await _drain_capture(process)  # its streams are at EOF: it truly said nothing
         assert await process.health_ok() is False
 
     assert process.last_output_detail() == ""
@@ -2399,9 +2401,9 @@ async def test_an_exit_is_reported_after_its_output_arrives_not_before(
 
     stream.feed_data(f"{refusal}\n".encode())
     stream.feed_eof()
-    await _drain_capture(process)
 
     with caplog_at_warning() as late:
+        await _drain_capture(process)
         assert await process.health_ok() is False
 
     reported = [r for r in late if "before it was ready" in r.getMessage()]
@@ -2441,9 +2443,9 @@ async def test_a_startup_line_does_not_suppress_the_refusal_that_follows(
 
     stream.feed_data(b"[strata] needs a newer engine than the one installed\n")
     stream.feed_eof()
-    await _drain_capture(process)
 
     with caplog_at_warning() as late:
+        await _drain_capture(process)
         assert await process.health_ok() is False
 
     reported = [r for r in late if "before it was ready" in r.getMessage()]
@@ -2509,15 +2511,15 @@ async def test_a_chatty_stderr_cannot_hide_the_refusal_from_the_detail(
 
     process = StrataServerProcess()
     await process.start()
-    await _drain_capture(process)
+
+    with caplog_at_warning() as records:
+        await _drain_capture(process)
+        assert await process.health_ok() is False
 
     detail = process.last_output_detail()
     assert detail.count(" | ") == manager_strata.OUTPUT_DETAIL_LINES - 1
     assert refusal in detail, "the reason survives the noise"
     assert detail.endswith("engine log 3"), "and the newest line is still the last one"
-
-    with caplog_at_warning() as records:
-        assert await process.health_ok() is False
     reported = [r for r in records if "before it was ready" in r.getMessage()]
     assert len(reported) == 1 and refusal in reported[0].getMessage()
 
@@ -2642,6 +2644,34 @@ async def test_an_unterminated_fragment_reaches_the_exit_report(
         "the fragment is the only thing the engine said, so it is the reason"
     )
     assert process.last_output_tail() == ["[strata] refused: needs a newer engine"]
+
+
+async def test_a_deferred_exit_is_reported_when_its_readers_finish_in_cleanup(
+    clean_strata_env, monkeypatch
+):
+    """One poll, then the budget expires: the reason must still reach the log.
+
+    A single readiness poll can observe the exit before the readers have consumed
+    the refusal, which defers the report. If nothing polls again and the consumer
+    stops the engine, the deferred report must land as the readers finish — not
+    vanish with the handle.
+    """
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    refusal = "[strata] Qwen4-35B-A3B needs a newer engine than the one installed."
+    child = _ScriptedChild(stdout=f"{refusal}\n", returncode=0)
+    _capture_spawn(clean_strata_env, child)
+    _record_signals(monkeypatch, child, release_on=set())
+
+    process = StrataServerProcess()
+    await process.start()             # the readers have not consumed anything yet
+
+    with caplog_at_warning() as records:
+        assert await process.health_ok() is False        # deferred: readers pending
+        await process.stop()                             # the wake budget expired
+
+    reported = [r for r in records if "before it was ready" in r.getMessage()]
+    assert len(reported) == 1, "the deferred report must not die with the handle"
+    assert refusal in reported[0].getMessage()
 
 
 async def test_a_reader_error_is_logged_and_never_breaks_the_lifecycle(clean_strata_env):

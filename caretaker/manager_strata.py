@@ -684,12 +684,21 @@ class StrataServerProcess(ServerProcess):
             self._pending[name] = b""
             raise
         except Exception as exc:  # noqa: BLE001 - a reader must never break a start
+            self._record_line(name, pending)
+            self._pending[name] = b""
             logger.warning(
                 "strata: stopped capturing pid output on %s (%r); the lifecycle "
                 "is unaffected",
                 name,
                 exc,
             )
+        finally:
+            # An exit report deferred while this stream was still open is due now:
+            # this reader was the only thing still missing, and a stop that follows
+            # (the wake budget expiring) would otherwise drop the reason when it
+            # clears the handle. ``reader`` excludes this task, which is not
+            # finished until this block returns.
+            self._report_exited_child(reader=asyncio.current_task())  # type: ignore[arg-type]
 
     def _record_line(self, name: str, raw: bytes) -> None:
         """Keep one non-empty line, capped at ``OUTPUT_LINE_LIMIT`` bytes.
@@ -777,7 +786,7 @@ class StrataServerProcess(ServerProcess):
             if pipe is not None:
                 pipe.close()
 
-    def _report_exited_child(self) -> None:
+    def _report_exited_child(self, *, reader: asyncio.Task[None] | None = None) -> None:
         """Log why a tracked child that exited before readiness never came up.
 
         The consumer reports ``strata_wake_timeout`` — "too slow" — for a start
@@ -786,10 +795,12 @@ class StrataServerProcess(ServerProcess):
         instead of once per probe.
 
         A probe can land between "the child exited" and "its readers drained its
-        last line". Reporting then would quote *nothing* and still mark the
-        generation reported, so the refusal would never reach the log — the exact
-        defect this capture exists to fix. While a reader is still pending and
-        there is nothing to quote yet, this waits for a later probe instead.
+        last line". Reporting then would quote *nothing* (or a startup line) and
+        still mark the generation reported, so the refusal would never reach the log
+        — the exact defect this capture exists to fix. While another reader is still
+        open the report waits, bounded, and the last reader that finishes calls this
+        again as ``reader`` — the task it runs in is not finished by definition, so
+        it must not count itself as still pending.
         """
         proc = self._proc
         if proc is None or proc.returncode is None:
@@ -797,7 +808,7 @@ class StrataServerProcess(ServerProcess):
         marker = (self._generation, proc.pid)
         if self._reported_exit == marker:
             return
-        if any(not task.done() for task in self._readers):
+        if any(not task.done() for task in self._readers if task is not reader):
             # A reader has not reached EOF yet, so the refusal may still be on its
             # way — and reporting a *startup* line now would mark the generation
             # reported and suppress the refusal for good. Wait, but only for a
