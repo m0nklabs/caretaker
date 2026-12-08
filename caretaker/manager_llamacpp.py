@@ -243,6 +243,39 @@ class ModelMismatchError(Exception):
         )
 
 
+class UnsupportedModelEngineError(ValueError):
+    """A model entry resolves to an engine this llama manager does not launch.
+
+    Typed rather than a ``KeyError`` from the args builder: `POST /ensure`
+    must answer a refusal that names the model and the surface that serves it
+    (``/strata/ensure``), not an untyped 500. The fields are the control API's
+    machine-readable body; the message is for a human reading the log.
+    """
+
+    def __init__(self, model: str, engine: str) -> None:
+        self.model = model
+        self.engine = engine
+        self.serve_route = f"/{engine}/ensure"
+        super().__init__(
+            f"model {model!r} is served by the {engine!r} engine; POST /ensure "
+            f"drives the llama engine only — use POST {self.serve_route} for it"
+        )
+
+
+class LlamaLaunchConfigError(ValueError):
+    """A model entry (or runtime config) the llama engine cannot launch.
+
+    ``model`` is the catalog name when the refusal is entry-level, and
+    ``None`` when the args builder itself received a config without a ``path``
+    — the class-level guard that keeps a future caller from re-opening the
+    ``KeyError: 'path'`` 500.
+    """
+
+    def __init__(self, message: str, *, model: str | None = None) -> None:
+        self.model = model
+        super().__init__(message)
+
+
 class ServerProcess(ABC):
     """Abstracts how caretaker starts/stops a llama-server backend.
 
@@ -1273,7 +1306,19 @@ class Caretaker:
         literals derive from ``SERVER_URL`` (default ``127.0.0.1:11440``) and the
         slot path from ``LLAMA_SLOTS_DIR``; the flags themselves stay flags.
         """
-        path = config["path"]
+        path = config.get("path")
+        if not _is_non_empty_string(path):
+            # The class-level invariant: a llama launch needs a GGUF path. A
+            # non-llama entry (``kind: strata``, an ``engines`` variant) has
+            # none, so this used to die as ``KeyError: 'path'`` — an untyped
+            # 500, sometimes after the running backend was already stopped.
+            # Callers reach this only through a guard, but the builder itself
+            # must never be able to invent a launch from such an entry.
+            raise LlamaLaunchConfigError(
+                "llama launch config has no non-empty 'path': a non-llama entry "
+                "(e.g. 'kind: strata' or an 'engines' variant) cannot be launched "
+                "by the llama engine"
+            )
         ctx = config.get("context", 4096)
         ngl = config.get("ngl", 99)
         kv_type = config.get("kv_type", "q4_0")
@@ -1504,14 +1549,25 @@ class Caretaker:
     ) -> dict | None:
         """Compute the launch signature for a model+vision-mode from current models.yaml.
 
-        Returns None if the model is unknown. Uses build_runtime_config (so
-        vision/text overrides and the client context hint resolve correctly).
+        Returns None if the model is unknown, or when its catalog entry is not
+        a flat llama entry this engine can launch (``kind: strata``, an
+        ``engines`` variant): no llama launch signature exists for those, so
+        drift reports "needs reload" instead of the args builder raising.
+        Uses build_runtime_config (so vision/text overrides and the client
+        context hint resolve correctly).
 
         ``config_vision`` (internal): force the vision flag to the model's
         config *default* without the loaded-runtime shortcut — pass
         ``False``/``True`` when the caller wants drift against the config
         default (health/needs_reload), not the currently loaded mode."""
         if model_name not in self.models:
+            return None
+        if self._launch_refusal(model_name) is not None:
+            # No llama launch signature exists for an entry this engine must
+            # not launch. Returning None (the same "cannot be loaded from this
+            # config" answer as an unknown model) keeps health()/check_drift()
+            # truthful — needs_reload / True — instead of letting a KeyError
+            # escape out of GET /status.
             return None
         # config_vision=True → the model's config *default* vision (mmproj
         # present), independent of the loaded runtime mode: pass enable_vision
@@ -1593,7 +1649,9 @@ class Caretaker:
         match :meth:`switch_model` (None resolves the running/default mode).
 
         Raises :class:`ValueError` when ``model_name`` is not configured, the
-        same contract as :meth:`switch_model`.
+        same contract as :meth:`switch_model`. A configured entry that is not a
+        flat llama entry has no llama launch signature and reports ``True``
+        (reload needed) rather than raising — /ensure is where it is refused.
         """
         if model_name not in self.models:
             raise ValueError(f"Model {model_name} not found in configuration")
@@ -1898,7 +1956,9 @@ class Caretaker:
         the backend serves ``model_name`` (after the bounded retry) — the
         caller must never report success in that case (2026-09-01 incident:
         /ensure confirmed a model while llama-server still served the previous
-        one).
+        one). An entry this engine does not own refuses BEFORE any lifecycle
+        action: :class:`UnsupportedModelEngineError` for another engine's entry
+        and :class:`LlamaLaunchConfigError` for a non-flat llama entry.
         """
         async with self._lifecycle_lock:
             # Config hot-reload first: this switch must resolve aliases and
@@ -1908,7 +1968,7 @@ class Caretaker:
             # Invalidate even same-model/no-op observations: the foreground
             # request is authoritative over a previously scheduled restart.
             self._lifecycle_generation += 1
-            if self.resolve_model_alias(model_name) in self.models:
+            if self.resolve_model_target(model_name)[0] in self.models:
                 self._watchdog_retry_model = None
             return await self._switch_model_locked(
                 model_name, enable_vision=enable_vision,
@@ -1924,9 +1984,19 @@ class Caretaker:
         force: bool = False,
     ) -> bool:
         """Execute a switch with the lifecycle lock already held by the caller."""
-        model_name = self.resolve_model_alias(model_name)
+        model_name, engine = self.resolve_model_target(model_name)
         if model_name not in self.models:
             raise ValueError(f"Model {model_name} not found in configuration")
+        if engine != DEFAULT_MODEL_ENGINE:
+            # The invariant lives here, not only at the route: no caller of the
+            # switch may hand a strata (or future third-engine) entry to the
+            # llama args builder. Refuse BEFORE the drift check, the context
+            # save and the stop, so a request that can never succeed does not
+            # touch the running backend.
+            raise UnsupportedModelEngineError(model_name, engine)
+        refusal = self._launch_refusal(model_name)
+        if refusal is not None:
+            raise refusal
 
         desired_vision = self._resolve_runtime_vision_flag(model_name, enable_vision)
         drifted = self._config_drifted(model_name, enable_vision=desired_vision, context_hint=context_hint)
@@ -2308,6 +2378,58 @@ class Caretaker:
             seen.add(name)
             name = target
         return name
+
+    def resolve_model_target(self, model_id: str) -> tuple[str, str]:
+        """Resolve an accepted model id to its ``(catalog name, engine)``.
+
+        The control API's dispatch point, built from the issue-#46 helpers
+        instead of a second notion of "kind": :func:`parse_model_id` splits a
+        known ``@engine`` suffix, the name part is resolved through the alias
+        map (a resolved alias may itself carry a suffix), and an id without a
+        pinned engine takes the entry's default — :func:`_default_engine`,
+        which honors ``default_engine`` for an ``engines`` entry and the
+        entry's own ``kind`` for a flat one.
+
+        No membership check: an id the catalog does not carry still resolves to
+        its default engine, and the switch's unknown-model guard answers it
+        with the existing 404 contract.
+        """
+        name, engine = parse_model_id(model_id)
+        resolved = self.resolve_model_alias(name)
+        if resolved != name:
+            if engine is None:
+                name, engine = parse_model_id(resolved)
+            else:
+                name = resolved
+        if engine is None:
+            engine = _default_engine(self.models.get(name))
+        return name, engine
+
+    def _launch_refusal(self, model_name: str) -> ValueError | None:
+        """The typed reason this llama manager must not launch ``model_name``.
+
+        ``None`` when the entry is a flat llama entry with a launchable GGUF
+        path. The switch raises the returned error before any lifecycle action,
+        and the launch-signature path treats its presence as "no llama
+        signature exists". Keeping both on this one predicate is what stops the
+        two paths from drifting: an entry the switch refuses can never acquire
+        a launch signature, and an entry with no signature is exactly one the
+        switch would refuse.
+        """
+        entry = self.models.get(model_name)
+        if entry is None:
+            return None
+        engine = _default_engine(entry)
+        if engine != DEFAULT_MODEL_ENGINE:
+            return UnsupportedModelEngineError(model_name, engine)
+        if not _is_non_empty_string(entry.get("path")):
+            return LlamaLaunchConfigError(
+                f"model {model_name!r} has no non-empty llama 'path': this surface "
+                "launches only a flat llama entry (an 'engines' variant must be "
+                "routed by its own engine surface)",
+                model=model_name,
+            )
+        return None
 
     def reset_vision_validation(self, model_name: str) -> None:
         """Reset caretaker-local vision-validation bookkeeping after a load/switch."""
