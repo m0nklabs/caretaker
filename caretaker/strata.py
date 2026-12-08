@@ -315,6 +315,31 @@ async def _abandon_start(proc) -> BaseException | None:
     return None
 
 
+async def _stop_unready_start(proc) -> BaseException | None:
+    """Drain a start that never became ready, shielded from cancellation.
+
+    The wake deadline expiring and the caller giving up are the same moment, so
+    the timeout cleanup is as exposed to a cancellation as the readiness wait it
+    follows. Abandoning it half-way is what leaks: the adapter keeps its shutdown
+    handle and marks the engine down, but this path armed no idle timer, so a
+    worker that ignores SIGTERM would sit on its VRAM with nothing left to retry
+    it. The drain therefore runs in its own task and is awaited to completion; a
+    cancellation is re-raised only once the engine is gone.
+    """
+    drain = asyncio.ensure_future(_abandon_start(proc))
+    cancelled = False
+    while not drain.done():
+        try:
+            # ``asyncio.wait`` suspends without cancelling ``drain``, so a
+            # cancellation of this task costs one resume instead of the cleanup.
+            await asyncio.wait({drain})
+        except asyncio.CancelledError:
+            cancelled = True
+    if cancelled:
+        raise asyncio.CancelledError()
+    return drain.result()
+
+
 async def ensure_strata() -> dict:
     """Start the Strata engine on demand and refresh the idle timer.
 
@@ -367,13 +392,15 @@ async def _ensure_locked() -> dict:
         # engine behind with no idle timer armed (the watcher only releases what
         # an ensure marked as used). Stop it before the cancellation propagates,
         # or that engine holds its VRAM until something else kills it.
-        stop_error = await _abandon_start(proc)
+        stop_error = await _stop_unready_start(proc)
         if stop_error is not None:
             logger.error("strata: the cancelled start could not be stopped: %r", stop_error)
         raise
 
     if not ready:
-        stop_error = await _abandon_start(proc)
+        # Same protected drain as above: a cancellation that lands while the
+        # timeout cleanup runs must not skip it.
+        stop_error = await _stop_unready_start(proc)
         message = f"strata did not become ready within {wake_timeout:g}s"
         if stop_error is not None:
             message += (

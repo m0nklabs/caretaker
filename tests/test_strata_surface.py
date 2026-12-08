@@ -89,6 +89,10 @@ class _FakeEngine:
         self.health_calls = 0
         self.starts = 0
         self.stops = 0
+        # Reaching the end of ``stop()`` is what "the drain completed" means: a
+        # cancellation or a failure can leave ``stops`` at 1 with the engine
+        # still up, which is exactly the difference these tests pin.
+        self.drains = 0
 
     def set_health(self, *health: bool) -> None:
         """Replace the probe script (the last value repeats forever)."""
@@ -132,6 +136,7 @@ class _FakeEngine:
             return
         # A stopped engine is a gone engine: the probe must say so from here on.
         self._health = [False]
+        self.drains += 1
 
 
 class _BareEngine:
@@ -420,6 +425,34 @@ async def test_cancelled_ensure_reports_a_stop_it_could_not_finish(monkeypatch, 
             await task
 
     assert any("could not be stopped" in r.getMessage() for r in caplog.records)
+
+
+async def test_cancellation_during_the_timeout_drain_still_stops_the_engine(monkeypatch):
+    """The wake-timeout cleanup is protected too, not just the readiness wait.
+
+    The deadline expiring and the caller giving up are the same moment: an ensure
+    cancelled while ``_abandon_start()`` drains must still finish that drain. The
+    adapter keeps its handle and marks the engine down, but no idle timer is
+    armed on this path, so a worker that ignores SIGTERM would sit on its VRAM
+    with nothing left to retry it.
+    """
+    gate = asyncio.Event()
+    fake_engine = _FakeEngine(health=(False,), stop_gate=gate)
+    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_manager_getter", lambda: _FakeManager())
+    monkeypatch.setenv("CARETAKER_STRATA_WAKE_TIMEOUT", "0.02")
+
+    task = asyncio.create_task(strata.ensure_strata())
+    await asyncio.sleep(0.05)  # the budget expired; the timeout drain is in flight
+    assert fake_engine.stops == 1
+    task.cancel()
+    await asyncio.sleep(0)  # deliver the cancellation into the running drain
+    gate.set()  # the drain is allowed to finish now
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert fake_engine.drains == 1
+    assert strata._last_use_monotonic is None
 
 
 async def test_ensure_wake_timeout_bounds_a_slow_probe(monkeypatch):
