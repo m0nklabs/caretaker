@@ -207,14 +207,6 @@ def engine(monkeypatch) -> _FakeEngine:
 
 
 @pytest.fixture
-def manager(monkeypatch) -> _FakeManager:
-    """Inject the manager double whose ``unload()`` exclusivity needs."""
-    fake = _FakeManager()
-    monkeypatch.setattr(strata, "_manager_getter", lambda: fake)
-    return fake
-
-
-@pytest.fixture
 def api(monkeypatch):
     """Route lane: a configured key and a manager injected through ``server.init``.
 
@@ -1049,7 +1041,7 @@ async def test_shutdown_drain_is_bounded(monkeypatch, caplog):
 # --------------------------------------------------------------- the API routes
 
 
-def test_route_status_200(engine, manager, api):
+def test_route_status_200(engine, api):
     """``GET /strata/status`` reports the flat status body."""
     engine.set_health(True)
 
@@ -1061,8 +1053,15 @@ def test_route_status_200(engine, manager, api):
     assert body["up"] is True
 
 
-def test_route_ensure_200_when_ready(engine, manager, api):
-    """``POST /strata/ensure`` answers 200 with the status once ready."""
+def test_route_ensure_200_when_ready(engine, api):
+    """``POST /strata/ensure`` answers 200 with the status once ready.
+
+    The unload is asserted on the manager the ``api`` fixture injected through
+    ``server.init``: that is the wiring this lane claims to exercise, so replacing
+    ``strata._manager_getter`` here would let the test pass with
+    ``_strata.init(lambda: _manager())`` removed from ``server.py`` while a
+    production cold ensure fails with ``strata_unload_failed``.
+    """
     resp = _client().post("/strata/ensure", headers=AUTH)
 
     assert resp.status_code == 200, resp.text
@@ -1070,9 +1069,10 @@ def test_route_ensure_200_when_ready(engine, manager, api):
     assert body["ok"] is True
     assert body["up"] is True
     assert "detail" not in body
+    assert api.unloads == 1
 
 
-def test_route_ensure_503_carries_the_typed_code(engine, manager, api, monkeypatch):
+def test_route_ensure_503_carries_the_typed_code(engine, api, monkeypatch):
     """A failed start is 503 with a flat machine-readable code (no wrapper)."""
     engine.set_health(False)
     monkeypatch.setenv("CARETAKER_STRATA_WAKE_TIMEOUT", "0.02")
@@ -1085,9 +1085,10 @@ def test_route_ensure_503_carries_the_typed_code(engine, manager, api, monkeypat
     assert body["message"]
     assert "detail" not in body
     assert engine.stops == 1
+    assert api.unloads == 1
 
 
-def test_route_release_200(engine, manager, api):
+def test_route_release_200(engine, api):
     """``POST /strata/release`` stops the engine and reports it down."""
     assert _client().post("/strata/ensure", headers=AUTH).status_code == 200
 
@@ -1101,14 +1102,14 @@ def test_route_release_200(engine, manager, api):
 
 
 @pytest.mark.parametrize(("method", "path"), ROUTES)
-def test_route_rejects_a_wrong_key(method, path, engine, manager, api):
+def test_route_rejects_a_wrong_key(method, path, engine, api):
     """Same auth gate as every other control route: 401 on a bad key."""
     resp = _client().request(method, path, headers={"Authorization": "Bearer wrong"})
     assert resp.status_code == 401, resp.text
 
 
 @pytest.mark.parametrize(("method", "path"), ROUTES)
-def test_route_requires_a_configured_key(method, path, engine, manager, api, monkeypatch):
+def test_route_requires_a_configured_key(method, path, engine, api, monkeypatch):
     """No ``CARETAKER_KEY`` at all is a 503, exactly like the other routes."""
     monkeypatch.delenv("CARETAKER_KEY")
     resp = _client().request(method, path, headers=AUTH)
