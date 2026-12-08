@@ -578,6 +578,102 @@ async def test_hot_reload_rejects_an_unknown_model_kind(
     ), rejected
 
 
+# ---------------------------------------------- model/engine variants (issue #46)
+# One name, several engines. The SAME gate must (1) publish a structurally sound
+# ``engines`` entry — an accepted-but-dropped entry would silently unserve a
+# model — and (2) refuse a broken one WITHOUT half-applying it: the running
+# daemon keeps the config it can actually serve. Per-rule detail (unknown engine,
+# default_engine, form exclusivity, the kind rulebook) lives in
+# ``test_model_engines.py``; these three pin the reload boundary itself.
+MODEL_ENGINES = {
+    "default_engine": "llama",
+    "engines": {
+        "llama": {"path": "/home/flip/models/qwen4/qwen4-35b-a3b-Q4_K_M.gguf", "ngl": 99},
+        "strata": {
+            "engine": "strata",
+            "strata": {"data_dir": "/srv/strata/models/qwen4-gguf"},
+            "model": "UD-Q4_K_XL",
+        },
+    },
+}
+
+
+async def test_hot_reload_publishes_a_valid_engines_entry(
+    tmp_path: Path, patch_paths: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    proc = FakeServerProcess()
+    mgr = _make_manager(tmp_path, process=proc, models={"minimal": dict(MODEL_A)})
+    cfg = tmp_path / "models.local.settings.yaml"
+    tick = [time.time_ns()]
+    await mgr.switch_model("minimal")
+
+    _set_models_file(tmp_path, {"minimal": dict(MODEL_A), "qwen4-35b-a3b": dict(MODEL_ENGINES)})
+    _bump_mtime(cfg, tick)
+    with caplog.at_level(logging.WARNING, logger="caretaker.manager"):
+        await mgr.switch_model("minimal")
+
+    assert mgr.models["qwen4-35b-a3b"] == MODEL_ENGINES, (
+        "a valid engines entry must be published, not dropped as unserved"
+    )
+    assert not any("hot-reload rejected" in record.getMessage() for record in caplog.records), [
+        record.getMessage() for record in caplog.records
+    ]
+
+
+async def test_hot_reload_rejects_an_invalid_engines_entry_and_keeps_the_running_config(
+    tmp_path: Path, patch_paths: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Two variants with no ``default_engine``: refuse, and keep serving the live config."""
+    proc = FakeServerProcess()
+    mgr = _make_manager(tmp_path, process=proc, models={"minimal": dict(MODEL_A)})
+    cfg = tmp_path / "models.local.settings.yaml"
+    tick = [time.time_ns()]
+    await mgr.switch_model("minimal")
+
+    broken = {"engines": dict(MODEL_ENGINES["engines"])}
+    _set_models_file(
+        tmp_path, {"minimal": {"path": "/home/flip/models/other.gguf"}, "qwen4-35b-a3b": broken}
+    )
+    _bump_mtime(cfg, tick)
+    with caplog.at_level(logging.WARNING, logger="caretaker.manager"):
+        await mgr.switch_model("minimal")
+
+    assert mgr.models == {"minimal": MODEL_A}, "a rejected edit must not half-apply"
+    assert mgr.current_model == "minimal"
+    rejected = [record.getMessage() for record in caplog.records]
+    assert any(
+        "hot-reload rejected" in message and "default_engine" in message for message in rejected
+    ), rejected
+
+
+async def test_hot_reload_rejects_engines_next_to_flat_fields_and_keeps_the_running_config(
+    tmp_path: Path, patch_paths: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The shape the old gate would PUBLISH: ``engines`` plus a flat ``path``.
+
+    Before #46 a path-bearing entry passed validation as a plain llama model, so
+    the ambiguity became live state. Now it is refused and the running config is
+    kept — the refusal is the whole point, not the entry simply looking broken.
+    """
+    proc = FakeServerProcess()
+    mgr = _make_manager(tmp_path, process=proc, models={"minimal": dict(MODEL_A)})
+    cfg = tmp_path / "models.local.settings.yaml"
+    tick = [time.time_ns()]
+    await mgr.switch_model("minimal")
+
+    ambiguous = {**MODEL_ENGINES, "path": "/home/flip/models/qwen4/flat-and-variants.gguf"}
+    _set_models_file(tmp_path, {"minimal": dict(MODEL_A), "qwen4-35b-a3b": ambiguous})
+    _bump_mtime(cfg, tick)
+    with caplog.at_level(logging.WARNING, logger="caretaker.manager"):
+        await mgr.switch_model("minimal")
+
+    assert mgr.models == {"minimal": MODEL_A}, "the ambiguous entry must not become live state"
+    rejected = [record.getMessage() for record in caplog.records]
+    assert any(
+        "hot-reload rejected" in message and "one form" in message for message in rejected
+    ), rejected
+
+
 # --------------------------------------------------- defer during locked switches
 async def test_health_defers_reload_while_lifecycle_lock_held(
     tmp_path: Path, patch_paths: None
