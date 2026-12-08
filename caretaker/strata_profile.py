@@ -25,6 +25,13 @@ Contract:
   module checks presence and the entry's own string type; whether a GPU list or
   a layer split is acceptable to the engine remains Strata's verdict, so its
   value semantics are not duplicated here.
+- **A file-name-safe model name.** ``model_name`` is validated as one path
+  component in UTF-8 *bytes*, not characters: C0 control characters (including
+  NUL) are refused, and the length is bounded so that both
+  ``<model>.profile.json`` and the temporary name :func:`tempfile.mkstemp`
+  builds fit within :data:`FILENAME_MAX_BYTES`. An unacceptable name raises
+  :class:`StrataProfileError` before ``target_dir`` is created, so a name that
+  cannot become a file leaves nothing on disk.
 
 This module only returns the path. Wiring it to ``StrataServerProcess`` — the
 per-start ``profile=`` parameter from caretaker#43 — happens in the caller and
@@ -43,6 +50,25 @@ from typing import Any
 
 #: Suffix of every generated profile: ``<model>.profile.json``.
 PROFILE_SUFFIX = ".profile.json"
+
+#: Longest single file-name component common Linux filesystems accept, in bytes
+#: (``NAME_MAX``). The limit is a byte count, so a non-ASCII name can exceed it
+#: while its character count still looks small.
+FILENAME_MAX_BYTES = 255
+
+#: Bytes :func:`generate_profile` adds around the model name in the *longest*
+#: name it constructs: the temporary ``.{name}.profile.json.<random>.tmp`` that
+#: :func:`tempfile.mkstemp` creates. CPython's mkstemp random component is eight
+#: characters; the boundary test in ``tests/test_strata_profile.py`` runs a real
+#: mkstemp at exactly this limit, so a change in that length fails the suite
+#: instead of the write.
+_GENERATED_NAME_OVERHEAD_BYTES = (
+    len(".") + len(PROFILE_SUFFIX) + len(".") + 8 + len(".tmp")
+)
+
+#: Longest model name, in UTF-8 bytes, whose destination name and temporary name
+#: both stay within :data:`FILENAME_MAX_BYTES`.
+MAX_MODEL_NAME_BYTES = FILENAME_MAX_BYTES - _GENERATED_NAME_OVERHEAD_BYTES
 
 #: Strata run-config keys copied verbatim from the entry's ``strata`` block when
 #: the entry names them. The list is deliberately closed: anything else in the
@@ -84,6 +110,26 @@ def _require_model_name(model_name: str) -> None:
     if model_name in (".", "..") or "/" in model_name or "\\" in model_name:
         raise StrataProfileError(
             f"model_name {model_name!r} must be a plain file name without path separators"
+        )
+    for position, char in enumerate(model_name):
+        if ord(char) < 0x20:
+            # repr() keeps the character represented in the message; a literal
+            # NUL or newline would break the log line the caller prints.
+            raise StrataProfileError(
+                f"model_name {model_name!r} contains the control character "
+                f"{char!r} at position {position}; it cannot become a file name"
+            )
+    try:
+        measured = len(model_name.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise StrataProfileError(
+            f"model_name {model_name!r} cannot be encoded as UTF-8"
+        ) from None
+    if measured > MAX_MODEL_NAME_BYTES:
+        raise StrataProfileError(
+            f"model_name {model_name!r} is {measured} bytes; the limit is "
+            f"{MAX_MODEL_NAME_BYTES} bytes, because the generated profile name and "
+            f"its temporary name must fit within {FILENAME_MAX_BYTES} bytes"
         )
 
 
@@ -154,7 +200,10 @@ def generate_profile(
     :func:`profiles_dir` for the real state dir, a temporary directory in tests.
     The file is named ``<model_name>.profile.json``. A profile is written only
     after the whole entry has validated, and the write itself is atomic, so a
-    failed generation leaves no profile behind.
+    failed generation leaves no profile behind. An unacceptable ``model_name`` —
+    a path separator, a C0 control character, or a UTF-8 length above
+    :data:`MAX_MODEL_NAME_BYTES` — raises :class:`StrataProfileError` before
+    ``target_dir`` is created, so nothing reaches the disk.
 
     Passing ``target_dir=config/…`` is the caller's mistake: this module never
     defaults to the operator-owned config dir.

@@ -27,6 +27,8 @@ import json
 
 import pytest
 from caretaker.strata_profile import (
+    FILENAME_MAX_BYTES,
+    MAX_MODEL_NAME_BYTES,
     PROFILE_FIELDS,
     PROFILE_SUFFIX,
     StrataProfileError,
@@ -393,6 +395,87 @@ def test_model_name_must_be_a_safe_file_name(tmp_path):
         generate_profile(_entry(), "../escape", tmp_path / "state")
 
     assert not (tmp_path / "state").exists()
+
+
+# ---------------------------------------------------------------------------
+# (g) the model name must become a file name: bytes, limit, control characters
+# ---------------------------------------------------------------------------
+
+
+def test_model_name_at_the_byte_limit_is_accepted(tmp_path):
+    """The limit is the longest name whose temporary name still fits on disk."""
+    model_name = "m" * MAX_MODEL_NAME_BYTES
+    target_dir = tmp_path / "state"
+
+    path = generate_profile(_entry(), model_name, target_dir)
+
+    assert path == target_dir / f"{model_name}{PROFILE_SUFFIX}"
+    assert path.is_file()
+    assert len(path.name.encode()) < FILENAME_MAX_BYTES
+    # The temporary name is the longest one the generator builds (a real
+    # mkstemp random part is eight characters); it must fit too.
+    assert len(f".{path.name}.01234567.tmp".encode()) == FILENAME_MAX_BYTES
+    assert sorted(child.name for child in target_dir.iterdir()) == [path.name]
+
+
+def test_model_name_one_byte_over_the_limit_is_refused_before_writes(tmp_path):
+    model_name = "m" * (MAX_MODEL_NAME_BYTES + 1)
+    target_dir = tmp_path / "state"
+
+    with pytest.raises(StrataProfileError) as excinfo:
+        generate_profile(_entry(), model_name, target_dir)
+
+    message = str(excinfo.value)
+    assert f"{MAX_MODEL_NAME_BYTES + 1} bytes" in message
+    assert f"limit is {MAX_MODEL_NAME_BYTES} bytes" in message
+    assert not target_dir.exists()
+
+
+def test_model_name_limit_is_measured_in_utf8_bytes_not_characters(tmp_path):
+    """A 115-character name is 230 bytes and does not fit; a character count would pass."""
+    model_name = "\u00e9" * 115
+    assert len(model_name) < MAX_MODEL_NAME_BYTES
+    assert len(model_name.encode("utf-8")) == 230
+    target_dir = tmp_path / "state"
+
+    with pytest.raises(StrataProfileError, match=r"230 bytes"):
+        generate_profile(_entry(), model_name, target_dir)
+
+    assert not target_dir.exists()
+
+
+def test_multibyte_model_name_with_exactly_the_byte_budget_is_accepted(tmp_path):
+    """114 two-byte characters are exactly ``MAX_MODEL_NAME_BYTES`` bytes."""
+    model_name = "\u00e9" * (MAX_MODEL_NAME_BYTES // 2)
+    assert len(model_name.encode("utf-8")) == MAX_MODEL_NAME_BYTES
+
+    path = generate_profile(_entry(), model_name, tmp_path / "state")
+
+    assert path.is_file()
+
+
+@pytest.mark.parametrize("control", ["\x00", "\x01", "\n", "\x1f"])
+def test_control_character_in_model_name_is_refused_before_writes(tmp_path, control):
+    model_name = f"bad{control}name"
+    target_dir = tmp_path / "state"
+
+    with pytest.raises(StrataProfileError) as excinfo:
+        generate_profile(_entry(), model_name, target_dir)
+
+    message = str(excinfo.value)
+    assert repr(control) in message  # the character is named in represented form ...
+    assert control not in message  # ... and never written literally
+    assert "position 3" in message
+    assert not target_dir.exists()
+
+
+def test_unencodable_model_name_is_a_typed_error(tmp_path):
+    target_dir = tmp_path / "state"
+
+    with pytest.raises(StrataProfileError, match=r"UTF-8"):
+        generate_profile(_entry(), "bad\ud800name", target_dir)
+
+    assert not target_dir.exists()
 
 
 def test_profiles_dir_uses_xdg_state_home(tmp_path, monkeypatch):
