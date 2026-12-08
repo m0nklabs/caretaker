@@ -10,7 +10,7 @@
 > and the Windows NSSM service keep their names — host facts, not repo facts.
 
 > Canonical AI-agent context voor dit repo. **Eerst lezen.**
-> Claude Code: `CLAUDE.md` → hier. Goose: `.goosehints` → hier.
+> This file is the single instruction source: `CLAUDE.md` and `.goosehints` are deliberately absent, because a second name only duplicates this text and lets the copies drift.
 > Current state, verified findings, checks and open review conditions: `./docs/HANDOFF.md`. Implementation plan: `./PLAN.md`. Historical status entries below are not proof of the current checkout or deployment.
 
 ## Product mission and current scope
@@ -453,6 +453,9 @@ PLAN.md             Canonical controller roadmap R1–R7 + historical A–E/wiri
 AGENTS.md           Dit bestand
 pyproject.toml      Package `caretaker` (Python >=3.12; dev: pytest/ruff)
 requirements.txt    Runtime dependency list; isolated CI installs the project with .[dev]
+models.example.settings.yaml  Documented shape of a host-local models file
+                              (placeholder values; live models.*.settings.yaml
+                              files are gitignored)
 caretaker/
   __main__.py       uvicorn entrypoint (CARETAKER_HOST/PORT, default :11441)
   config.py         load_models_config(config_path?) → ModelsConfig (models/aliases)

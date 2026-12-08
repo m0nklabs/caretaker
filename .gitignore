@@ -17,6 +17,15 @@ data/
 slots/
 *.pid
 
+# host-local models configuration — only examples are tracked.
+# A live file is models.<scope>.settings.yaml (models.local.settings.yaml,
+# models.llamacpp.settings.yaml, models.strata.settings.yaml, ...); the
+# cross-engine models.global.settings.yaml is host-local too.
+models.*.settings.yaml
+# ...but keep every example, scoped or not, so the documented shape ships.
+!models.example.settings.yaml
+!models.*.example.settings.yaml
+
 # editors / OS
 .vscode/
 .idea/
