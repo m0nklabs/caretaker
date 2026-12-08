@@ -36,6 +36,12 @@ from caretaker.manager_strata import (
 from caretaker.strata import StrataLifecycleError
 from fastapi.testclient import TestClient
 
+#: The engine inputs a startable Strata entry must carry, imported from the file
+#: that owns the engine's shape (see :data:`STRATA_ENGINE_INPUTS`): a lifecycle
+#: test still resolves a real profile, so its catalog entry has to be one the
+#: generator accepts.
+from test_strata_profile import STRATA_ENGINE_INPUTS
+
 AUTH = {"Authorization": "Bearer test-secret"}
 
 ROUTES = (
@@ -168,6 +174,7 @@ _CATALOG: dict = {
         "strata": {
             "model": "Qwen4-35B-A3B-UD-Q4_K_XL",
             "data_dir": "/srv/strata/qwen4",
+            **STRATA_ENGINE_INPUTS,
             "gpu": [0],
             "layer_split": 1.0,
         },
