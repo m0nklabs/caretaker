@@ -365,6 +365,26 @@ class _FragmentStream:
         return b""                      # unreachable: the wait never returns
 
 
+class _FakePipe:
+    """Records a close() the way asyncio's read-pipe transport would."""
+
+    def __init__(self) -> None:
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeTransport:
+    """The part of an asyncio subprocess transport this adapter touches."""
+
+    def __init__(self, pipes: dict[int, _FakePipe]) -> None:
+        self.pipes = pipes
+
+    def get_pipe_transport(self, fd: int):
+        return self.pipes.get(fd)
+
+
 async def _drain_capture(process: StrataServerProcess, *, rounds: int = 500) -> None:
     """Yield until every attached reader reached EOF (readers are tasks, not calls)."""
     for _ in range(rounds):
@@ -2530,6 +2550,61 @@ async def test_a_fragment_read_before_a_cancel_is_still_evidence(
     assert process.last_output_tail() == ["[strata] refused: needs a newer engine"], (
         "the fragment was already read, so cancelling must record it"
     )
+
+
+async def test_the_detail_keeps_every_selected_stream_when_the_lines_are_long(
+    clean_strata_env,
+):
+    """The character budget is shared per line, not sliced off the joined text.
+
+    Two 300-character stderr lines would otherwise push the short stdout refusal
+    out of a 512-character slice — the reserved line slot would be honoured and
+    then thrown away by the slicing.
+    """
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    refusal = "[strata] needs a newer engine"
+    child = _ScriptedChild(
+        stdout=f"{refusal}\n",
+        stderr=f"err-a {'a' * 300}\nerr-b {'b' * 300}\n",
+        returncode=0,
+    )
+    _capture_spawn(clean_strata_env, child)
+
+    process = StrataServerProcess()
+    await process.start()
+    await _drain_capture(process)
+
+    detail = process.last_output_detail()
+    assert len(detail) <= manager_strata.OUTPUT_DETAIL_CHARS
+    assert refusal in detail, "a reserved slot must survive the character budget"
+    assert detail.endswith("b" * 160), "each line keeps its own newest bytes"
+
+
+async def test_a_stop_closes_the_pipe_transports_its_readers_left_open(
+    clean_strata_env, monkeypatch
+):
+    """Cancelling a reader ends the task, not asyncio's read-pipe transport.
+
+    A descendant that outlived the group keeps the write end open, so the read end
+    would stay in the event loop — one more descriptor per restart.
+    """
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    monkeypatch.setattr(manager_strata, "OUTPUT_DRAIN_GRACE", 0.01)
+    out_pipe = _FakePipe()
+    child = _ScriptedChild(stdout=_IdleStream(), stderr=None, pid=4370, returncode=0)
+    child._transport = _FakeTransport({1: out_pipe})   # fd 2 has no pipe: skipped
+    _capture_spawn(clean_strata_env, child)
+    _record_signals(monkeypatch, child, release_on=set())
+
+    process = StrataServerProcess()
+    await process.start()
+    await asyncio.sleep(0)
+    assert process._readers
+
+    await process.stop()
+
+    assert out_pipe.closed is True, "the pipe must not outlive the generation that read it"
+    assert process._readers == []
 
 
 async def test_a_reader_error_is_logged_and_never_breaks_the_lifecycle(clean_strata_env):

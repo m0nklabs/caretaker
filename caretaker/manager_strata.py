@@ -96,6 +96,8 @@ OUTPUT_DETAIL_LINES = 3
 # …and a hard character budget on top of that, so one pathological line cannot
 # turn a single log entry or 503 message into kilobytes.
 OUTPUT_DETAIL_CHARS = 512
+# How the selected lines are joined; its length is part of that budget.
+DETAIL_SEPARATOR = " | "
 # Read chunk for draining a child's pipe, and the cap for one line that never
 # ends: bounded work per iteration, and a pathological line cannot grow the buffer.
 OUTPUT_READ_CHUNK = 65536
@@ -504,7 +506,15 @@ class StrataServerProcess(ServerProcess):
             picked.append(line)
             per_stream[line.stream] = per_stream.get(line.stream, 0) + 1
         picked.reverse()
-        return " | ".join(line.text for line in picked)[-OUTPUT_DETAIL_CHARS:]
+        # The character budget is shared out over the selected lines *before* they
+        # are joined: slicing the joined string would drop whole lines, and the
+        # line it drops can be the refusal this detail exists to carry. Each line
+        # keeps its own newest bytes, where a reason written at the end lands.
+        share = max(
+            1,
+            (OUTPUT_DETAIL_CHARS - (len(picked) - 1) * len(DETAIL_SEPARATOR)) // len(picked),
+        )
+        return DETAIL_SEPARATOR.join(line.text[-share:] for line in picked)
 
     async def start(self) -> None:
         """Spawn ``strata serve`` in its own session; the argv comes from the env contract.
@@ -682,6 +692,10 @@ class StrataServerProcess(ServerProcess):
         said.
         """
         await self._stop_output_capture()
+        if self._proc is not None:
+            # The previous generation's pipes belong to the handle the guard just
+            # let us replace; nothing will read them again.
+            self._close_child_pipes(self._proc)
         for bucket in self._tail.values():
             bucket.clear()
         self._tail_sequence = 0
@@ -720,6 +734,24 @@ class StrataServerProcess(ServerProcess):
             if all(task.done() for task in self._readers):
                 self._readers = []
 
+
+    @staticmethod
+    def _close_child_pipes(proc: asyncio.subprocess.Process) -> None:
+        """Close the pipe transports a cancelled reader does not close itself.
+
+        Cancelling a reader ends the *task*, not asyncio's read-pipe transport: while
+        a descendant that outlived the group still holds the write end, that
+        descriptor stays open in the event loop, and every restart would add one
+        more. ``_transport`` is the only handle asyncio exposes (``Process`` has no
+        public accessor); a double without one simply has no pipes to close.
+        """
+        transport = getattr(proc, "_transport", None)
+        if transport is None:
+            return
+        for fd in (1, 2):
+            pipe = transport.get_pipe_transport(fd)
+            if pipe is not None:
+                pipe.close()
 
     def _report_exited_child(self) -> None:
         """Log why a tracked child that exited before readiness never came up.
@@ -895,6 +927,7 @@ class StrataServerProcess(ServerProcess):
             # keeps the handle for a retry and with it the readers that keep a
             # surviving child from blocking on a full pipe.
             await self._stop_output_capture()
+            self._close_child_pipes(proc)
             self._clear_ready_file(_env("CARETAKER_STRATA_READY_FILE") or None, strict=False)
             # Last step: only a confirmed-dead group may drop the handle. Until
             # here (including every cancelled or failed attempt above) it stays,
