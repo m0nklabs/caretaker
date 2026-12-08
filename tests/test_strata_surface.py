@@ -1168,3 +1168,101 @@ def test_route_requires_a_configured_key(method, path, engine, api, monkeypatch)
     monkeypatch.delenv("CARETAKER_KEY")
     resp = _client().request(method, path, headers=AUTH)
     assert resp.status_code == 503, resp.text
+
+
+# ------------------------------------------------- manager accessor failures
+
+
+def _raising(error: BaseException):
+    """An accessor that fails the way a broken caretaker singleton does."""
+
+    def _raise():
+        raise error
+
+    return _raise
+
+
+async def test_ensure_maps_a_raising_manager_accessor(monkeypatch):
+    """A manager accessor that raises is a typed refusal, never a leaked 500.
+
+    Resolution runs first, so the failure surfaces while the catalog is read; the
+    accessor is the one place that failure becomes a lifecycle error.
+    """
+    fake_engine = _FakeEngine(health=(False, True))
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
+    monkeypatch.setattr(
+        strata, "_manager_getter", _raising(RuntimeError("models config is unreadable"))
+    )
+
+    with pytest.raises(StrataLifecycleError) as info:
+        await strata.ensure_strata()
+
+    assert info.value.code == strata.CODE_MANAGER_UNAVAILABLE
+    assert "models config is unreadable" in str(info.value)
+    assert fake_engine.starts == 0
+
+
+async def test_ensure_maps_a_raising_manager_accessor_under_the_env_override(monkeypatch):
+    """The override skips the catalog, so the accessor is next reached by the unload.
+
+    Before the fix, ``_unload_llama()`` resolved ``_manager()`` outside its
+    exception handler, so this leaked as an HTTP 500 instead of a typed body.
+    """
+    fake_engine = _FakeEngine(health=(False, True))
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
+    monkeypatch.setattr(
+        strata, "_manager_getter", _raising(RuntimeError("manager init failed"))
+    )
+    monkeypatch.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+
+    with pytest.raises(StrataLifecycleError) as info:
+        await strata.ensure_strata()
+
+    assert info.value.code == strata.CODE_MANAGER_UNAVAILABLE
+    assert "manager init failed" in str(info.value)
+    assert fake_engine.starts == 0
+
+
+def test_route_ensure_maps_a_raising_manager_accessor_to_503(api, monkeypatch):
+    """The route reports the typed code at the top level, not a FastAPI 500."""
+    monkeypatch.setattr(
+        strata, "_manager_getter", _raising(RuntimeError("manager init failed"))
+    )
+
+    resp = _client().post("/strata/ensure", headers=AUTH)
+
+    assert resp.status_code == 503, resp.text
+    body = resp.json()
+    assert body["error"] == strata.CODE_MANAGER_UNAVAILABLE
+    assert "manager init failed" in body["message"]
+    assert "detail" not in body
+
+
+async def test_status_stays_answerable_with_a_raising_manager_accessor(monkeypatch):
+    """The diagnostic route must not 500 on the failure it should help diagnose."""
+    fake_engine = _FakeEngine(health=(True,))
+    monkeypatch.setattr(strata, "_process", fake_engine)
+    monkeypatch.setattr(
+        strata, "_manager_getter", _raising(RuntimeError("manager init failed"))
+    )
+
+    status = await strata.status_strata()
+
+    assert status["up"] is True
+    assert status["model"] is None
+    assert status["candidates"] == []
+    assert status["configured"] is False
+
+
+async def test_a_typed_error_from_the_manager_accessor_passes_through(monkeypatch):
+    """Preserve existing lifecycle errors: a typed one is not re-wrapped."""
+    original = StrataLifecycleError("engine busy", code=strata.CODE_START_CONFLICT)
+    fake_engine = _FakeEngine(health=(False, True))
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
+    monkeypatch.setattr(strata, "_manager_getter", _raising(original))
+
+    with pytest.raises(StrataLifecycleError) as info:
+        await strata.ensure_strata()
+
+    assert info.value is original
+    assert fake_engine.starts == 0

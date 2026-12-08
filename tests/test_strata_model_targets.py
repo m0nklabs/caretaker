@@ -23,7 +23,11 @@ What that buys, per behaviour:
   typed code that names the candidates — never a silent pick;
 - ``GET /strata/status`` reports the resolved model and profile, so a measurement
   is traceable back to which model and which profile produced it;
-- the env override still wins when it is set.
+- the env override still wins when it is set;
+- the target is resolved *before* the readiness short-cut, so an invalid or
+  unservable request is refused identically on a cold and on a warm engine;
+- an engine this caretaker did not start has no known model: it is reported as
+  unknown instead of being attributed to the catalog's only model.
 """
 
 from __future__ import annotations
@@ -88,8 +92,14 @@ class _FakeStrataEngine:
         self.pid = 4242
         self.starts = 0
         self.stops = 0
+        self.health_calls = 0
+
+    def set_health(self, *health: bool) -> None:
+        """Replace the probe script (the last value repeats forever)."""
+        self._health = list(health) or [False]
 
     async def health_ok(self, url: str | None = None) -> bool:
+        self.health_calls += 1
         if len(self._health) > 1:
             return self._health.pop(0)
         return self._health[0]
@@ -521,6 +531,22 @@ async def test_the_env_override_wins_even_when_a_model_is_requested(
     assert not state_dir.exists() or not any(state_dir.iterdir())
 
 
+async def test_status_reports_the_env_override_as_the_next_starts_profile(
+    catalog, recorder, monkeypatch
+):
+    """While the engine is down, the override is what the next start would use."""
+    monkeypatch.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/bootstrap.json")
+    catalog.models["qwen4-35b-a3b"] = strata_entry()
+
+    status = await strata.status_strata()
+
+    assert status["up"] is False
+    assert status["model"] is None
+    assert status["profile"] == "/etc/strata/bootstrap.json"
+    assert status["profile_source"] == "env"
+    assert status["configured"] is True
+
+
 # --------------------------------------------------------------- the HTTP surface
 
 
@@ -644,3 +670,253 @@ def test_route_ensure_still_requires_the_caretaker_key(catalog, recorder, monkey
     )
     assert response.status_code == 401
     assert recorder.engine.starts == 0
+
+
+# ----------------- (g) the request is validated before the readiness short-cut
+
+
+@pytest.mark.parametrize(
+    ("body", "status_code", "code"),
+    [
+        ({"model": "@strata"}, 422, "invalid_request"),
+        ({"model": "qwen4-35b-a3b@llama"}, 422, "invalid_request"),
+        ({"model": "llama-only"}, 503, "strata_model_unsupported"),
+        ({"model": "does-not-exist"}, 503, "strata_model_unsupported"),
+        ({"model": "qwen4-broken"}, 503, "strata_profile_invalid"),
+    ],
+)
+def test_invalid_requests_answer_identically_cold_and_warm(
+    catalog, recorder, api, monkeypatch, body, status_code, code
+):
+    """A bad request must not become a 200 just because the engine is warm.
+
+    The readiness fast path returned before the target resolution ran, so the
+    same ``@strata`` / ``<name>@llama`` / unservable model body answered 422/503
+    on a cold engine and 200 on a warm one. The incomplete-entry case pins that
+    the *profile* validation belongs to the resolution too, not to the start.
+    """
+    catalog.models["qwen4-35b-a3b"] = strata_entry(ENGINES_FORM)
+    catalog.models["llama-only"] = LLAMA_ONLY
+    broken = strata_entry()
+    del broken["strata"]["data_dir"]
+    catalog.models["qwen4-broken"] = broken
+
+    cold = _client().post("/strata/ensure", json=body, headers=AUTH)
+
+    warm_engine = _FakeStrataEngine(health=(True,))
+    monkeypatch.setattr(strata, "_process", warm_engine)
+    warm = _client().post("/strata/ensure", json=body, headers=AUTH)
+
+    assert (cold.status_code, cold.json()) == (warm.status_code, warm.json())
+    assert cold.status_code == status_code
+    assert cold.json()["error"] == code
+    assert warm_engine.health_calls == 0, "validation must run before the probe"
+    assert warm_engine.starts == 0
+
+
+def test_a_bodyless_ensure_answers_identically_cold_and_warm(
+    catalog, recorder, api, monkeypatch
+):
+    """Two candidates and no body is a typed refusal on both engines.
+
+    A body-less ensure cannot name a model, so it cannot inherit a warm engine's
+    model either: the answer is the same ``strata_model_ambiguous`` refusal the
+    cold path gives, not a 200 produced by the short-cut.
+    """
+    catalog.models["qwen4-35b-a3b"] = strata_entry(FLAT_FORM)
+    catalog.models["qwen4-14b"] = strata_entry(ENGINES_FORM)
+
+    cold = _client().post("/strata/ensure", headers=AUTH)
+    warm_engine = _FakeStrataEngine(health=(True,))
+    monkeypatch.setattr(strata, "_process", warm_engine)
+    warm = _client().post("/strata/ensure", headers=AUTH)
+
+    assert cold.status_code == 503
+    assert (cold.status_code, cold.json()) == (warm.status_code, warm.json())
+    assert cold.json()["error"] == "strata_model_ambiguous"
+    assert warm_engine.health_calls == 0
+
+
+# -------------------------------- (h) an adopted engine has no known identity
+
+
+async def test_an_adopted_engine_reports_an_unknown_identity(catalog, recorder, monkeypatch):
+    """An engine started elsewhere may serve any model; never report the catalog's.
+
+    With only model A in the catalog, the old fast path reported A and A's
+    predicted profile next to ``up: true`` for an engine this caretaker never
+    launched — a measurement would have been attributed to a model that may not
+    be the one running.
+    """
+    catalog.models["qwen4-35b-a3b"] = strata_entry()
+    monkeypatch.setattr(strata, "_process", _FakeStrataEngine(health=(True,)))
+
+    result = await strata.ensure_strata()
+
+    assert result["up"] is True
+    assert result["already_running"] is True
+    assert result["model"] is None
+    assert result["profile"] is None
+    assert result["profile_source"] == "unknown"
+    assert result["candidates"] == ["qwen4-35b-a3b"]
+
+
+async def test_status_does_not_attribute_an_adopted_engine_to_a_catalog_model(
+    catalog, recorder, monkeypatch, state_dir
+):
+    """``/strata/status`` must not present A as the identity of a stranger's engine."""
+    catalog.models["qwen4-35b-a3b"] = strata_entry()
+    monkeypatch.setattr(strata, "_process", _FakeStrataEngine(health=(True,)))
+
+    status = await strata.status_strata()
+
+    assert status["up"] is True
+    assert status["model"] is None
+    assert status["profile"] is None
+    assert status["profile_source"] == "unknown"
+    assert status["candidates"] == ["qwen4-35b-a3b"]
+    # Reporting an unknown identity must not resolve or generate anything either.
+    assert not _profile_path(state_dir, "qwen4-35b-a3b").exists()
+
+
+async def test_an_adopted_engine_is_not_attributed_to_the_env_override(
+    catalog, recorder, monkeypatch
+):
+    """The override describes the *next* start, not the identity of a running engine."""
+    monkeypatch.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/other.json")
+    catalog.models["qwen4-35b-a3b"] = strata_entry()
+    monkeypatch.setattr(strata, "_process", _FakeStrataEngine(health=(True,)))
+
+    status = await strata.status_strata()
+
+    assert status["up"] is True
+    assert status["model"] is None
+    assert status["profile"] is None
+    assert status["profile_source"] == "unknown"
+
+
+def test_route_status_reports_an_adopted_engine_as_unknown(
+    catalog, recorder, api, monkeypatch
+):
+    """The HTTP status body carries the unknown identity, not a catalog guess."""
+    catalog.models["qwen4-35b-a3b"] = strata_entry()
+    monkeypatch.setattr(strata, "_process", _FakeStrataEngine(health=(True,)))
+
+    body = _client().get("/strata/status", headers=AUTH).json()
+
+    assert body["up"] is True
+    assert body["model"] is None
+    assert body["profile"] is None
+    assert body["profile_source"] == "unknown"
+
+
+# -------------------------- (i) a warm engine this caretaker started is known
+
+
+def _owned(model: str, monkeypatch) -> strata._StartTarget:
+    """Make the surface own a warm engine that was started for ``model``."""
+    target = strata._StartTarget(
+        model=model,
+        profile=Path(f"/srv/state/{model}.profile.json"),
+        source="model",
+    )
+    monkeypatch.setattr(strata, "_process", _FakeStrataEngine(health=(True,)))
+    monkeypatch.setattr(strata, "_process_profile", str(target.profile))
+    monkeypatch.setattr(strata, "_resolved_target", target)
+    monkeypatch.setattr(strata, "_owns_engine", True)
+    return target
+
+
+async def test_a_warm_owned_engine_reports_the_model_it_runs(catalog, recorder, monkeypatch):
+    """Ownership is the witness: the model this caretaker started is reported."""
+    catalog.models["qwen4-35b-a3b"] = strata_entry()
+    catalog.models["qwen4-14b"] = strata_entry()
+    _owned("qwen4-14b", monkeypatch)
+
+    result = await strata.ensure_strata("qwen4-14b")
+
+    assert result["already_running"] is True
+    assert result["model"] == "qwen4-14b"
+    assert result["profile"] == "/srv/state/qwen4-14b.profile.json"
+    assert result["profile_source"] == "model"
+
+
+async def test_another_model_on_a_warm_owned_engine_is_a_typed_refusal(
+    catalog, recorder, monkeypatch
+):
+    """Asking A of an engine this caretaker started for B must not answer ``ok``."""
+    catalog.models["qwen4-35b-a3b"] = strata_entry()
+    catalog.models["qwen4-14b"] = strata_entry()
+    _owned("qwen4-14b", monkeypatch)
+
+    with pytest.raises(strata.StrataLifecycleError) as info:
+        await strata.ensure_strata("qwen4-35b-a3b")
+
+    assert info.value.code == strata.CODE_START_CONFLICT
+    assert "qwen4-14b" in str(info.value)
+    assert "qwen4-35b-a3b" in str(info.value)
+    assert recorder.engine.starts == 0
+
+
+async def test_a_model_switch_is_refused_the_same_way_cold_and_warm(
+    catalog, recorder, monkeypatch
+):
+    """The same unsupported switch gets the same typed code on both engines."""
+    catalog.models["qwen4-35b-a3b"] = strata_entry()
+    catalog.models["qwen4-14b"] = strata_entry()
+    target = _owned("qwen4-14b", monkeypatch)
+    engine = strata._process
+    engine.set_health(False)
+
+    with pytest.raises(strata.StrataLifecycleError) as cold:
+        await strata.ensure_strata("qwen4-35b-a3b")
+    engine.set_health(True)
+    with pytest.raises(strata.StrataLifecycleError) as warm:
+        await strata.ensure_strata("qwen4-35b-a3b")
+
+    assert cold.value.code == warm.value.code == strata.CODE_START_CONFLICT
+    assert engine.starts == 0
+    assert strata._resolved_target is target
+
+
+# ----------------------- (j) the env override's own short-cut: shape still counts
+
+
+@pytest.mark.parametrize("model_id", ["@strata", "qwen4-35b-a3b@llama"])
+async def test_the_env_override_does_not_swallow_a_malformed_model_id(
+    catalog, recorder, monkeypatch, model_id
+):
+    """The override skips the catalog, never the shape of the id it was given.
+
+    It is a bootstrap escape hatch, not permission to answer 200 to a request
+    that names another engine or no model at all.
+    """
+    monkeypatch.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/bootstrap.json")
+    catalog.models["qwen4-35b-a3b"] = strata_entry()
+
+    with pytest.raises(strata.StrataModelError):
+        await strata.ensure_strata(model_id)
+
+    # The same id on a warm engine is the same refusal: the override is a
+    # precedence short-cut, never a reason for a 200.
+    warm_engine = _FakeStrataEngine(health=(True,))
+    monkeypatch.setattr(strata, "_process", warm_engine)
+    with pytest.raises(strata.StrataModelError):
+        await strata.ensure_strata(model_id)
+
+    assert warm_engine.health_calls == 0
+    assert recorder.engine.starts == 0
+
+
+async def test_the_env_override_ignores_a_valid_model_id_it_does_not_resolve(
+    catalog, recorder, monkeypatch
+):
+    """A well-formed id stays decorative under the override; the response says so."""
+    monkeypatch.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/bootstrap.json")
+    catalog.models["qwen4-35b-a3b"] = strata_entry()
+
+    result = await strata.ensure_strata("does-not-exist")
+
+    assert result["model"] is None
+    assert result["profile_source"] == "env"
+    assert recorder.last_profile == "/etc/strata/bootstrap.json"
