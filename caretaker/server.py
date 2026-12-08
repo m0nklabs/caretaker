@@ -28,6 +28,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 
 from . import comfy as _comfy
+from . import strata as _strata
 from .manager_llamacpp import (
     DEFAULT_WATCHDOG_INITIAL_BACKOFF,
     DEFAULT_WATCHDOG_INTERVAL,
@@ -116,6 +117,9 @@ async def _lifespan(app: FastAPI):
         logger.warning("comfy evict hook not armed: %s", exc)
         _comfy.set_llama_evict_hook(None)
     await _comfy.init_async()
+    # The Strata idle watcher: without it a started engine keeps its 11-15 GB
+    # until something else stops it (no Strata setting hands VRAM back).
+    await _strata.init_async()
     armed: Caretaker | None = None
     watchdog_settings = _watchdog_settings()
     if watchdog_settings is not None:
@@ -151,6 +155,7 @@ async def _lifespan(app: FastAPI):
             except Exception:
                 # failing watchdog-stop must not skip the Comfy cleanup below.
                 logger.exception("watchdog stop failed at shutdown")
+        await _strata.shutdown_async()
         await _comfy.shutdown_async()
 
 
@@ -224,9 +229,12 @@ def _manager() -> Caretaker:
 
 # Give the TTS and STT lifecycles lazy access to the manager singleton so
 # their ensures can coordinate VRAM with the caretaker's own llama-server
-# (see tts.py / stt.py).
+# (see tts.py / stt.py). Strata needs the same accessor for a harder reason:
+# its start is exclusive (llama-server must be unloaded first), so the ensure
+# cannot run at all without a manager to unload (see strata.py).
 _tts_init(lambda: _manager())
 _stt_init(lambda: _manager())
+_strata.init(lambda: _manager())
 
 
 def _invalid_request(message: str) -> JSONResponse:
@@ -309,6 +317,40 @@ async def tts_status_route() -> dict:
 async def stt_status_route() -> dict:
     """TTS lifecycle state (service, idle timer, last use)."""
     return _stt_status()
+
+
+# ── Strata engine lifecycle — see caretaker/strata.py (issue #36) ──
+@app.get("/strata/status", dependencies=[Depends(require_caretaker_key)])
+async def strata_status_route() -> dict:
+    """Strata engine state: readiness, idle timer and pid."""
+    return await _strata.status_strata()
+
+
+@app.post("/strata/ensure", dependencies=[Depends(require_caretaker_key)])
+async def strata_ensure_route() -> JSONResponse:
+    """Start the Strata engine on demand; llama-server is unloaded first (exclusive)."""
+    try:
+        return JSONResponse(content=await _strata.ensure_strata())
+    except _strata.StrataLifecycleError as exc:
+        # Flat machine-readable body — the repo contract, no "detail" wrapper.
+        # A start that was refused, timed out or could not unload llama-server
+        # is not a 200 with ok=false: the engine is not serving.
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"error": exc.code, "message": str(exc)},
+        )
+
+
+@app.post("/strata/release", dependencies=[Depends(require_caretaker_key)])
+async def strata_release_route() -> JSONResponse:
+    """Stop the Strata engine (frees its VRAM)."""
+    try:
+        return JSONResponse(content=await _strata.release_strata())
+    except _strata.StrataLifecycleError as exc:
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"error": exc.code, "message": str(exc)},
+        )
 
 
 @app.post("/ensure", dependencies=[Depends(require_caretaker_key)])
