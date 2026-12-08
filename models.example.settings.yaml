@@ -1,0 +1,48 @@
+# models.example.settings.yaml — template for a caretaker's host-local models file.
+#
+# Copy this to a live name next to the caretaker checkout and replace every
+# placeholder with real values. Live files are gitignored on purpose: this
+# repository ships examples only, and each host owns its own model list.
+# The live path is resolved through CARETAKER_MODELS_FILE (see
+# caretaker/config.py); when that variable is unset the default is the relative
+# path models.local.settings.yaml in the working directory.
+#
+# Planned per-engine layout (described here, not implemented yet):
+#   models.llamacpp.settings.yaml   llama.cpp model list for one host
+#   models.strata.settings.yaml     Strata model list for one host
+#   models.global.settings.yaml     cross-engine file: aliases and the
+#                                   default-engine map only, no model entries
+#
+# Every value below is a placeholder: no real host paths, no real hardware
+# or model choices.
+
+# Optional. How many times /ensure may poll the backend's /health while a load
+# is in progress, for configs that take longer than the built-in wait. Absent or
+# invalid (non-integer, non-finite) leaves the built-in default in force, so a
+# bad value can never break a status/switch/unload call.
+health_polls: 120
+
+models:
+  example-model:
+    # Engine adapter for this entry. "llama" is the default and the only kind
+    # that reads the keys below; "strata" expects its own keys instead.
+    kind: llama
+    # Path to the GGUF on this host — required for kind: llama.
+    path: /path/to/model.gguf
+    # GPU layers to offload.
+    ngl: 99
+    # KV-cache type, e.g. f16, q8_0, q4_0.
+    kv_type: q8_0
+    # Context window requested from the backend.
+    context: 32768
+
+    # Optional, all defaulting when omitted:
+    #   total_layers: 32                      # layer count for sizing
+    #   tensor_split: "0.45,0.55"             # per-GPU split
+    #   extra_args: "--jinja"                 # raw llama-server flags
+    #   mmproj: /path/to/mmproj-f16.gguf      # multimodal projector
+    #   n_slots: 1                            # parallel slots
+
+# Optional. Friendly name -> model key above. Aliases resolve before a switch,
+# so each target must be an existing entry under models.
+aliases: {}

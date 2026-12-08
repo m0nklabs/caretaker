@@ -8,6 +8,8 @@ lifecycle logic here yet.
 The file path is resolved via ``CARETAKER_MODELS_FILE`` (env var); when unset
 it defaults to a relative ``models.local.settings.yaml`` in the working
 directory. No absolute, deployment-specific paths are hardcoded in this repo.
+The live file is host-local and gitignored; this repository ships only
+``models.example.settings.yaml``, which documents the expected shape.
 """
 
 from __future__ import annotations
@@ -20,7 +22,8 @@ import yaml
 
 MODELS_FILE_ENV = "CARETAKER_MODELS_FILE"
 # Relative default; the systemd unit (deploy/systemd) sets CARETAKER_MODELS_FILE
-# to the operator's chosen location. Never hardcode absolute paths here.
+# to the operator's chosen location. Never hardcode absolute paths here. Live
+# models.*.settings.yaml files are gitignored — only examples are tracked.
 DEFAULT_MODELS_FILE = "models.local.settings.yaml"
 
 
@@ -93,7 +96,8 @@ def load_models_config(config_path: str | os.PathLike[str] | None = None) -> Mod
         raise ModelsConfigError(
             f"models config file not found at {path!s}; "
             f"set {MODELS_FILE_ENV} to point at this host's "
-            "models.local.settings.yaml"
+            "models.local.settings.yaml (models.example.settings.yaml "
+            "documents the expected shape)"
         ) from None
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
         raise ModelsConfigError(f"failed to read/parse {path!s}: {exc}") from exc
