@@ -1,0 +1,2022 @@
+"""Strata adapter contract — hermetic: no Strata binary, GPU, model or port.
+
+``caretaker.manager_strata`` is the ``ServerProcess`` seam for the Strata engine.
+Everything here pins its observable contract without launching anything: the
+argv comes from an env contract, readiness is the ready file's two states or a
+``/v1/models`` probe, and ``stop()`` drains (SIGTERM) before it kills (SIGKILL).
+
+The lane is deliberately fake-only. The measured launch spec behind it
+(``strata serve --help``, issue #36) says ``--profile CONFIG.json`` is required,
+readiness has no ``/health`` (the ready file reports ``api_state`` and
+``model_state`` separately, so only both at ``ready`` counts), and the host
+drains for up to 30 s on SIGTERM — facts that decide the shape of this adapter
+and are all reachable through the env contract, a scripted child process and a
+ready-file fixture. A live run against a real Strata is *not* covered here and
+is not claimed.
+
+Same discipline as the rest of the suite: the autouse ``io_guard`` fixture
+conftest installs forbids real process and socket I/O, and every test below
+replaces the touched primitive (``create_subprocess_exec``, ``killpg``/
+``getpgid``, ``httpx.AsyncClient``) so nothing escapes to the host.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import signal
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+import httpx
+import pytest
+from caretaker import manager_strata
+from caretaker.manager_llamacpp import DirectServerProcess, SystemdServerProcess
+from caretaker.manager_strata import (
+    StrataAlreadyRunningError,
+    StrataConfigError,
+    StrataServerProcess,
+)
+
+# Captured before any test patches the module, so fakes can still build a real
+# client with a MockTransport (the same pattern as ``tests/test_backend_auth.py``).
+_REAL_ASYNC_CLIENT = httpx.AsyncClient
+
+# Every value the adapter reads. A test that inherits one of these from the host
+# shell would be measuring the machine, not the adapter.
+_STRATA_ENV = (
+    "CARETAKER_STRATA_BIN",
+    "CARETAKER_STRATA_PROFILE",
+    "CARETAKER_STRATA_HOST",
+    "CARETAKER_STRATA_PORT",
+    "CARETAKER_STRATA_ENGINE",
+    "CARETAKER_STRATA_PARALLEL",
+    "CARETAKER_STRATA_EXTRA_ARGS",
+    "CARETAKER_STRATA_READY_FILE",
+    "CARETAKER_STRATA_URL",
+    "CARETAKER_STRATA_STOP_TIMEOUT",
+)
+
+# The argv the default env contract must produce on this host (port 11460 is the
+# reserved Strata port; 8080/8081 are taken).
+DEFAULT_ARGV = [
+    "/home/flip/strata/control/bin/strata",
+    "serve",
+    "--profile",
+    "/etc/strata/CONFIG.json",
+    "--host",
+    "127.0.0.1",
+    "--port",
+    "11460",
+    "--engine",
+    "strata",
+    "--parallel",
+    "1",
+]
+
+JSON = {"Content-Type": "application/json"}
+
+
+@pytest.fixture(autouse=True)
+def clean_strata_env(monkeypatch):
+    """Start every test from an empty env contract."""
+    for name in _STRATA_ENV:
+        monkeypatch.delenv(name, raising=False)
+    return monkeypatch
+
+
+# --------------------------------------------------------------------------- fakes
+class _FakeChild:
+    """Minimal stand-in for ``asyncio.subprocess.Process``."""
+
+    def __init__(self, pid: int = 4242, returncode: int | None = None) -> None:
+        self.pid = pid
+        self.returncode = returncode
+        self.terminate_calls = 0
+        self.kill_calls = 0
+
+    def terminate(self) -> None:
+        self.terminate_calls += 1
+
+    def kill(self) -> None:
+        self.kill_calls += 1
+
+    async def communicate(self) -> tuple[bytes, bytes]:
+        return b"", b""
+
+    async def wait(self) -> int | None:
+        return self.returncode
+
+
+class _StubbornChild(_FakeChild):
+    """Ignores SIGTERM; ``wait()`` only returns once the test's killpg releases it."""
+
+    def __init__(self, pid: int = 4242) -> None:
+        super().__init__(pid)
+        self._released = asyncio.Event()
+
+    def release(self) -> None:
+        self._released.set()
+
+    async def wait(self) -> int | None:
+        await self._released.wait()
+        return self.returncode
+
+
+class _GatedTransport(httpx.AsyncBaseTransport):
+    """Holds the probe open until the test releases it, so a stop can overtake it."""
+
+    def __init__(self, gate: asyncio.Event, response: httpx.Response) -> None:
+        self.gate = gate
+        self.response = response
+        self.requests: list[str] = []
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        self.requests.append(str(request.url))
+        await self.gate.wait()
+        return self.response
+
+
+def _deny_unlink(monkeypatch):
+    """Simulate an unwritable parent directory: the file stays readable, unlink fails.
+
+    A chmod would be bypassed when the suite runs as root, and a directory in
+    place of the file would stop it being readable JSON — this reproduces the
+    shape the readiness hole needs: readable stale states, refused removal.
+    """
+    def unlink(self, *args, **kwargs):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+
+
+@contextmanager
+def caplog_at_warning():
+    """Collect WARNING records from this module for one block."""
+    records: list[logging.LogRecord] = []
+
+    class _Collector(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    handler = _Collector(level=logging.WARNING)
+    logger = logging.getLogger("caretaker.manager_strata")
+    logger.addHandler(handler)
+    try:
+        yield records
+    finally:
+        logger.removeHandler(handler)
+
+
+class _GroupRecorder:
+    """Records group signals and answers ``killpg(group, 0)`` liveness probes.
+
+    ``group_alive`` is what ``stop()``'s sweep asks about: a leader can be gone
+    while workers in its group still live, so liveness has to be a separate,
+    scriptable fact. Signals are recorded with a monotonic timestamp; nothing
+    here ever touches a real pid.
+    """
+
+    def __init__(
+        self,
+        *,
+        release_leader_on: set[int] | None = None,
+        group_alive: bool = False,
+        group_dies_on: set[int] | None = None,
+        group_drains_after: float | None = None,
+        leader: _StubbornChild | None = None,
+    ) -> None:
+        self.leader = leader
+        self.release_leader_on = release_leader_on or set()
+        self.group_alive = group_alive
+        self.group_dies_on = {signal.SIGKILL} if group_dies_on is None else group_dies_on
+        # A worker that needs N seconds to drain after its SIGTERM: liveness
+        # probes report "alive" until then, so a sweep has to wait it out.
+        self.group_drains_at = (
+            None if group_drains_after is None else time.monotonic() + group_drains_after
+        )
+        self.signals: list[tuple[int, int, float]] = []
+        self.probes: list[int] = []
+
+    def killpg(self, pgid: int, sig: int) -> None:
+        if sig == 0:
+            self.probes.append(pgid)
+            if not self.group_alive:
+                raise ProcessLookupError("no such process group")
+            if self.group_drains_at is not None and time.monotonic() >= self.group_drains_at:
+                self.group_alive = False
+                raise ProcessLookupError("the workers have drained")
+            return
+        self.signals.append((pgid, sig, time.monotonic()))
+        if sig in self.release_leader_on and self.leader is not None:
+            self.leader.release()
+        if sig in self.group_dies_on:
+            self.group_alive = False
+
+
+def _record_signals(
+    monkeypatch,
+    child: _StubbornChild,
+    release_on: set[int],
+    *,
+    group_alive: bool = False,
+    group_dies_on: set[int] | None = None,
+    group_drains_after: float | None = None,
+) -> _GroupRecorder:
+    """Install the recorder; ``getpgid`` must never be consulted (see stop())."""
+    recorder = _GroupRecorder(
+        leader=child,
+        release_leader_on=release_on,
+        group_alive=group_alive,
+        group_dies_on=group_dies_on,
+        group_drains_after=group_drains_after,
+    )
+
+    def getpgid(pid: int) -> int:
+        raise AssertionError("the group id is the child's pid; getpgid would fail once reaped")
+
+    def kill(pid: int, sig: int) -> None:
+        # No process holds a fake child's pid: an existing group behind it can
+        # only be our own leftover workers, never a recycled stranger.
+        raise ProcessLookupError("no such process")
+
+    monkeypatch.setattr(os, "getpgid", getpgid)
+    monkeypatch.setattr(os, "killpg", recorder.killpg)
+    monkeypatch.setattr(os, "kill", kill)
+    return recorder
+
+
+def _capture_spawn(monkeypatch, child: _FakeChild | None = None):
+    """Replace ``create_subprocess_exec`` and record every argv/kwargs it saw."""
+    calls: list[tuple[tuple, dict]] = []
+    spawned_child = child or _FakeChild()
+
+    async def fake_exec(*args, **kwargs):
+        calls.append((args, kwargs))
+        return spawned_child
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    return calls, spawned_child
+
+
+def _fake_http(monkeypatch, handler):
+    """Serve health probes from a MockTransport and record the requested paths."""
+    probes: list[str] = []
+
+    def wrapped(request: httpx.Request) -> httpx.Response:
+        probes.append(request.url.path)
+        return handler(request)
+
+    monkeypatch.setattr(
+        manager_strata.httpx,
+        "AsyncClient",
+        lambda **kwargs: _REAL_ASYNC_CLIENT(
+            transport=httpx.MockTransport(wrapped), **kwargs
+        ),
+    )
+    return probes
+
+
+# --------------------------------------------------------------- 1. argv building
+async def test_minimal_env_builds_the_measured_argv(clean_strata_env):
+    """Defaults on this host, and no flag the env contract did not ask for."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    calls, _ = _capture_spawn(clean_strata_env)
+
+    process = StrataServerProcess()
+    assert process.build_argv() == DEFAULT_ARGV
+
+    await process.start()
+    assert len(calls) == 1
+    assert list(calls[0][0]) == DEFAULT_ARGV
+
+
+async def test_extra_args_are_shlex_split_and_appended(clean_strata_env):
+    """``EXTRA_ARGS`` is a shell-ish string, but it never becomes a shell argv."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/srv/strata/prod.json")
+    clean_strata_env.setenv("CARETAKER_STRATA_BIN", "/usr/local/bin/strata")
+    clean_strata_env.setenv("CARETAKER_STRATA_HOST", "192.0.2.10")
+    clean_strata_env.setenv("CARETAKER_STRATA_PORT", "11500")
+    clean_strata_env.setenv("CARETAKER_STRATA_ENGINE", "mock")
+    clean_strata_env.setenv(
+        "CARETAKER_STRATA_EXTRA_ARGS", '--output json --queue-timeout 30 "extra flag"'
+    )
+    calls, _ = _capture_spawn(clean_strata_env)
+
+    process = StrataServerProcess()
+    await process.start()
+
+    assert list(calls[0][0]) == [
+        "/usr/local/bin/strata",
+        "serve",
+        "--profile",
+        "/srv/strata/prod.json",
+        "--host",
+        "192.0.2.10",
+        "--port",
+        "11500",
+        "--engine",
+        "mock",
+        "--parallel",
+        "1",
+        "--output",
+        "json",
+        "--queue-timeout",
+        "30",
+        "extra flag",
+    ]
+
+
+async def test_parallel_override_is_passed_through(clean_strata_env):
+    """Slots are a start parameter: ``--parallel`` follows the env contract."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    clean_strata_env.setenv("CARETAKER_STRATA_PARALLEL", "3")
+    calls, _ = _capture_spawn(clean_strata_env)
+
+    await StrataServerProcess().start()
+
+    argv = list(calls[0][0])
+    assert argv[argv.index("--parallel") + 1] == "3"
+    assert argv[: argv.index("--parallel")] == DEFAULT_ARGV[: DEFAULT_ARGV.index("--parallel")]
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["--port 11500", "--port=11500", "--host 0.0.0.0", "--ready-file /tmp/x", "--profile /x"],
+)
+async def test_extra_args_cannot_override_a_contract_owned_flag(clean_strata_env, value):
+    """An override here would launch one endpoint while readiness probes another."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    clean_strata_env.setenv("CARETAKER_STRATA_EXTRA_ARGS", value)
+    calls, _ = _capture_spawn(clean_strata_env)
+
+    with pytest.raises(StrataConfigError, match="env contract owns it"):
+        await StrataServerProcess().start()
+    assert calls == []
+
+
+async def test_extra_args_may_set_flags_the_contract_does_not_own(clean_strata_env):
+    """Everything the contract leaves alone still passes through untouched."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    clean_strata_env.setenv(
+        "CARETAKER_STRATA_EXTRA_ARGS", "--shutdown-timeout 20 --quiet"
+    )
+    calls, _ = _capture_spawn(clean_strata_env)
+
+    await StrataServerProcess().start()
+
+    assert list(calls[0][0])[-3:] == ["--shutdown-timeout", "20", "--quiet"]
+
+
+@pytest.mark.parametrize("value", ['--output "json', "it's", '--x "a b'])
+async def test_malformed_extra_args_raise_a_typed_error(clean_strata_env, value):
+    """Unbalanced quoting is a config error, not a bare ValueError from shlex."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    clean_strata_env.setenv("CARETAKER_STRATA_EXTRA_ARGS", value)
+    calls, _ = _capture_spawn(clean_strata_env)
+
+    with pytest.raises(StrataConfigError, match="CARETAKER_STRATA_EXTRA_ARGS"):
+        await StrataServerProcess().start()
+    assert calls == []
+
+
+@pytest.mark.parametrize("value", ["0", "-2", "abc", "1.5"])
+async def test_invalid_parallel_raises_a_typed_error_and_never_spawns(
+    clean_strata_env, value
+):
+    """Only a positive integer slot count is accepted; anything else fails early."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    clean_strata_env.setenv("CARETAKER_STRATA_PARALLEL", value)
+    calls, _ = _capture_spawn(clean_strata_env)
+
+    with pytest.raises(StrataConfigError, match="CARETAKER_STRATA_PARALLEL"):
+        await StrataServerProcess().start()
+    assert calls == []
+
+
+async def test_ready_file_is_handed_to_the_engine(clean_strata_env, tmp_path):
+    """The probe is only meaningful if the engine is told where to write the file."""
+    ready = tmp_path / "strata.ready.json"
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", str(ready))
+    calls, _ = _capture_spawn(clean_strata_env)
+
+    await StrataServerProcess().start()
+
+    argv = list(calls[0][0])
+    assert argv[argv.index("--ready-file") + 1] == str(ready)
+    assert argv[: argv.index("--ready-file")] == DEFAULT_ARGV
+
+
+async def test_missing_profile_raises_a_typed_error_and_never_spawns(clean_strata_env):
+    """``--profile`` is mandatory, so a missing one fails before anything is spawned."""
+    calls, _ = _capture_spawn(clean_strata_env)
+
+    with pytest.raises(StrataConfigError, match="CARETAKER_STRATA_PROFILE is required"):
+        await StrataServerProcess().start()
+
+    assert calls == []
+    assert isinstance(StrataConfigError("x"), ValueError)
+
+
+async def test_blank_profile_is_treated_as_missing(clean_strata_env):
+    """A whitespace-only value is not a profile path."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "   ")
+    calls, _ = _capture_spawn(clean_strata_env)
+
+    with pytest.raises(StrataConfigError):
+        await StrataServerProcess().start()
+    assert calls == []
+
+
+async def test_blank_overrides_fall_back_to_the_documented_defaults(clean_strata_env):
+    """Whitespace is "unset": a blank BIN/HOST/ENGINE must not reach the argv."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    for name in ("CARETAKER_STRATA_BIN", "CARETAKER_STRATA_HOST", "CARETAKER_STRATA_ENGINE"):
+        clean_strata_env.setenv(name, "   ")
+    calls, _ = _capture_spawn(clean_strata_env)
+
+    await StrataServerProcess().start()
+
+    assert list(calls[0][0]) == DEFAULT_ARGV
+
+
+@pytest.mark.parametrize("port", ["eighty eighty", "0", "70000"])
+async def test_invalid_port_raises_a_typed_error_and_never_spawns(clean_strata_env, port):
+    """An override is validated, not interpolated blindly into the argv."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    clean_strata_env.setenv("CARETAKER_STRATA_PORT", port)
+    calls, _ = _capture_spawn(clean_strata_env)
+
+    with pytest.raises(StrataConfigError, match="CARETAKER_STRATA_PORT"):
+        await StrataServerProcess().start()
+    assert calls == []
+
+
+async def test_start_spawns_its_own_session_and_never_a_shell(clean_strata_env):
+    """killpg only works on a group we own, and argv must stay a list."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    calls, _ = _capture_spawn(clean_strata_env)
+
+    await StrataServerProcess().start()
+
+    args, kwargs = calls[0]
+    assert isinstance(args, tuple) and all(isinstance(part, str) for part in args)
+    assert kwargs["start_new_session"] is True
+    assert kwargs["stdout"] is asyncio.subprocess.DEVNULL
+    assert kwargs["stderr"] is asyncio.subprocess.DEVNULL
+
+
+# ---------------------------------------------------------------- 2. readiness
+# The measured ready-file payload (issue #36). ``api_state`` and
+# ``model_state`` are separate on purpose: the HTTP layer binds its port long
+# before the model finishes loading, so "the file exists" proves nothing.
+READY_PAYLOAD = {
+    "api_state": "ready",
+    "api_url": "http://127.0.0.1:11460",
+    "bound_host": "127.0.0.1",
+    "bound_port": 11460,
+    "model_state": "ready",
+    "pid": 3188335,
+    "schema_version": 1,
+    "instance_id": "0b6f0c1e-6c2a-4b7f-9a11-2f0a3d5c7e91",
+    "model_id": "qwen4-35b-a3b-compact",
+    "created_at": 1765111111.5,
+}
+
+
+def _write_ready_file(tmp_path, payload: object) -> str:
+    """Write a ready file and return the value the env contract should hold."""
+    path = tmp_path / "strata.ready.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return str(path)
+
+
+async def test_ready_file_with_both_states_ready_is_ready_without_any_http(
+    clean_strata_env, tmp_path
+):
+    """Both layers ready is the only ready state, and it costs no HTTP call."""
+    clean_strata_env.setenv(
+        "CARETAKER_STRATA_READY_FILE", _write_ready_file(tmp_path, READY_PAYLOAD)
+    )
+    probes = _fake_http(clean_strata_env, lambda request: httpx.Response(200))
+
+    process = StrataServerProcess()
+    process._proc = _FakeChild()      # the child whose engine wrote this file
+
+    assert await process.health_ok() is True
+    assert probes == []
+
+
+async def test_a_fresh_adapter_does_not_trust_a_ready_file_it_did_not_earn(
+    clean_strata_env, tmp_path
+):
+    """A "ready" file left by a killed engine must not vouch for the next adapter.
+
+    A fresh instance has ``_proc is None`` and ``_engine_down is False``, so the
+    payload alone would be the verdict — and a consumer's ``ensure`` would take its
+    idempotent fast path and never start an engine. With no handle, readiness is the
+    live probe, which a leftover file cannot imitate.
+    """
+    clean_strata_env.setenv(
+        "CARETAKER_STRATA_READY_FILE", _write_ready_file(tmp_path, READY_PAYLOAD)
+    )
+    probes = _fake_http(
+        clean_strata_env,
+        lambda request: (_ for _ in ()).throw(httpx.ConnectError("connection refused")),
+    )
+
+    assert await StrataServerProcess().health_ok() is False
+    assert probes == ["/v1/models"], "the live probe decides, not the leftover file"
+
+
+async def test_a_ready_file_is_authoritative_for_an_engine_that_has_a_handle(
+    clean_strata_env, tmp_path
+):
+    """The mirror case: a tracked live child makes the file authoritative, no HTTP."""
+    clean_strata_env.setenv(
+        "CARETAKER_STRATA_READY_FILE", _write_ready_file(tmp_path, READY_PAYLOAD)
+    )
+    probes = _fake_http(clean_strata_env, lambda request: httpx.Response(200))
+
+    process = StrataServerProcess()
+    process._proc = _FakeChild()
+
+    assert await process.health_ok() is True
+    assert probes == []
+
+
+async def test_ready_file_with_the_model_still_loading_is_not_ready(
+    clean_strata_env, tmp_path
+):
+    """The case that matters: API layer up, model loading ⇒ NOT ready.
+
+    Treating the file's mere existence as readiness would report ready here and
+    let ``ensure`` hand traffic to an engine that cannot serve it yet.
+    """
+    payload = {**READY_PAYLOAD, "model_state": "loading"}
+    clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", _write_ready_file(tmp_path, payload))
+    probes = _fake_http(clean_strata_env, lambda request: httpx.Response(200))
+
+    process = StrataServerProcess()
+    process._proc = _FakeChild()
+
+    assert await process.health_ok() is False
+    assert probes == [], "a configured ready file must answer, not be raced by HTTP"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param({"api_state": "ready", "model_state": "loading"}, id="model-loading"),
+        pytest.param({"api_state": "starting", "model_state": "ready"}, id="api-starting"),
+        pytest.param({"api_state": "ready"}, id="model-state-missing"),
+        pytest.param({"model_state": "ready"}, id="api-state-missing"),
+        pytest.param({"api_state": "ready", "model_state": "Ready"}, id="not-literal-ready"),
+        pytest.param({"api_state": "ready", "model_state": None}, id="model-state-null"),
+        pytest.param({}, id="empty-object"),
+    ],
+)
+async def test_ready_file_without_both_states_ready_is_not_ready(
+    clean_strata_env, tmp_path, payload
+):
+    """Unknown is not ready: a missing or differently-spelled state is a No."""
+    clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", _write_ready_file(tmp_path, payload))
+    probes = _fake_http(clean_strata_env, lambda request: httpx.Response(200))
+
+    process = StrataServerProcess()
+    process._proc = _FakeChild()
+
+    assert await process.health_ok() is False
+    assert probes == []
+
+
+@pytest.mark.parametrize("raw", ["", "   ", "{not json", "[]", "null", '"ready"'])
+async def test_unparseable_ready_file_is_not_ready_and_never_raises(
+    clean_strata_env, tmp_path, raw
+):
+    """A probe returns False; a half-written file must not blow up ``ensure``."""
+    path = tmp_path / "strata.ready.json"
+    path.write_text(raw, encoding="utf-8")
+    clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", str(path))
+
+    process = StrataServerProcess()
+    process._proc = _FakeChild()
+
+    assert await process.health_ok() is False
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param("[" * 200_000 + "]" * 200_000, id="nested-past-the-recursion-limit"),
+        pytest.param(b"\xff\xfe\x00ready", id="invalid-utf8"),
+    ],
+)
+async def test_a_ready_file_that_cannot_be_decoded_is_not_ready(
+    clean_strata_env, tmp_path, raw
+):
+    """The parse is part of the probe: a decode failure is a No, not an exception.
+
+    ``json.loads`` raises ``RecursionError`` (a ``RuntimeError``) on a payload
+    nested past the recursion limit; the old ``(OSError, ValueError)`` tuple let it
+    escape ``health_ok()``. Invalid UTF-8 (``UnicodeDecodeError``) is the same
+    class of failure and is pinned here next to it: whatever the file holds, a
+    probe answers "not ready".
+    """
+    path = tmp_path / "strata.ready.json"
+    path.write_bytes(raw if isinstance(raw, bytes) else raw.encode())
+    clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", str(path))
+
+    process = StrataServerProcess()
+    process._proc = _FakeChild()
+
+    assert await process.health_ok() is False
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param(PermissionError(13, "Permission denied"), id="permission-denied"),
+        pytest.param(IsADirectoryError(21, "Is a directory"), id="path-is-a-directory"),
+        pytest.param(MemoryError(), id="file-too-large-to-read"),
+    ],
+)
+async def test_a_ready_file_that_cannot_be_read_is_not_ready(
+    clean_strata_env, tmp_path, monkeypatch, failure
+):
+    """The read side of the same class: exhausted memory and a bad path are a No."""
+    path = tmp_path / "strata.ready.json"
+    path.write_text(json.dumps(READY_PAYLOAD), encoding="utf-8")
+    clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", str(path))
+
+    def read_text(self, *args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+
+    process = StrataServerProcess()
+    process._proc = _FakeChild()
+
+    assert await process.health_ok() is False
+
+
+@pytest.mark.parametrize(
+    "stop",
+    [
+        pytest.param(KeyboardInterrupt(), id="keyboard-interrupt"),
+        pytest.param(SystemExit(1), id="system-exit"),
+        pytest.param(asyncio.CancelledError(), id="cancelled"),
+    ],
+)
+async def test_the_ready_file_probe_lets_base_exceptions_propagate(
+    clean_strata_env, tmp_path, monkeypatch, stop
+):
+    """The probe's boundary is ``Exception``, never ``BaseException``.
+
+    Swallowing these would turn a cancelled task into a "not ready" answer and
+    hide a Ctrl-C: cancellation and shutdown must reach the caller untouched.
+    """
+    path = tmp_path / "strata.ready.json"
+    clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", str(path))
+
+    def read_text(self, *args, **kwargs):
+        raise stop
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+
+    process = StrataServerProcess()
+    process._proc = _FakeChild()
+
+    with pytest.raises(type(stop)):
+        await process.health_ok()
+
+
+async def test_missing_ready_file_is_not_ready_and_uses_no_http(clean_strata_env, tmp_path):
+    """Configured but not written yet means "not started", not "probing elsewhere"."""
+    clean_strata_env.setenv(
+        "CARETAKER_STRATA_READY_FILE", str(tmp_path / "absent" / "ready.json")
+    )
+    probes = _fake_http(clean_strata_env, lambda request: httpx.Response(200))
+
+    process = StrataServerProcess()
+    process._proc = _FakeChild()
+
+    assert await process.health_ok() is False
+    assert probes == []
+
+
+async def test_no_ready_file_configured_probes_models_and_never_health(clean_strata_env):
+    """With no ready file the HTTP probe is the fallback: Strata has no ``/health``."""
+    probes = _fake_http(
+        clean_strata_env,
+        lambda request: httpx.Response(200, json={"object": "list"}, headers=JSON),
+    )
+
+    assert await StrataServerProcess().health_ok() is True
+    assert probes == ["/v1/models"]
+    assert "/health" not in probes
+
+
+@pytest.mark.parametrize("status", [204, 401, 503])
+async def test_non_200_is_not_ready(clean_strata_env, status):
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    _fake_http(clean_strata_env, lambda request: httpx.Response(status))
+
+    assert await StrataServerProcess().health_ok() is False
+
+
+async def test_connection_error_is_not_ready(clean_strata_env):
+    """A refused port is an outage, not an exception leaking into the caller."""
+    clean_strata_env.setenv("CARETAKER_STRATA_URL", "http://127.0.0.1:11460")
+    probes = _fake_http(
+        clean_strata_env,
+        lambda request: (_ for _ in ()).throw(httpx.ConnectError("connection refused")),
+    )
+
+    assert await StrataServerProcess().health_ok() is False
+    assert probes == ["/v1/models"]
+
+
+async def test_a_probe_endpoint_that_cannot_be_resolved_is_not_ready(clean_strata_env):
+    """Resolving the endpoint is inside the probe guard: bad config is a No too."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PORT", "soon")
+    probes = _fake_http(clean_strata_env, lambda request: httpx.Response(200))
+
+    assert await StrataServerProcess().health_ok() is False
+    assert probes == [], "an unusable endpoint must not send a request"
+
+
+async def test_endpoint_derives_from_host_and_port_when_no_url_is_set(clean_strata_env):
+    """The env contract's host/port are what the probe targets by default."""
+    clean_strata_env.setenv("CARETAKER_STRATA_HOST", "192.0.2.10")
+    clean_strata_env.setenv("CARETAKER_STRATA_PORT", "11500")
+    seen: list[str] = []
+
+    def record(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return httpx.Response(200)
+
+    _fake_http(clean_strata_env, record)
+
+    assert await StrataServerProcess().health_ok() is True
+    assert seen == ["http://192.0.2.10:11500/v1/models"]
+
+
+async def test_explicit_url_overrides_the_env_contract(clean_strata_env):
+    """An injected endpoint (``Caretaker.server_url``) stays authoritative."""
+    clean_strata_env.setenv("CARETAKER_STRATA_URL", "http://127.0.0.1:11460")
+    seen: list[str] = []
+
+    def record(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return httpx.Response(200)
+
+    _fake_http(clean_strata_env, record)
+
+    assert await StrataServerProcess().health_ok("http://192.0.2.20:9999") is True
+    assert seen == ["http://192.0.2.20:9999/v1/models"]
+
+
+async def test_a_tracked_child_that_exited_is_never_ready(
+    clean_strata_env, tmp_path
+):
+    """A dead engine can leave a "ready" file behind; the tracked exit wins.
+
+    This is the stale-readiness case: SIGKILL the group and the file still says
+    both states are ready, so the probe must consult the child it owns.
+    """
+    clean_strata_env.setenv(
+        "CARETAKER_STRATA_READY_FILE", _write_ready_file(tmp_path, READY_PAYLOAD)
+    )
+    probes = _fake_http(clean_strata_env, lambda request: httpx.Response(200))
+
+    process = StrataServerProcess()
+    process._proc = _FakeChild(returncode=-signal.SIGKILL)
+
+    assert await process.health_ok() is False
+    assert probes == [], "a departed child is not ready, with or without a probe"
+
+
+async def test_a_tracked_child_that_exited_is_not_ready_on_the_http_path(clean_strata_env):
+    """Same rule without a ready file: a 200 from a stale listener cannot win."""
+    probes = _fake_http(
+        clean_strata_env,
+        lambda request: httpx.Response(200, json={"object": "list"}, headers=JSON),
+    )
+
+    process = StrataServerProcess()
+    process._proc = _FakeChild(returncode=1)
+
+    assert await process.health_ok() is False
+    assert probes == []
+
+
+async def test_a_probe_overtaken_by_a_stop_is_not_ready(clean_strata_env, monkeypatch):
+    """A 200 that arrives after the engine is gone must not report it as ready."""
+    gate = asyncio.Event()
+    transport = _GatedTransport(gate, httpx.Response(200, json={"object": "list"}))
+    monkeypatch.setattr(
+        manager_strata.httpx,
+        "AsyncClient",
+        lambda **kwargs: _REAL_ASYNC_CLIENT(transport=transport, **kwargs),
+    )
+    child = _StubbornChild()
+    _record_signals(monkeypatch, child, release_on={signal.SIGTERM})
+
+    process = StrataServerProcess()
+    process._proc = child
+    probe = asyncio.create_task(process.health_ok())
+    for _ in range(20):
+        await asyncio.sleep(0)
+        if transport.requests:
+            break
+
+    await process.stop()             # completes while the probe is in flight
+    gate.set()
+
+    assert await probe is False, "the response describes an engine that is gone"
+
+
+async def test_a_probe_overtaken_by_a_stop_and_restart_is_not_ready(
+    clean_strata_env, monkeypatch
+):
+    """A buffered 200 from engine A must not report its replacement B as ready.
+
+    The stop() above is caught by the re-check because it leaves nothing tracked
+    and marks the adapter down. This is the harder shape: the probe starts
+    against A, A is stopped, B is started, and only then does A's response
+    arrive. The tracked child (B) is alive and ``_engine_down`` is clear, so the
+    process/down re-check alone cannot tell that the 200 belongs to a generation
+    that is gone.
+    """
+    gate = asyncio.Event()
+    transport = _GatedTransport(gate, httpx.Response(200, json={"object": "list"}))
+    monkeypatch.setattr(
+        manager_strata.httpx,
+        "AsyncClient",
+        lambda **kwargs: _REAL_ASYNC_CLIENT(transport=transport, **kwargs),
+    )
+    old_child = _StubbornChild(pid=4242)
+    _record_signals(monkeypatch, old_child, release_on={signal.SIGTERM})
+
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    replacement = _FakeChild(pid=5252)
+    calls, _ = _capture_spawn(clean_strata_env, replacement)
+
+    process = StrataServerProcess()
+    process._proc = old_child
+    probe = asyncio.create_task(process.health_ok())
+    for _ in range(20):
+        await asyncio.sleep(0)
+        if transport.requests:
+            break
+    assert transport.requests, "the probe must be in flight before the restart"
+
+    await process.stop()             # engine A is gone ...
+    await process.start()            # ... and B is up, still loading
+    assert len(calls) == 1
+    assert process._proc is replacement
+    assert replacement.returncode is None
+
+    gate.set()
+    assert await probe is False, "the buffered 200 came from the stopped engine"
+
+
+async def test_a_probe_overtaken_by_a_child_crash_is_not_ready(
+    clean_strata_env, monkeypatch
+):
+    """A crash needs no start/stop: the generation is unchanged, the exit is not.
+
+    Kept separate from the restart race so the process/exit re-check stays pinned
+    on its own — the generation counter must not be the only guard.
+    """
+    gate = asyncio.Event()
+    transport = _GatedTransport(gate, httpx.Response(200, json={"object": "list"}))
+    monkeypatch.setattr(
+        manager_strata.httpx,
+        "AsyncClient",
+        lambda **kwargs: _REAL_ASYNC_CLIENT(transport=transport, **kwargs),
+    )
+
+    child = _FakeChild()
+    process = StrataServerProcess()
+    process._proc = child
+    probe = asyncio.create_task(process.health_ok())
+    for _ in range(20):
+        await asyncio.sleep(0)
+        if transport.requests:
+            break
+    assert transport.requests
+
+    child.returncode = 1             # the tracked engine died mid-probe
+    gate.set()
+
+    assert await probe is False, "a 200 buffered before the crash is stale"
+
+
+async def test_ready_file_path_that_cannot_be_expanded_is_not_ready(clean_strata_env):
+    """``~missing-user/...`` raises RuntimeError from expanduser; a probe must not."""
+    clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", "~no-such-user-zz/ready.json")
+
+    process = StrataServerProcess()
+    process._proc = _FakeChild()
+
+    assert await process.health_ok() is False
+
+
+async def test_an_unexpandable_ready_file_path_blocks_the_start(clean_strata_env):
+    """The same unresolvable path must fail the strict cleanup, not silently pass."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", "~no-such-user-zz/ready.json")
+    calls, _ = _capture_spawn(clean_strata_env)
+
+    with pytest.raises(StrataConfigError, match="ready file"):
+        await StrataServerProcess().start()
+    assert calls == []
+
+
+async def test_ipv6_host_still_produces_a_valid_probe_url(clean_strata_env):
+    """``::1`` needs brackets: ``http://::1:11460`` is an invalid URL."""
+    clean_strata_env.setenv("CARETAKER_STRATA_HOST", "::1")
+    seen: list[str] = []
+
+    def record(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return httpx.Response(200)
+
+    _fake_http(clean_strata_env, record)
+
+    assert await StrataServerProcess().health_ok() is True
+    assert seen == ["http://[::1]:11460/v1/models"]
+
+
+# --------------------------------------------------------------------- 3. stop
+async def test_stop_drains_then_kills_only_after_the_budget(
+    clean_strata_env, caplog, monkeypatch
+):
+    """A child that ignores SIGTERM gets the full budget before SIGKILL.
+
+    The budget is shortened to 0.2 s here; the assertion is the order and the
+    elapsed time, not the number.
+    """
+    budget = 0.2
+    clean_strata_env.setenv("CARETAKER_STRATA_STOP_TIMEOUT", str(budget))
+    child = _StubbornChild()
+    recorder = _record_signals(monkeypatch, child, release_on={signal.SIGKILL})
+
+    process = StrataServerProcess()
+    process._proc = child
+
+    started = time.monotonic()
+    with caplog.at_level(logging.INFO, logger="caretaker.manager_strata"):
+        await process.stop()
+    elapsed = time.monotonic() - started
+
+    assert [sig for _, sig, _ in recorder.signals] == [signal.SIGTERM, signal.SIGKILL]
+    # The known group id (the child's pid, via start_new_session) is what gets
+    # signalled — never a getpgid() lookup that dies with the leader.
+    assert [pgid for pgid, _, _ in recorder.signals] == [child.pid, child.pid]
+    term_at, kill_at = recorder.signals[0][2], recorder.signals[1][2]
+    assert kill_at - term_at >= budget, "SIGKILL arrived before the drain budget expired"
+    assert elapsed >= budget
+    assert elapsed < budget + 5.0, "stop() did not return promptly after SIGKILL"
+    assert process._proc is None
+    assert "SIGTERM" in caplog.text
+    assert "SIGKILL" in caplog.text
+
+
+async def test_stop_is_clean_when_sigterm_is_honored(clean_strata_env, caplog, monkeypatch):
+    """A cooperating engine (Strata's own drain) is never SIGKILLed."""
+    child = _StubbornChild()
+    recorder = _record_signals(monkeypatch, child, release_on={signal.SIGTERM})
+
+    process = StrataServerProcess()
+    process._proc = child
+
+    with caplog.at_level(logging.INFO, logger="caretaker.manager_strata"):
+        await process.stop()
+
+    assert [sig for _, sig, _ in recorder.signals] == [signal.SIGTERM]
+    assert "SIGKILL" not in caplog.text
+    assert process._proc is None
+
+
+async def test_stop_sweeps_workers_that_outlive_a_cooperating_leader(
+    clean_strata_env, caplog, monkeypatch
+):
+    """A leader that exits on SIGTERM is not an exited engine: sweep its group.
+
+    Reproduced shape: the leader exits promptly while a worker stays in the
+    session/group, so ``proc.wait()`` returns and only the group tells the truth.
+    """
+    clean_strata_env.setenv("CARETAKER_STRATA_STOP_TIMEOUT", "0.3")
+    monkeypatch.setattr(manager_strata, "GROUP_POLL_INTERVAL", 0.01)
+    child = _StubbornChild()
+    recorder = _record_signals(
+        monkeypatch, child, release_on={signal.SIGTERM}, group_alive=True
+    )
+
+    process = StrataServerProcess()
+    process._proc = child
+
+    with caplog.at_level(logging.INFO, logger="caretaker.manager_strata"):
+        await process.stop()
+
+    # Phase 1 SIGNTERM to the leader, then the sweep's SIGTERM and SIGKILL.
+    assert [sig for _, sig, _ in recorder.signals] == [
+        signal.SIGTERM,
+        signal.SIGTERM,
+        signal.SIGKILL,
+    ]
+    assert recorder.probes, "the sweep must check whether the group is gone"
+    assert recorder.group_alive is False
+    assert process._proc is None
+    assert "outlived its leader" in caplog.text
+
+
+async def test_sweep_stops_when_the_remainder_drains_on_sigterm(
+    clean_strata_env, caplog, monkeypatch
+):
+    """Workers that exit on the sweep's SIGTERM are never SIGKILLed."""
+    clean_strata_env.setenv("CARETAKER_STRATA_STOP_TIMEOUT", "1.0")
+    monkeypatch.setattr(manager_strata, "GROUP_POLL_INTERVAL", 0.01)
+    child = _FakeChild(returncode=0)
+    recorder = _record_signals(
+        monkeypatch,
+        child,  # type: ignore[arg-type]
+        release_on=set(),
+        group_alive=True,
+        group_dies_on={signal.SIGTERM},
+    )
+
+    process = StrataServerProcess()
+    process._proc = child
+
+    with caplog.at_level(logging.INFO, logger="caretaker.manager_strata"):
+        await process.stop()
+
+    assert [sig for _, sig, _ in recorder.signals] == [signal.SIGTERM]
+    assert recorder.group_alive is False
+    assert process._proc is None
+    assert "exited on SIGTERM" in caplog.text
+
+
+async def test_sweep_gives_surviving_workers_what_is_left_of_the_budget(
+    clean_strata_env, monkeypatch
+):
+    """A leader that leaves in 100 ms must not shorten its workers' drain.
+
+    Budget 0.6 s, the worker needs 0.25 s: the sweep has to wait that out and
+    must not escalate. A fixed short grace would kill a healthy drain here.
+    """
+    clean_strata_env.setenv("CARETAKER_STRATA_STOP_TIMEOUT", "0.6")
+    monkeypatch.setattr(manager_strata, "GROUP_POLL_INTERVAL", 0.01)
+    child = _StubbornChild()
+    recorder = _record_signals(
+        monkeypatch,
+        child,
+        release_on={signal.SIGTERM},
+        group_alive=True,
+        group_dies_on=set(),            # nothing kills it: it drains on its own
+        group_drains_after=0.25,
+    )
+
+    process = StrataServerProcess()
+    process._proc = child
+
+    started = time.monotonic()
+    await process.stop()
+    elapsed = time.monotonic() - started
+
+    assert [sig for _, sig, _ in recorder.signals] == [signal.SIGTERM, signal.SIGTERM]
+    assert elapsed >= 0.25, "the sweep must wait for the worker to drain"
+    assert process._proc is None
+
+
+async def test_sweep_escalates_only_when_the_shared_budget_is_spent(
+    clean_strata_env, monkeypatch
+):
+    """A worker that never drains is killed at the group deadline, not earlier or later.
+
+    With the old fixed 5 s sweep grace this takes ~5 s; the assertion below
+    fails on anything that does not use the remaining group budget.
+    """
+    budget = 0.3
+    clean_strata_env.setenv("CARETAKER_STRATA_STOP_TIMEOUT", str(budget))
+    monkeypatch.setattr(manager_strata, "GROUP_POLL_INTERVAL", 0.01)
+    child = _StubbornChild()
+    recorder = _record_signals(
+        monkeypatch,
+        child,
+        release_on={signal.SIGTERM},
+        group_alive=True,               # the worker never leaves
+    )
+
+    process = StrataServerProcess()
+    process._proc = child
+
+    started = time.monotonic()
+    await process.stop()
+    elapsed = time.monotonic() - started
+
+    assert [sig for _, sig, _ in recorder.signals] == [
+        signal.SIGTERM,
+        signal.SIGTERM,
+        signal.SIGKILL,
+    ]
+    kill_at = recorder.signals[-1][2]
+    assert kill_at - started >= budget * 0.9, "the sweep escalated before the budget"
+    assert elapsed < budget + 2.0, "the sweep invented a longer grace than the budget"
+    assert recorder.group_alive is False
+
+
+async def test_a_second_start_is_refused_while_the_first_is_alive(
+    clean_strata_env, tmp_path
+):
+    """Overwriting the handle would orphan the group; the start must be refused."""
+    ready = tmp_path / "strata.ready.json"
+    ready.write_text(json.dumps(READY_PAYLOAD), encoding="utf-8")
+    clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", str(ready))
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    calls, _ = _capture_spawn(clean_strata_env)
+
+    process = StrataServerProcess()
+    first = _FakeChild(pid=5100)                 # alive: returncode is None
+    process._proc = first
+
+    with pytest.raises(StrataAlreadyRunningError, match="still tracked"):
+        await process.start()
+
+    assert calls == [], "a refused start must not spawn"
+    assert process._proc is first, "the running handle must survive the refusal"
+    assert ready.exists(), "a refused start must not touch the running engine's files"
+
+
+async def test_a_second_start_is_refused_while_workers_of_an_exited_leader_live(
+    clean_strata_env, monkeypatch
+):
+    """An exited leader is not an exited group: its workers still cannot be overwritten."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    calls, _ = _capture_spawn(clean_strata_env)
+    process = StrataServerProcess()
+    first = _FakeChild(pid=5101, returncode=0)
+    process._proc = first
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: None)   # group still alive
+    monkeypatch.setattr(os, "kill", lambda pid, sig: (_ for _ in ()).throw(ProcessLookupError()))
+
+    with pytest.raises(StrataAlreadyRunningError, match="still tracked"):
+        await process.start()
+
+    assert calls == []
+    assert process._proc is first
+
+
+async def test_a_recycled_group_does_not_block_a_start(clean_strata_env, monkeypatch):
+    """A stranger's group behind our old pid is not "still tracked" of ours."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    calls, spawned = _capture_spawn(clean_strata_env)
+    process = StrataServerProcess()
+    process._proc = _FakeChild(pid=5103, returncode=1)
+
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: None)   # a group exists
+    monkeypatch.setattr(os, "kill", lambda pid, sig: None)      # a live stranger holds the pid
+
+    await process.start()
+
+    assert len(calls) == 1
+    assert process._proc is spawned
+
+
+async def test_a_second_start_is_allowed_once_the_group_is_gone(
+    clean_strata_env, monkeypatch
+):
+    """A crashed leader whose group is empty leaks nothing: a restart may proceed."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    calls, spawned = _capture_spawn(clean_strata_env)
+    process = StrataServerProcess()
+    process._proc = _FakeChild(pid=5102, returncode=1)
+
+    def killpg(pgid: int, sig: int) -> None:
+        raise ProcessLookupError("the group is empty")
+
+    monkeypatch.setattr(os, "killpg", killpg)
+
+    await process.start()
+
+    assert len(calls) == 1
+    assert process._proc is spawned
+
+
+async def test_concurrent_starts_cannot_both_spawn(clean_strata_env, monkeypatch):
+    """Spawn suspends: without a reservation both callers pass the guard and one
+    handle is lost. The fake spawn here yields, which a synchronous one cannot."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    gate = asyncio.Event()
+    calls: list[tuple] = []
+
+    async def yielding_exec(*args, **kwargs):
+        calls.append(args)
+        await gate.wait()
+        return _FakeChild(pid=6000)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", yielding_exec)
+
+    process = StrataServerProcess()
+    first = asyncio.create_task(process.start())
+    for _ in range(20):
+        await asyncio.sleep(0)
+        if calls:
+            break
+
+    with pytest.raises(StrataAlreadyRunningError, match="in progress"):
+        await process.start()
+
+    gate.set()
+    await first
+
+    assert len(calls) == 1, "only one spawn may win the reservation"
+    assert process._proc is not None and process._proc.pid == 6000
+    assert process._launching is False
+
+
+async def test_stop_is_refused_while_a_launch_is_in_flight(clean_strata_env, monkeypatch):
+    """A stop during a suspended spawn would report success before anything runs."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    gate = asyncio.Event()
+    calls: list[tuple] = []
+
+    async def yielding_exec(*args, **kwargs):
+        calls.append(args)
+        await gate.wait()
+        return _FakeChild(pid=6200)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", yielding_exec)
+    process = StrataServerProcess()
+    launch = asyncio.create_task(process.start())
+    for _ in range(20):
+        await asyncio.sleep(0)
+        if calls:
+            break
+
+    with pytest.raises(StrataAlreadyRunningError, match="launch is in progress"):
+        await process.stop()
+
+    gate.set()
+    await launch
+    assert process._proc is not None and process._proc.pid == 6200
+
+
+async def test_a_cancelled_launch_retains_a_child_it_already_spawned(
+    clean_strata_env, monkeypatch
+):
+    """A cancellation must not lose a child that already exists.
+
+    ``create_subprocess_exec`` is shielded: asyncio's own cancellation cleanup
+    SIGKILLs the direct child only, so a supervisor that had already forked
+    workers would leave them in a group no handle can reach. The spawn is
+    awaited to its result, the handle is adopted (the engine stays down — this
+    start never returned), a second start is refused while the group is tracked
+    and ``stop()`` can still sweep it.
+
+    The fake creates its child before the cancellation and returns it only
+    afterwards, so the whole window the shield exists for is exercised; the old
+    fake suspended before creating anything and could not see this.
+    """
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    gate = asyncio.Event()
+    child = _FakeChild(pid=6300)
+    calls: list[tuple] = []
+
+    async def spawning_exec(*args, **kwargs):
+        calls.append(args)             # the child exists from this point on
+        await gate.wait()
+        return child
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawning_exec)
+    recorder = _record_signals(monkeypatch, child, release_on={signal.SIGTERM})
+
+    process = StrataServerProcess()
+    launch = asyncio.create_task(process.start())
+    for _ in range(20):
+        await asyncio.sleep(0)
+        if calls:
+            break
+    assert calls, "the spawn must be in flight before the cancellation"
+
+    launch.cancel()
+    await asyncio.sleep(0)             # deliver the cancellation, not the result
+    launch.cancel()                    # a second cancel must keep the handle too
+    await asyncio.sleep(0)
+    gate.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await launch
+
+    assert process._launching is False, "the reservation is released, not stuck"
+    assert process._proc is child, "a spawned child must never become untracked"
+    assert process._engine_down is True, "a cancelled start vouches for nothing"
+    assert await process.health_ok() is False, "a cancelled launch is never ready"
+    with pytest.raises(StrataAlreadyRunningError, match="still tracked"):
+        await process.start()
+
+    await process.stop()               # the retained handle is what allows this
+    assert process._proc is None
+    assert process._engine_down is True
+    assert [sig for _, sig, _ in recorder.signals] == [signal.SIGTERM]
+
+
+async def test_a_cancelled_launch_without_a_child_stays_startable(
+    clean_strata_env, monkeypatch
+):
+    """When the spawn produced no child there is nothing to adopt, and nothing leaks."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    gate = asyncio.Event()
+    calls: list[tuple] = []
+    child = _FakeChild(pid=6301)
+
+    async def failing_then_ok_exec(*args, **kwargs):
+        calls.append(args)
+        if len(calls) == 1:
+            await gate.wait()
+            raise OSError("exec failed")
+        return child
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", failing_then_ok_exec)
+    process = StrataServerProcess()
+    launch = asyncio.create_task(process.start())
+    for _ in range(20):
+        await asyncio.sleep(0)
+        if calls:
+            break
+    assert calls, "the launch must be suspended in the spawn"
+
+    launch.cancel()
+    await asyncio.sleep(0)
+    gate.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await launch
+
+    assert process._launching is False, "the reservation is released, not stuck"
+    assert process._proc is None, "no child was produced, so no handle is adopted"
+    assert process._engine_down is True
+    assert await process.health_ok() is False, "a cancelled launch is never ready"
+
+    await process.start()              # the next launch is not blocked by this one
+    assert process._proc is child
+    assert process._engine_down is False, "only a landed spawn clears the down state"
+
+
+async def test_the_spawn_settler_does_not_spin_on_a_cancelled_spawn(clean_strata_env):
+    """Loop teardown cancels the spawn task itself; re-awaiting it would spin forever."""
+    async def never_finishes() -> None:
+        await asyncio.sleep(3600)
+
+    spawn = asyncio.create_task(never_finishes())
+    spawn.cancel()
+    await asyncio.sleep(0)
+
+    assert await StrataServerProcess._spawned_handle(spawn) is None
+
+
+async def test_start_is_refused_while_a_stop_is_in_flight(clean_strata_env, monkeypatch):
+    """A start during a drain must not install a handle the sweep would then clear."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    clean_strata_env.setenv("CARETAKER_STRATA_STOP_TIMEOUT", "5")
+    child = _StubbornChild()
+    recorder = _record_signals(monkeypatch, child, release_on=set())
+    calls, _ = _capture_spawn(clean_strata_env)
+
+    process = StrataServerProcess()
+    process._proc = child
+    stopping = asyncio.create_task(process.stop())
+    for _ in range(20):
+        await asyncio.sleep(0)
+        if process._stopping and recorder.signals:
+            break
+
+    with pytest.raises(StrataAlreadyRunningError, match="stop is in progress"):
+        await process.start()
+
+    child.release()                     # let the drain finish
+    await stopping
+
+    assert calls == [], "no spawn may happen while the stop holds the lifecycle"
+    assert process._proc is None
+    assert process._engine_down is True
+
+
+async def test_a_second_stop_is_refused_while_the_first_drains(clean_strata_env, monkeypatch):
+    """One lifecycle operation at a time: a second stop cannot race the first."""
+    clean_strata_env.setenv("CARETAKER_STRATA_STOP_TIMEOUT", "5")
+    child = _StubbornChild()
+    recorder = _record_signals(monkeypatch, child, release_on=set())
+
+    process = StrataServerProcess()
+    process._proc = child
+    first = asyncio.create_task(process.stop())
+    for _ in range(20):
+        await asyncio.sleep(0)
+        if process._stopping and recorder.signals:
+            break
+
+    with pytest.raises(StrataAlreadyRunningError, match="stop is already in progress"):
+        await process.stop()
+
+    child.release()
+    await first
+    assert process._proc is None
+
+
+async def test_a_cancelled_stop_leaves_the_engine_down_and_retryable(
+    clean_strata_env, tmp_path, monkeypatch
+):
+    """A drain that cannot be undone is down, and the handle makes it retryable.
+
+    Cancelling the stop task after SIGTERM must not resurrect readiness: the
+    signal is out and the engine is seconds from gone, whatever its unchanged
+    ready file says. The handle has to survive so a second ``stop()`` can finish
+    the bookkeeping the cancelled one abandoned.
+    """
+    ready = tmp_path / "strata.ready.json"
+    ready.write_text(json.dumps(READY_PAYLOAD), encoding="utf-8")
+    clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", str(ready))
+    clean_strata_env.setenv("CARETAKER_STRATA_STOP_TIMEOUT", "5")
+    child = _StubbornChild()
+    recorder = _record_signals(monkeypatch, child, release_on=set())
+
+    process = StrataServerProcess()
+    process._proc = child
+    assert await process.health_ok() is True, "the engine is ready before the stop"
+
+    stopping = asyncio.create_task(process.stop())
+    for _ in range(20):
+        await asyncio.sleep(0)
+        if process._stopping and recorder.signals:
+            break
+    assert [sig for _, sig, _ in recorder.signals] == [signal.SIGTERM], (
+        "the cancellation must land after SIGTERM, during the drain"
+    )
+
+    stopping.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stopping
+
+    assert process._stopping is False, "finally still releases the lifecycle lock"
+    assert process._proc is child, "the handle must survive so stop() can be retried"
+    assert await process.health_ok() is False, (
+        "the SIGTERM is out and cannot be undone: the engine is down"
+    )
+
+    child.release()                  # the abandoned drain finishes on its own
+    await process.stop()             # the retry completes the bookkeeping
+
+    assert process._proc is None
+    assert process._engine_down is True
+    assert [sig for _, sig, _ in recorder.signals] == [signal.SIGTERM, signal.SIGTERM]
+    probes = _fake_http(clean_strata_env, lambda request: httpx.Response(200))
+    assert await process.health_ok() is False
+    assert probes == []
+    assert not ready.exists(), "the retry removes the ready file it owns"
+
+
+async def test_a_probe_during_the_drain_is_never_ready(
+    clean_strata_env, tmp_path, monkeypatch
+):
+    """A draining engine is not one this adapter can vouch for.
+
+    The tracked child is still alive while ``stop()`` drains, so neither the
+    down state nor the exit check can see it, and the ready file still says both
+    states are ready. A consumer that asks during the drain must not be told
+    "ready" and take its idempotent fast path while the engine is seconds from
+    gone; after the stop it is down, so it stays not-ready.
+    """
+    ready = tmp_path / "strata.ready.json"
+    ready.write_text(json.dumps(READY_PAYLOAD), encoding="utf-8")
+    clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", str(ready))
+    clean_strata_env.setenv("CARETAKER_STRATA_STOP_TIMEOUT", "5")
+    child = _StubbornChild()
+    recorder = _record_signals(monkeypatch, child, release_on=set())
+
+    process = StrataServerProcess()
+    process._proc = child
+    # The mirror: the same file and the same live child are ready with no stop.
+    assert await process.health_ok() is True
+
+    stopping = asyncio.create_task(process.stop())
+    for _ in range(20):
+        await asyncio.sleep(0)
+        if process._stopping and recorder.signals:
+            break
+    assert process._stopping is True, "the drain must be in progress"
+    assert process._proc is not None and process._proc.returncode is None
+
+    assert await process.health_ok() is False, "a shutting-down engine is not ready"
+
+    child.release()                 # let the drain finish
+    await stopping
+
+    assert await process.health_ok() is False, "a stopped engine is not ready either"
+
+
+async def test_a_failed_restart_still_denies_readiness(
+    clean_strata_env, tmp_path, monkeypatch
+):
+    """A dead leader plus a denied cleanup: the restart aborts and readiness stays No.
+
+    Dropping the exited handle before the cleanup would leave a readable "ready"
+    file with no child to contradict it — the adapter would report ready without
+    anything running.
+    """
+    ready = tmp_path / "strata.ready.json"
+    ready.write_text(json.dumps(READY_PAYLOAD), encoding="utf-8")
+    clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", str(ready))
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    calls, _ = _capture_spawn(clean_strata_env)
+    def killpg(pgid: int, sig: int) -> None:
+        raise ProcessLookupError("the group is empty")   # nothing left of the old engine
+
+    monkeypatch.setattr(os, "killpg", killpg)
+    _deny_unlink(monkeypatch)
+
+    process = StrataServerProcess()
+    old = _FakeChild(pid=6100, returncode=0)
+    process._proc = old
+
+    with pytest.raises(StrataConfigError, match="ready file"):
+        await process.start()
+
+    assert calls == []
+    assert process._proc is old, "the exited handle must survive a failed restart"
+    assert await process.health_ok() is False
+
+
+async def test_start_discards_a_previous_instances_ready_file(clean_strata_env, tmp_path):
+    """A stale ready file reports the OLD instance; the replacement must not inherit it."""
+    ready = tmp_path / "strata.ready.json"
+    ready.write_text(json.dumps(READY_PAYLOAD), encoding="utf-8")
+    clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", str(ready))
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    calls, _ = _capture_spawn(clean_strata_env)
+
+    process = StrataServerProcess()
+    await process.start()
+
+    assert not ready.exists(), "the previous instance's readiness must not survive a start"
+    assert len(calls) == 1
+    # the freshly tracked (still loading) child is not ready, with no HTTP guess
+    probes = _fake_http(clean_strata_env, lambda request: httpx.Response(200))
+    assert await process.health_ok() is False
+    assert probes == []
+
+
+async def test_start_refuses_when_stale_readiness_cannot_be_removed(
+    clean_strata_env, tmp_path, monkeypatch
+):
+    """A stale ready file that cannot be removed must block the start, not be inherited."""
+    ready = tmp_path / "strata.ready.json"
+    ready.write_text(json.dumps(READY_PAYLOAD), encoding="utf-8")
+    clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", str(ready))
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    calls, _ = _capture_spawn(clean_strata_env)
+    _deny_unlink(monkeypatch)
+
+    process = StrataServerProcess()
+    with pytest.raises(StrataConfigError, match="ready file"):
+        await process.start()
+
+    assert calls == [], "an engine must not start while stale readiness survives it"
+    # The failed launch must not leave the stale file speaking as its readiness.
+    probes = _fake_http(clean_strata_env, lambda request: httpx.Response(200))
+    assert await process.health_ok() is False
+    assert probes == []
+
+
+async def test_stop_survives_a_denied_cleanup_and_still_denies_readiness(
+    clean_strata_env, tmp_path, monkeypatch
+):
+    """A stop must not fail on cleanup, but the stale file must not resurrect readiness.
+
+    The file stays readable JSON with both states "ready"; clearing ``_proc``
+    without recording the stop would leave the probe reading it as ready.
+    """
+    ready = tmp_path / "strata.ready.json"
+    ready.write_text(json.dumps(READY_PAYLOAD), encoding="utf-8")
+    clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", str(ready))
+    child = _StubbornChild()
+    _record_signals(monkeypatch, child, release_on={signal.SIGTERM})
+    _deny_unlink(monkeypatch)
+
+    process = StrataServerProcess()
+    process._proc = child
+
+    with caplog_at_warning() as records:
+        await process.stop()
+
+    assert process._proc is None
+    assert any("cannot remove ready file" in r.message for r in records)
+    probes = _fake_http(clean_strata_env, lambda request: httpx.Response(200))
+    assert await process.health_ok() is False, "a stopped engine is not ready"
+    assert probes == []
+
+
+async def test_a_restart_clears_the_down_state(clean_strata_env, tmp_path):
+    """Readiness comes back only from a newly started instance and its own file."""
+    ready = tmp_path / "strata.ready.json"
+    clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", str(ready))
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    _capture_spawn(clean_strata_env)
+
+    process = StrataServerProcess()
+    process._engine_down = True
+    await process.start()
+
+    assert process._engine_down is False
+    assert await process.health_ok() is False, "no file yet: still loading"
+    ready.write_text(json.dumps(READY_PAYLOAD), encoding="utf-8")
+    assert await process.health_ok() is True
+
+
+@pytest.mark.parametrize("value", ["0", "nan", "soon"])
+async def test_invalid_stop_budget_blocks_the_start(clean_strata_env, value):
+    """An engine this adapter cannot stop must not be launched in the first place."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    clean_strata_env.setenv("CARETAKER_STRATA_STOP_TIMEOUT", value)
+    calls, _ = _capture_spawn(clean_strata_env)
+
+    with pytest.raises(StrataConfigError, match="CARETAKER_STRATA_STOP_TIMEOUT"):
+        await StrataServerProcess().start()
+    assert calls == []
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "abc"])
+async def test_build_argv_rejects_a_stop_budget_start_would_refuse(clean_strata_env, value):
+    """A dry run must refuse what ``start()`` refuses before it spawns.
+
+    A consumer preflights the launch with ``build_argv()`` before it unloads the
+    host's own engine, so a stop budget ``start()`` rejects must fail here and not
+    after the unload.
+    """
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    clean_strata_env.setenv("CARETAKER_STRATA_STOP_TIMEOUT", value)
+    calls, _ = _capture_spawn(clean_strata_env)
+
+    with pytest.raises(StrataConfigError, match="CARETAKER_STRATA_STOP_TIMEOUT"):
+        StrataServerProcess().build_argv()
+    assert calls == []
+
+
+async def test_build_argv_rejects_an_unresolvable_ready_file(clean_strata_env):
+    """The preflight covers the ready-file path ``start()`` expands to unlink it.
+
+    ``expanduser`` raises for an unknown ``~user``, and ``start()`` hits that
+    while removing the previous instance's ready file — its *first* pre-spawn
+    step, but one that runs after a consumer already unloaded its own engine.
+    A dry run that accepts a launch ``start()`` refuses is not a preflight, so
+    the path must fail here, and neither entry point may spawn.
+    """
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", "~no-such-user-zz/ready.json")
+    calls, _ = _capture_spawn(clean_strata_env)
+
+    with pytest.raises(StrataConfigError, match="ready file"):
+        StrataServerProcess().build_argv()
+    assert calls == [], "a preflight never spawns"
+
+    with pytest.raises(StrataConfigError, match="ready file"):
+        await StrataServerProcess().start()
+    assert calls == [], "the launch path must refuse the same path before spawning"
+
+
+async def test_stop_discards_the_ready_file_it_owns(clean_strata_env, tmp_path, monkeypatch):
+    """After a clean stop the engine is gone, so its ready file must be gone too."""
+    ready = tmp_path / "strata.ready.json"
+    ready.write_text(json.dumps(READY_PAYLOAD), encoding="utf-8")
+    clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", str(ready))
+    child = _StubbornChild()
+    _record_signals(monkeypatch, child, release_on={signal.SIGTERM})
+
+    process = StrataServerProcess()
+    process._proc = child
+    await process.stop()
+
+    assert not ready.exists()
+    probes = _fake_http(clean_strata_env, lambda request: httpx.Response(503))
+    assert await process.health_ok() is False
+    assert probes == []
+
+
+async def test_stop_sweeps_a_group_whose_leader_already_exited(
+    clean_strata_env, caplog, monkeypatch
+):
+    """A crashed leader must not skip shutdown of the workers still holding resources."""
+    clean_strata_env.setenv("CARETAKER_STRATA_STOP_TIMEOUT", "0.3")
+    monkeypatch.setattr(manager_strata, "GROUP_POLL_INTERVAL", 0.01)
+    child = _FakeChild(returncode=1)  # the leader is already gone
+    recorder = _record_signals(
+        monkeypatch, child, release_on=set(), group_alive=True  # type: ignore[arg-type]
+    )
+
+    process = StrataServerProcess()
+    process._proc = child
+
+    with caplog.at_level(logging.INFO, logger="caretaker.manager_strata"):
+        await process.stop()
+
+    assert [sig for _, sig, _ in recorder.signals] == [signal.SIGTERM, signal.SIGKILL]
+    assert process._proc is None
+
+
+@pytest.mark.parametrize(
+    "holds_pid",
+    [
+        pytest.param(lambda pid, sig: None, id="same-uid"),
+        pytest.param(
+            lambda pid, sig: (_ for _ in ()).throw(PermissionError(1, "not permitted")),
+            id="other-uid",
+        ),
+    ],
+)
+async def test_stop_does_not_signal_a_recycled_group(
+    clean_strata_env, monkeypatch, holds_pid
+):
+    """A reaped leader's pid can come back as an unrelated session leader.
+
+    Our group is gone by then; the live group behind the id is a stranger's. The
+    sweep must recognise that — a live process now holds the pid (ours is reaped
+    and a live group keeps its id reserved), which cannot be true of our own
+    leftover workers — and must not SIGTERM/SIGKILL it, while the stop still
+    completes.
+    """
+    child = _FakeChild(pid=4444, returncode=0)   # the leader was reaped
+    clean_strata_env.setenv("CARETAKER_STRATA_STOP_TIMEOUT", "0.3")
+    signals: list[tuple[int, int]] = []
+
+    def killpg(pgid: int, sig: int) -> None:
+        if sig != 0:
+            signals.append((pgid, sig))
+
+    monkeypatch.setattr(os, "killpg", killpg)    # a group with that id exists
+    monkeypatch.setattr(os, "kill", holds_pid)   # a live stranger holds the pid
+
+    process = StrataServerProcess()
+    process._proc = child
+
+    with caplog_at_warning() as records:
+        await process.stop()
+
+    assert signals == [], "a recycled group must never be signalled"
+    assert any("recycled" in r.message for r in records)
+    assert process._proc is None
+    assert process._engine_down is True
+
+
+async def test_a_sweep_stops_waiting_when_the_group_id_is_recycled_mid_drain(
+    clean_strata_env, monkeypatch
+):
+    """The id can be reused while the sweep polls; that must end the wait, not the stranger."""
+    clean_strata_env.setenv("CARETAKER_STRATA_STOP_TIMEOUT", "0.3")
+    monkeypatch.setattr(manager_strata, "GROUP_POLL_INTERVAL", 0.01)
+    child = _FakeChild(returncode=0)
+    recorder = _record_signals(
+        monkeypatch, child, release_on=set(), group_alive=True  # type: ignore[arg-type]
+    )
+    kill_calls: list[int] = []
+
+    def kill(pid: int, sig: int) -> None:
+        kill_calls.append(pid)
+        if len(kill_calls) > 1:
+            return                          # a live process holds the id: recycled
+        raise ProcessLookupError("no such process")
+
+    monkeypatch.setattr(os, "kill", kill)
+
+    process = StrataServerProcess()
+    process._proc = child
+
+    await process.stop()
+
+    assert [sig for _, sig, _ in recorder.signals] == [signal.SIGTERM], (
+        "the sweep must not escalate against a group it no longer owns"
+    )
+    assert process._proc is None
+    assert process._engine_down is True
+
+
+async def test_stop_without_a_started_process_is_a_noop(clean_strata_env, monkeypatch):
+    """Stopping something we never started must not signal anything."""
+
+    def killpg(pgid, sig):  # pragma: no cover - the test fails if this runs
+        raise AssertionError("no signal may be sent without a child")
+
+    monkeypatch.setattr(os, "killpg", killpg)
+    await StrataServerProcess().stop()
+
+
+async def test_default_drain_budget_outlives_stratas_thirty_second_drain(
+    clean_strata_env, monkeypatch
+):
+    """The *effective* unconfigured budget must exceed Strata's 30 s drain."""
+    budgets: list[float | None] = []
+
+    async def recording_wait_for(awaitable, timeout=None):
+        budgets.append(timeout)
+        return await awaitable
+
+    child = _StubbornChild()
+    _record_signals(monkeypatch, child, release_on={signal.SIGTERM})
+    monkeypatch.setattr(asyncio, "wait_for", recording_wait_for)
+
+    process = StrataServerProcess()
+    process._proc = child
+    await process.stop()
+
+    assert budgets == [35.0]
+    assert budgets[0] > 30.0, "the SIGTERM budget must outlive Strata's own drain"
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "soon", "inf", "nan"])
+async def test_invalid_stop_timeout_is_a_typed_error(clean_strata_env, monkeypatch, value):
+    """Bad configuration surfaces as a typed error, not a silent 0 s kill."""
+    clean_strata_env.setenv("CARETAKER_STRATA_STOP_TIMEOUT", value)
+    child = _FakeChild()
+    calls: list[int] = []
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: calls.append(sig))
+
+    process = StrataServerProcess()
+    process._proc = child
+
+    with pytest.raises(StrataConfigError, match="CARETAKER_STRATA_STOP_TIMEOUT"):
+        await process.stop()
+    assert calls == []
+
+
+async def test_signal_group_falls_back_to_the_single_process(clean_strata_env):
+    """Without a usable process group, signal the one process we own — never give up."""
+    child = _StubbornChild()
+
+    def killpg(pgid: int, sig: int) -> None:
+        raise PermissionError("killpg not permitted here")
+
+    clean_strata_env.setattr(os, "killpg", killpg)
+
+    process = StrataServerProcess()
+    process._signal_group(child, signal.SIGTERM)
+    process._signal_group(child, signal.SIGKILL)
+
+    assert child.terminate_calls == 1
+    assert child.kill_calls == 1
+
+
+async def test_signal_group_ignores_an_already_gone_group(clean_strata_env):
+    """A group that already vanished is done, not an error."""
+    child = _FakeChild()
+
+    def killpg(pgid: int, sig: int) -> None:
+        raise ProcessLookupError("gone")
+
+    clean_strata_env.setattr(os, "killpg", killpg)
+    StrataServerProcess._signal_group(child, signal.SIGTERM)
+
+    assert child.terminate_calls == 0
+
+
+async def test_group_alive_treats_an_unanswerable_probe_as_alive(clean_strata_env):
+    """EPERM means "it exists but not mine"; an unanswerable probe must not claim death."""
+    child = _FakeChild()
+
+    def killpg(pgid: int, sig: int) -> None:
+        raise PermissionError("operation not permitted")
+
+    clean_strata_env.setattr(os, "killpg", killpg)
+
+    assert StrataServerProcess._group_alive(child.pid) is True
+
+
+async def test_signal_group_tolerates_a_process_that_already_exited(clean_strata_env):
+    """The single-process fallback may also find nothing left to signal."""
+
+    class _VanishedChild(_FakeChild):
+        def terminate(self) -> None:
+            raise ProcessLookupError("already reaped")
+
+    def killpg(pgid: int, sig: int) -> None:
+        raise PermissionError("killpg not permitted here")
+
+    clean_strata_env.setattr(os, "killpg", killpg)
+    StrataServerProcess._signal_group(_VanishedChild(), signal.SIGTERM)
+
+
+async def test_a_leader_that_survives_sigkill_raises_and_keeps_the_handle(
+    clean_strata_env, monkeypatch
+):
+    """Bounded waiting must not read as termination: it fails loudly, handle intact."""
+    clean_strata_env.setenv("CARETAKER_STRATA_STOP_TIMEOUT", "0.05")
+    monkeypatch.setattr(manager_strata, "SIGKILL_REAP_TIMEOUT", 0.05)
+
+    class _UndyingChild(_FakeChild):
+        async def wait(self) -> None:  # never returns, whatever we send
+            await asyncio.sleep(3600)
+
+    process = StrataServerProcess()
+    child = _UndyingChild()
+    process._proc = child
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: None)
+
+    with pytest.raises(TimeoutError, match="did not exit after SIGKILL"):
+        await asyncio.wait_for(process.stop(), timeout=2.0)
+
+    assert process._proc is child, "a surviving process must stay stoppable"
+    assert process._engine_down is True, "a failed kill is still a shutdown"
+    assert await process.health_ok() is False, "an engine we cannot kill is not ready"
+
+
+async def test_a_group_that_survives_the_sweep_raises_and_keeps_the_handle(
+    clean_strata_env, monkeypatch
+):
+    """The sweep is bounded too, and a group that outlives it is a failure."""
+    clean_strata_env.setenv("CARETAKER_STRATA_STOP_TIMEOUT", "0.2")
+    monkeypatch.setattr(manager_strata, "SIGKILL_REAP_TIMEOUT", 0.05)
+    monkeypatch.setattr(manager_strata, "GROUP_POLL_INTERVAL", 0.01)
+    child = _FakeChild(returncode=0)
+    recorder = _record_signals(
+        monkeypatch,
+        child,  # type: ignore[arg-type]
+        release_on=set(),
+        group_alive=True,
+        group_dies_on=set(),  # nothing ever kills it
+    )
+
+    process = StrataServerProcess()
+    process._proc = child
+
+    with pytest.raises(TimeoutError, match="did not exit after SIGKILL"):
+        await asyncio.wait_for(process.stop(), timeout=2.0)
+
+    assert [sig for _, sig, _ in recorder.signals] == [signal.SIGTERM, signal.SIGKILL]
+    assert process._proc is child
+    assert process._engine_down is True, "a sweep that failed is still a shutdown"
+
+
+# ------------------------------------------------- 4. crash introspection defaults
+async def test_crash_introspection_stays_on_the_abc_defaults(clean_strata_env):
+    """No systemd/journald behind a bare child ⇒ the honest defaults, unclaimed."""
+    process = StrataServerProcess()
+
+    assert await process.restart_count() == 0
+    assert await process.is_failed() is False
+    assert await process.crash_error() == "Unknown error (no crash-log source available)"
+    assert await process.service_exit_code() is None
+    assert await process.service_signal() is None
+
+
+# --------------------------------------- 5. the existing backends are unchanged
+async def test_direct_server_process_stop_keeps_its_own_five_second_budget(monkeypatch):
+    """Adding a longer Strata budget must not leak into ``DirectServerProcess``."""
+    budgets: list[float | None] = []
+    signals: list[int] = []
+
+    async def recording_wait_for(awaitable, timeout=None):
+        budgets.append(timeout)
+        return await awaitable
+
+    child = _FakeChild()
+    monkeypatch.setattr(os, "getpgid", lambda pid: pid)
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: signals.append(sig))
+    monkeypatch.setattr(asyncio, "wait_for", recording_wait_for)
+
+    process = DirectServerProcess(binary="/bin/true")
+    process._proc = child
+    await process.stop()
+
+    assert budgets == [5.0]
+    assert signals == [signal.SIGTERM]
+
+
+async def test_systemd_server_process_stop_still_only_calls_systemctl(monkeypatch):
+    """The systemd path owns no signals and no drain budget of its own."""
+    calls, _ = _capture_spawn(monkeypatch, _FakeChild(returncode=0))
+    signals: list[int] = []
+    monkeypatch.setattr(os, "getpgid", lambda pid: pid)
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: signals.append(sig))
+
+    await SystemdServerProcess(service="llama-server").stop()
+
+    assert list(calls[0][0]) == ["sudo", "systemctl", "stop", "llama-server"]
+    assert signals == []
+
+async def test_ready_file_is_authoritative_over_an_explicit_url(clean_strata_env, tmp_path):
+    """A configured ready file answers first: no probe, whatever url was injected."""
+    payload = {**READY_PAYLOAD, "model_state": "loading"}
+    clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", _write_ready_file(tmp_path, payload))
+    probes = _fake_http(clean_strata_env, lambda request: httpx.Response(200))
+
+    process = StrataServerProcess()
+    process._proc = _FakeChild()
+
+    assert await process.health_ok("http://192.0.2.20:9999") is False
+    assert probes == []
