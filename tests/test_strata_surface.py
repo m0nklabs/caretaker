@@ -158,12 +158,35 @@ class _BareEngine:
         self._health = [False]
 
 
-class _FakeManager:
-    """Stand-in for ``Caretaker``: the surface only needs ``unload()``."""
+# One strata-capable model, so a body-less ensure resolves without a fixture per
+# test. Resolution itself is ``tests/test_strata_model_targets.py``'s lane; this
+# file pins the lifecycle, where "which model" must simply not be an obstacle.
+_CATALOG: dict = {
+    "qwen4-35b-a3b": {
+        "kind": "strata",
+        "engine": "strata",
+        "strata": {
+            "model": "Qwen4-35B-A3B-UD-Q4_K_XL",
+            "data_dir": "/srv/strata/qwen4",
+            "gpu": [0],
+            "layer_split": 1.0,
+        },
+    }
+}
 
-    def __init__(self, error: BaseException | None = None, events: list[str] | None = None) -> None:
+
+class _FakeManager:
+    """Stand-in for ``Caretaker``: ``unload()`` plus the model catalog to resolve."""
+
+    def __init__(
+        self,
+        error: BaseException | None = None,
+        events: list[str] | None = None,
+        models: dict | None = None,
+    ) -> None:
         self.error = error
         self.events = events if events is not None else []
+        self.models = _CATALOG if models is None else models
         self.unloads = 0
 
     async def unload(self) -> None:
@@ -177,7 +200,7 @@ class _FakeManager:
 
 
 @pytest.fixture(autouse=True)
-def _surface_reset(monkeypatch):
+def _surface_reset(monkeypatch, tmp_path):
     """A clean surface per test: no timer, no process double, no watcher task.
 
     The lifecycle lock is replaced too: an asyncio primitive binds to the first
@@ -189,12 +212,17 @@ def _surface_reset(monkeypatch):
     monkeypatch.setattr(strata, "_last_use_monotonic", None)
     monkeypatch.setattr(strata, "_watcher_task", None)
     monkeypatch.setattr(strata, "_process", None)
+    monkeypatch.setattr(strata, "_process_profile", None, raising=False)
+    monkeypatch.setattr(strata, "_resolved_target", None, raising=False)
     monkeypatch.setattr(strata, "_owns_engine", False, raising=False)
     monkeypatch.setattr(strata, "_lifecycle_lock", asyncio.Lock())
     monkeypatch.setattr(strata, "READY_POLL_SECONDS", 0.001)
     monkeypatch.delenv("CARETAKER_STRATA_IDLE_SECONDS", raising=False)
     monkeypatch.delenv("CARETAKER_STRATA_WAKE_TIMEOUT", raising=False)
     monkeypatch.delenv("CARETAKER_STRATA_PROFILE", raising=False)
+    # A start generates its profile into the state dir. Point that at the test's
+    # own directory so a suite run never writes into the operator's home.
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     yield
 
 
@@ -202,7 +230,7 @@ def _surface_reset(monkeypatch):
 def engine(monkeypatch) -> _FakeEngine:
     """Inject the process double the surface drives."""
     fake = _FakeEngine()
-    monkeypatch.setattr(strata, "_process_factory", lambda: fake)
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake)
     return fake
 
 
@@ -245,7 +273,7 @@ async def test_ensure_unloads_llama_before_starting_strata(monkeypatch):
     order: list[str] = []
     fake_engine = _FakeEngine(health=(False, True), events=order)
     fake_manager = _FakeManager(events=order)
-    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
     monkeypatch.setattr(strata, "_manager_getter", lambda: fake_manager)
 
     result = await strata.ensure_strata()
@@ -267,7 +295,7 @@ async def test_exclusivity_has_no_env_flag_to_turn_it_off(monkeypatch):
     """
     fake_engine = _FakeEngine(health=(False, True))
     fake_manager = _FakeManager()
-    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
     monkeypatch.setattr(strata, "_manager_getter", lambda: fake_manager)
     monkeypatch.setenv("CARETAKER_TTS_STOP_LLAMA", "0")
     monkeypatch.setenv("CARETAKER_STRATA_STOP_LLAMA", "0")
@@ -282,7 +310,7 @@ async def test_ensure_refuses_to_start_when_the_unload_fails(monkeypatch):
     """A half-stopped llama-server is worse than a refused start."""
     fake_engine = _FakeEngine(health=(False, True))
     fake_manager = _FakeManager(error=RuntimeError("lifecycle lock held"))
-    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
     monkeypatch.setattr(strata, "_manager_getter", lambda: fake_manager)
 
     with pytest.raises(StrataLifecycleError) as info:
@@ -297,7 +325,7 @@ async def test_ensure_refuses_to_start_when_the_unload_fails(monkeypatch):
 async def test_ensure_refuses_to_start_without_a_manager_accessor(monkeypatch):
     """No accessor means no proof that llama-server is gone, so no start."""
     fake_engine = _FakeEngine(health=(False, True))
-    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
     monkeypatch.setattr(strata, "_manager_getter", None)
 
     with pytest.raises(StrataLifecycleError) as info:
@@ -313,7 +341,7 @@ async def test_ensure_refuses_to_start_without_a_manager_accessor(monkeypatch):
 async def test_ensure_returns_only_after_the_probe_is_ready(monkeypatch):
     """Not-ready probes are polled until the adapter says ready, then reported."""
     fake_engine = _FakeEngine(health=(False, False, False, True))
-    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
     monkeypatch.setattr(strata, "_manager_getter", lambda: _FakeManager())
 
     result = await strata.ensure_strata()
@@ -329,7 +357,7 @@ async def test_ensure_takes_a_ready_engine_as_is(monkeypatch):
     order: list[str] = []
     fake_engine = _FakeEngine(health=(True,), events=order)
     fake_manager = _FakeManager(events=order)
-    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
     monkeypatch.setattr(strata, "_manager_getter", lambda: fake_manager)
 
     result = await strata.ensure_strata()
@@ -345,7 +373,7 @@ async def test_ensure_takes_a_ready_engine_as_is(monkeypatch):
 async def test_ensure_wake_timeout_stops_the_engine_and_raises(monkeypatch):
     """An engine that never gets ready must not be left holding VRAM."""
     fake_engine = _FakeEngine(health=(False,))
-    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
     monkeypatch.setattr(strata, "_manager_getter", lambda: _FakeManager())
     monkeypatch.setenv("CARETAKER_STRATA_WAKE_TIMEOUT", "0.05")
 
@@ -362,7 +390,7 @@ async def test_ensure_wake_timeout_stops_the_engine_and_raises(monkeypatch):
 async def test_ensure_timeout_reports_a_stop_that_failed(monkeypatch):
     """"We tried to stop it" is not "it is gone": the error says which."""
     fake_engine = _FakeEngine(health=(False,), stop_error=RuntimeError("group survived"))
-    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
     monkeypatch.setattr(strata, "_manager_getter", lambda: _FakeManager())
     monkeypatch.setenv("CARETAKER_STRATA_WAKE_TIMEOUT", "0.02")
 
@@ -383,7 +411,7 @@ async def test_cancelled_ensure_stops_the_engine_it_started(monkeypatch):
     """
     gate = asyncio.Event()
     fake_engine = _FakeEngine(health=(False, True), health_gate=gate, health_gate_from=2)
-    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
     monkeypatch.setattr(strata, "_manager_getter", lambda: _FakeManager())
 
     task = asyncio.create_task(strata.ensure_strata())
@@ -408,7 +436,7 @@ async def test_cancelled_ensure_drains_an_engine_it_had_already_spawned(monkeypa
     """
     gate = asyncio.Event()
     fake_engine = _FakeEngine(health=(False, True), start_gate=gate)
-    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
     monkeypatch.setattr(strata, "_manager_getter", lambda: _FakeManager())
 
     task = asyncio.create_task(strata.ensure_strata())
@@ -433,7 +461,7 @@ async def test_cancelled_ensure_reports_a_stop_it_could_not_finish(monkeypatch, 
         health_gate_from=2,
         stop_error=RuntimeError("group survived"),
     )
-    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
     monkeypatch.setattr(strata, "_manager_getter", lambda: _FakeManager())
 
     with caplog.at_level("ERROR", logger="caretaker.strata"):
@@ -457,7 +485,7 @@ async def test_cancellation_during_the_timeout_drain_still_stops_the_engine(monk
     """
     gate = asyncio.Event()
     fake_engine = _FakeEngine(health=(False,), stop_gate=gate)
-    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
     monkeypatch.setattr(strata, "_manager_getter", lambda: _FakeManager())
     monkeypatch.setenv("CARETAKER_STRATA_WAKE_TIMEOUT", "0.02")
 
@@ -477,7 +505,7 @@ async def test_cancellation_during_the_timeout_drain_still_stops_the_engine(monk
 async def test_ensure_wake_timeout_bounds_a_slow_probe(monkeypatch):
     """A probe that outlives the budget cannot turn into a late success."""
     fake_engine = _FakeEngine(health=(False, True), health_delay=0.3, health_delay_after=1)
-    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
     monkeypatch.setattr(strata, "_manager_getter", lambda: _FakeManager())
     monkeypatch.setenv("CARETAKER_STRATA_WAKE_TIMEOUT", "0.05")
 
@@ -495,7 +523,7 @@ async def test_ensure_serializes_two_concurrent_cold_starts(monkeypatch):
     """Two ensures on a down engine start exactly one process."""
     gate = asyncio.Event()
     fake_engine = _FakeEngine(health=(False, True), start_gate=gate)
-    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
     monkeypatch.setattr(strata, "_manager_getter", lambda: _FakeManager())
 
     first = asyncio.create_task(strata.ensure_strata())
@@ -517,7 +545,7 @@ async def test_ensure_maps_an_adapter_config_error(monkeypatch):
     fake_engine = _FakeEngine(
         health=(False,), start_error=StrataConfigError("CARETAKER_STRATA_PROFILE is required")
     )
-    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
     monkeypatch.setattr(strata, "_manager_getter", lambda: _FakeManager())
 
     with pytest.raises(StrataLifecycleError) as info:
@@ -534,7 +562,7 @@ async def test_ensure_maps_a_start_conflict(monkeypatch):
         health=(False,),
         start_error=StrataAlreadyRunningError("strata: pid 99 is still tracked"),
     )
-    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
     monkeypatch.setattr(strata, "_manager_getter", lambda: _FakeManager())
 
     with pytest.raises(StrataLifecycleError) as info:
@@ -548,7 +576,7 @@ async def test_ensure_maps_a_spawn_failure(monkeypatch):
     fake_engine = _FakeEngine(
         health=(False,), start_error=FileNotFoundError("no such binary")
     )
-    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
     monkeypatch.setattr(strata, "_manager_getter", lambda: _FakeManager())
 
     with pytest.raises(StrataLifecycleError) as info:
@@ -564,7 +592,7 @@ async def test_ensure_preflight_config_error_keeps_llama_running(monkeypatch):
         health=(False,), build_argv_error=StrataConfigError("CARETAKER_STRATA_PORT must be 1-65535")
     )
     fake_manager = _FakeManager()
-    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
     monkeypatch.setattr(strata, "_manager_getter", lambda: fake_manager)
 
     with pytest.raises(StrataLifecycleError) as info:
@@ -616,7 +644,7 @@ async def test_ensure_rejects_an_unknown_engine_before_unloading_llama(monkeypat
 async def test_ensure_accepts_a_double_without_build_argv(monkeypatch):
     """The pre-flight is optional: a process object without it still starts."""
     fake_engine = _BareEngine(health=(False, True))
-    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
     monkeypatch.setattr(strata, "_manager_getter", lambda: _FakeManager())
 
     result = await strata.ensure_strata()
@@ -631,7 +659,7 @@ async def test_ensure_accepts_a_double_without_build_argv(monkeypatch):
 async def test_release_stops_the_engine_and_status_reports_down(monkeypatch):
     """Release drains the engine; both the reply and a fresh probe say down."""
     fake_engine = _FakeEngine(health=(True,))
-    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
     monkeypatch.setattr(strata, "_manager_getter", lambda: _FakeManager())
     await strata.ensure_strata()
     assert (await strata.status_strata())["up"] is True
@@ -647,7 +675,7 @@ async def test_release_stops_the_engine_and_status_reports_down(monkeypatch):
 async def test_release_is_idempotent_when_the_engine_is_down(monkeypatch):
     """A release on a stopped engine is a clean no-op, not an error."""
     fake_engine = _FakeEngine(health=(False,))
-    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
 
     result = await strata.release_strata()
 
@@ -663,7 +691,7 @@ async def test_release_reports_an_adopted_engine_as_a_failed_stop(monkeypatch):
     release that freed nothing and the watcher repeats it forever.
     """
     fake_engine = _FakeEngine(health=(True,), stop_is_noop=True)
-    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
 
     with pytest.raises(StrataLifecycleError) as info:
         await strata.release_strata()
@@ -726,7 +754,7 @@ async def test_idle_release_stops_an_engine_that_is_still_idle(monkeypatch):
 async def test_release_maps_a_failed_stop(monkeypatch):
     """A stop that cannot complete is a typed failure, never a silent 200."""
     fake_engine = _FakeEngine(health=(True,), stop_error=RuntimeError("group survived"))
-    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
 
     with pytest.raises(StrataLifecycleError) as info:
         await strata.release_strata()
@@ -740,7 +768,7 @@ async def test_release_maps_an_unusable_stop_budget(monkeypatch):
     fake_engine = _FakeEngine(
         health=(True,), stop_error=StrataConfigError("CARETAKER_STRATA_STOP_TIMEOUT must be finite")
     )
-    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
 
     with pytest.raises(StrataLifecycleError) as info:
         await strata.release_strata()
@@ -751,7 +779,7 @@ async def test_release_maps_an_unusable_stop_budget(monkeypatch):
 async def test_status_reports_the_documented_shape(monkeypatch):
     """Status carries readiness, pid, configuration and the idle bookkeeping."""
     fake_engine = _FakeEngine(health=(True,), pid=4242)
-    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
     monkeypatch.setenv("CARETAKER_STRATA_PROFILE", "/home/flip/strata/config.json")
     monkeypatch.setattr(strata, "_last_use_monotonic", time.monotonic() - 5)
 
@@ -770,7 +798,7 @@ async def test_status_reports_the_documented_shape(monkeypatch):
 async def test_status_reports_an_unusable_idle_budget_instead_of_failing(monkeypatch):
     """The status route must not 503 on the very knob it exists to diagnose."""
     fake_engine = _FakeEngine(health=(True,))
-    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
     monkeypatch.setenv("CARETAKER_STRATA_IDLE_SECONDS", "soon")
 
     status = await strata.status_strata()
@@ -783,7 +811,7 @@ async def test_status_reports_an_unusable_idle_budget_instead_of_failing(monkeyp
 async def test_status_reports_no_pid_when_the_double_offers_none(monkeypatch):
     """``pid`` is reported only when the process object exposes one."""
     fake_engine = _FakeEngine(health=(True,), pid=None)
-    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
 
     assert (await strata.status_strata())["pid"] is None
 
@@ -826,7 +854,7 @@ def test_watch_interval_follows_the_budget():
 async def test_watcher_releases_an_idle_engine(monkeypatch):
     """An idle engine is stopped by the watcher (no Strata setting does this)."""
     fake_engine = _FakeEngine(health=(True,))
-    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
     monkeypatch.setattr(strata, "_process", fake_engine)
     monkeypatch.setattr(strata, "_last_use_monotonic", time.monotonic() - 5)
     monkeypatch.setenv("CARETAKER_STRATA_IDLE_SECONDS", "0.2")
@@ -840,7 +868,7 @@ async def test_watcher_releases_an_idle_engine(monkeypatch):
 async def test_watcher_does_nothing_when_idle_is_disabled(monkeypatch):
     """``CARETAKER_STRATA_IDLE_SECONDS=0`` means the engine stays up."""
     fake_engine = _FakeEngine(health=(True,))
-    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
     monkeypatch.setattr(strata, "_process", fake_engine)
     monkeypatch.setattr(strata, "_last_use_monotonic", time.monotonic() - 5)
     monkeypatch.setenv("CARETAKER_STRATA_IDLE_SECONDS", "0")
@@ -859,7 +887,7 @@ async def test_watcher_releases_a_dead_leader_with_surviving_workers(monkeypatch
     surviving group — gating the release on readiness would leak that VRAM.
     """
     fake_engine = _FakeEngine(health=(False,))
-    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
     monkeypatch.setattr(strata, "_process", fake_engine)
     monkeypatch.setattr(strata, "_last_use_monotonic", time.monotonic() - 5)
     monkeypatch.setenv("CARETAKER_STRATA_IDLE_SECONDS", "0.2")
@@ -872,7 +900,7 @@ async def test_watcher_releases_a_dead_leader_with_surviving_workers(monkeypatch
 async def test_a_successful_release_disarms_the_idle_timer(monkeypatch):
     """After the engine is gone there is no idle session left to expire."""
     fake_engine = _FakeEngine(health=(True,))
-    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
     monkeypatch.setattr(strata, "_last_use_monotonic", time.monotonic() - 5)
 
     await strata.release_strata()
@@ -975,7 +1003,7 @@ async def test_shutdown_releases_the_engine_this_caretaker_started(monkeypatch):
     clean restart from losing ownership of an engine this caretaker spawned.
     """
     fake_engine = _FakeEngine(health=(False, True))
-    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
     monkeypatch.setattr(strata, "_manager_getter", lambda: _FakeManager())
 
     await strata.ensure_strata()
@@ -1001,7 +1029,7 @@ async def test_shutdown_without_an_engine_is_a_no_op(monkeypatch):
 async def test_shutdown_leaves_an_adopted_engine_alone(monkeypatch):
     """Adoption stays correct for a stranger's engine: draining it is not ours."""
     fake_engine = _FakeEngine(health=(True,))
-    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
     monkeypatch.setattr(strata, "_manager_getter", lambda: _FakeManager())
 
     result = await strata.ensure_strata()
@@ -1017,7 +1045,7 @@ async def test_shutdown_drain_failure_does_not_break_the_shutdown(monkeypatch, c
     fake_engine = _FakeEngine(
         health=(False, True), stop_error=RuntimeError("group survived")
     )
-    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
     monkeypatch.setattr(strata, "_manager_getter", lambda: _FakeManager())
     await strata.ensure_strata()
 
@@ -1031,7 +1059,7 @@ async def test_shutdown_drain_failure_does_not_break_the_shutdown(monkeypatch, c
 async def test_shutdown_survives_an_unexpected_drain_error(monkeypatch, caplog):
     """An error outside the typed lifecycle contract is swallowed as well."""
     fake_engine = _FakeEngine(health=(False, True))
-    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
     monkeypatch.setattr(strata, "_manager_getter", lambda: _FakeManager())
     await strata.ensure_strata()
 
@@ -1048,7 +1076,7 @@ async def test_shutdown_survives_an_unexpected_drain_error(monkeypatch, caplog):
 async def test_shutdown_drain_is_bounded(monkeypatch, caplog):
     """A stop that never returns cannot hold the shutdown open."""
     fake_engine = _FakeEngine(health=(False, True))
-    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
     monkeypatch.setattr(strata, "_manager_getter", lambda: _FakeManager())
     await strata.ensure_strata()
     fake_engine.stop_gate = asyncio.Event()  # the drain now hangs
@@ -1140,3 +1168,101 @@ def test_route_requires_a_configured_key(method, path, engine, api, monkeypatch)
     monkeypatch.delenv("CARETAKER_KEY")
     resp = _client().request(method, path, headers=AUTH)
     assert resp.status_code == 503, resp.text
+
+
+# ------------------------------------------------- manager accessor failures
+
+
+def _raising(error: BaseException):
+    """An accessor that fails the way a broken caretaker singleton does."""
+
+    def _raise():
+        raise error
+
+    return _raise
+
+
+async def test_ensure_maps_a_raising_manager_accessor(monkeypatch):
+    """A manager accessor that raises is a typed refusal, never a leaked 500.
+
+    Resolution runs first, so the failure surfaces while the catalog is read; the
+    accessor is the one place that failure becomes a lifecycle error.
+    """
+    fake_engine = _FakeEngine(health=(False, True))
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
+    monkeypatch.setattr(
+        strata, "_manager_getter", _raising(RuntimeError("models config is unreadable"))
+    )
+
+    with pytest.raises(StrataLifecycleError) as info:
+        await strata.ensure_strata()
+
+    assert info.value.code == strata.CODE_MANAGER_UNAVAILABLE
+    assert "models config is unreadable" in str(info.value)
+    assert fake_engine.starts == 0
+
+
+async def test_ensure_maps_a_raising_manager_accessor_under_the_env_override(monkeypatch):
+    """The override skips the catalog, so the accessor is next reached by the unload.
+
+    Before the fix, ``_unload_llama()`` resolved ``_manager()`` outside its
+    exception handler, so this leaked as an HTTP 500 instead of a typed body.
+    """
+    fake_engine = _FakeEngine(health=(False, True))
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
+    monkeypatch.setattr(
+        strata, "_manager_getter", _raising(RuntimeError("manager init failed"))
+    )
+    monkeypatch.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+
+    with pytest.raises(StrataLifecycleError) as info:
+        await strata.ensure_strata()
+
+    assert info.value.code == strata.CODE_MANAGER_UNAVAILABLE
+    assert "manager init failed" in str(info.value)
+    assert fake_engine.starts == 0
+
+
+def test_route_ensure_maps_a_raising_manager_accessor_to_503(api, monkeypatch):
+    """The route reports the typed code at the top level, not a FastAPI 500."""
+    monkeypatch.setattr(
+        strata, "_manager_getter", _raising(RuntimeError("manager init failed"))
+    )
+
+    resp = _client().post("/strata/ensure", headers=AUTH)
+
+    assert resp.status_code == 503, resp.text
+    body = resp.json()
+    assert body["error"] == strata.CODE_MANAGER_UNAVAILABLE
+    assert "manager init failed" in body["message"]
+    assert "detail" not in body
+
+
+async def test_status_stays_answerable_with_a_raising_manager_accessor(monkeypatch):
+    """The diagnostic route must not 500 on the failure it should help diagnose."""
+    fake_engine = _FakeEngine(health=(True,))
+    monkeypatch.setattr(strata, "_process", fake_engine)
+    monkeypatch.setattr(
+        strata, "_manager_getter", _raising(RuntimeError("manager init failed"))
+    )
+
+    status = await strata.status_strata()
+
+    assert status["up"] is True
+    assert status["model"] is None
+    assert status["candidates"] == []
+    assert status["configured"] is False
+
+
+async def test_a_typed_error_from_the_manager_accessor_passes_through(monkeypatch):
+    """Preserve existing lifecycle errors: a typed one is not re-wrapped."""
+    original = StrataLifecycleError("engine busy", code=strata.CODE_START_CONFLICT)
+    fake_engine = _FakeEngine(health=(False, True))
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
+    monkeypatch.setattr(strata, "_manager_getter", _raising(original))
+
+    with pytest.raises(StrataLifecycleError) as info:
+        await strata.ensure_strata()
+
+    assert info.value is original
+    assert fake_engine.starts == 0
