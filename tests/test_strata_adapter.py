@@ -2268,6 +2268,7 @@ async def test_an_exit_without_output_is_reported_without_a_detail(clean_strata_
 
     process = StrataServerProcess()
     await process.start()
+    await _drain_capture(process)      # its streams are at EOF: it truly said nothing
 
     with caplog_at_warning() as records:
         assert await process.health_ok() is False
@@ -2293,6 +2294,78 @@ async def test_a_line_longer_than_the_cap_is_kept_but_bounded(clean_strata_env):
     assert len(process.last_output_detail()) == manager_strata.OUTPUT_DETAIL_CHARS, (
         "the consumer-facing form has its own character budget"
     )
+
+
+async def test_a_terminated_line_longer_than_the_cap_is_bounded_too(clean_strata_env):
+    """The cap must hold for complete lines, not only for the unfinished remainder.
+
+    A newline-terminated 60 KiB line reaches the recorder whole; without a cap on
+    every line, a "fixed length" buffer of 40 entries would hold megabytes.
+    """
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    cap = manager_strata.OUTPUT_LINE_LIMIT
+    child = _ScriptedChild(stdout="y" * (cap * 15) + "\n")     # newline-terminated
+    _capture_spawn(clean_strata_env, child)
+
+    process = StrataServerProcess()
+    await process.start()
+    await _drain_capture(process)
+
+    assert process.last_output_tail() == ["y" * cap], "the newest bytes, capped"
+
+
+async def test_the_detail_budget_keeps_the_newest_output(clean_strata_env):
+    """A long progress line must not push the refusal out of the message budget."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    progress = "download progress " + "=" * 1200
+    refusal = "[strata] the installed engine component is too old"
+    _capture_spawn(clean_strata_env, _ScriptedChild(stdout=f"{progress}\n{refusal}\n"))
+
+    process = StrataServerProcess()
+    await process.start()
+    await _drain_capture(process)
+
+    detail = process.last_output_detail()
+    assert len(detail) <= manager_strata.OUTPUT_DETAIL_CHARS
+    assert detail.endswith(refusal), "the reason is the newest output, so it survives"
+    assert "download progress" not in detail, "the budget was spent from the end"
+
+
+async def test_an_exit_is_reported_after_its_output_arrives_not_before(
+    clean_strata_env,
+):
+    """A probe can land between the exit and the readers' last line.
+
+    Reporting then would quote nothing and mark the generation reported, so the
+    refusal would never reach the log — the defect this capture exists to fix.
+    """
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    refusal = "[strata] Qwen4-35B-A3B needs a newer engine than the one installed."
+    stream = asyncio.StreamReader()          # no data and no EOF yet
+    child = _ScriptedChild(stdout=stream, stderr=None, returncode=0)
+    _capture_spawn(clean_strata_env, child)
+
+    process = StrataServerProcess()
+    await process.start()
+    await asyncio.sleep(0)
+    assert any(not task.done() for task in process._readers), "the reader is waiting"
+
+    with caplog_at_warning() as early:
+        assert await process.health_ok() is False
+    assert not [r for r in early if "before it was ready" in r.getMessage()], (
+        "there is nothing to quote yet, so nothing may be reported yet"
+    )
+
+    stream.feed_data(f"{refusal}\n".encode())
+    stream.feed_eof()
+    await _drain_capture(process)
+
+    with caplog_at_warning() as late:
+        assert await process.health_ok() is False
+
+    reported = [r for r in late if "before it was ready" in r.getMessage()]
+    assert len(reported) == 1, "the reason is reported once, with the reason"
+    assert refusal in reported[0].getMessage()
 
 
 async def test_a_reader_error_is_logged_and_never_breaks_the_lifecycle(clean_strata_env):

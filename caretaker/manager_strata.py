@@ -470,9 +470,13 @@ class StrataServerProcess(ServerProcess):
         ``OUTPUT_DETAIL_LINES`` non-empty lines, hard-capped at
         ``OUTPUT_DETAIL_CHARS``, so the operator reads the engine's own reason
         instead of a timeout with no cause. Empty when there is none.
+
+        The character budget is applied from the **end**: when a long progress line
+        and the refusal that follows it do not both fit, the refusal is what
+        survives — the newest output is the reason, the older line is context.
         """
         return " | ".join(self.last_output_tail(limit=OUTPUT_DETAIL_LINES))[
-            :OUTPUT_DETAIL_CHARS
+            -OUTPUT_DETAIL_CHARS:
         ]
 
     async def start(self) -> None:
@@ -625,8 +629,15 @@ class StrataServerProcess(ServerProcess):
             )
 
     def _record_line(self, name: str, raw: bytes) -> None:
-        """Keep one non-empty line; blank lines carry no diagnostic value."""
-        text = raw.decode("utf-8", errors="replace").strip()
+        """Keep one non-empty line, capped at ``OUTPUT_LINE_LIMIT`` bytes.
+
+        The cap applies to every line, not only to the unfinished remainder the
+        reader accumulates: a *newline-terminated* 60 KiB line arrives here whole,
+        and 40 of those per stream would make the "fixed length" buffer a lie.
+        The newest bytes are kept, because that is where a reason written at the
+        end of a long line lands.
+        """
+        text = raw[-OUTPUT_LINE_LIMIT:].decode("utf-8", errors="replace").strip()
         if not text:
             return
         self._tail_sequence += 1
@@ -667,6 +678,12 @@ class StrataServerProcess(ServerProcess):
         that was actually refused, and the exit code can be 0. The child's own last
         lines are the only evidence; this puts them in the log once per generation
         instead of once per probe.
+
+        A probe can land between "the child exited" and "its readers drained its
+        last line". Reporting then would quote *nothing* and still mark the
+        generation reported, so the refusal would never reach the log — the exact
+        defect this capture exists to fix. While a reader is still pending and
+        there is nothing to quote yet, this waits for a later probe instead.
         """
         proc = self._proc
         if proc is None or proc.returncode is None:
@@ -674,8 +691,10 @@ class StrataServerProcess(ServerProcess):
         marker = (self._generation, proc.pid)
         if self._reported_exit == marker:
             return
-        self._reported_exit = marker
         detail = self.last_output_detail()
+        if not detail and any(not task.done() for task in self._readers):
+            return                     # the reason may still be in the pipe
+        self._reported_exit = marker
         logger.warning(
             "strata: pid %s exited with code %s before it was ready%s",
             proc.pid,
