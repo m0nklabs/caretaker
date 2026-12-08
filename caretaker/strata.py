@@ -363,6 +363,21 @@ async def _stop_unready_start(proc) -> BaseException | None:
     return drain.result()
 
 
+async def _drain_cancelled_start(proc) -> None:
+    """Stop a cancelled start before its cancellation propagates.
+
+    A start cancelled while it waits for readiness — or while the adapter is still
+    spawning — would leave a live engine behind with no idle timer armed (the
+    watcher only releases what an ensure marked as used). The drain is protected
+    (see ``_stop_unready_start``), so a second cancellation cannot skip it; a
+    stop that could not finish is reported, never swallowed: "we tried" is not
+    "it is gone".
+    """
+    stop_error = await _stop_unready_start(proc)
+    if stop_error is not None:
+        logger.error("strata: the cancelled start could not be stopped: %r", stop_error)
+
+
 async def ensure_strata() -> dict:
     """Start the Strata engine on demand and refresh the idle timer.
 
@@ -408,6 +423,14 @@ async def _ensure_locked() -> dict:
         raise StrataLifecycleError(str(exc), code=CODE_START_CONFLICT) from exc
     except OSError as exc:
         raise StrataLifecycleError(f"spawn failed: {exc}", code=CODE_START_FAILED) from exc
+    except asyncio.CancelledError:
+        # The adapter adopts a child it already spawned, keeps that handle, leaves
+        # the engine down and re-raises. That is the same live-group-no-timer state
+        # the readiness cancellation drains, so it is drained here too; marked as
+        # owned first, so a drain that cannot finish is retried at shutdown.
+        _owns_engine = True
+        await _drain_cancelled_start(proc)
+        raise
     # The spawn landed, so this caretaker now holds a handle: the engine is ours
     # to stop, and the shutdown hook has to know that before it discards anything.
     _owns_engine = True
@@ -415,13 +438,11 @@ async def _ensure_locked() -> dict:
     try:
         ready = await _wait_until_ready(proc, wake_timeout)
     except asyncio.CancelledError:
-        # A start cancelled while it waits for readiness would leave a live
-        # engine behind with no idle timer armed (the watcher only releases what
-        # an ensure marked as used). Stop it before the cancellation propagates,
-        # or that engine holds its VRAM until something else kills it.
-        stop_error = await _stop_unready_start(proc)
-        if stop_error is not None:
-            logger.error("strata: the cancelled start could not be stopped: %r", stop_error)
+        # A cancelled readiness wait would leave a live engine behind with no idle
+        # timer armed (the watcher only releases what an ensure marked as used).
+        # Stop it before the cancellation propagates, or that engine holds its
+        # VRAM until something else kills it.
+        await _drain_cancelled_start(proc)
         raise
 
     if not ready:

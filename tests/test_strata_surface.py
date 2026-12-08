@@ -398,6 +398,32 @@ async def test_cancelled_ensure_stops_the_engine_it_started(monkeypatch):
     assert strata._last_use_monotonic is None
 
 
+async def test_cancelled_ensure_drains_an_engine_it_had_already_spawned(monkeypatch):
+    """A cancellation during the *spawn* is drained, not just one during readiness.
+
+    ``start()`` adopts a child it already spawned, leaves the engine down and
+    re-raises the cancellation. That is the same state the readiness cancellation
+    handles — a live process group, no idle timer armed — so it has to be drained
+    here too, or neither the watcher nor the shutdown hook would ever touch it.
+    """
+    gate = asyncio.Event()
+    fake_engine = _FakeEngine(health=(False, True), start_gate=gate)
+    monkeypatch.setattr(strata, "_process_factory", lambda: fake_engine)
+    monkeypatch.setattr(strata, "_manager_getter", lambda: _FakeManager())
+
+    task = asyncio.create_task(strata.ensure_strata())
+    await asyncio.sleep(0.01)  # suspended inside start(), spawn already landed
+    assert fake_engine.starts == 1
+    assert fake_engine.stops == 0
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert fake_engine.drains == 1
+    assert strata._last_use_monotonic is None
+
+
 async def test_cancelled_ensure_reports_a_stop_it_could_not_finish(monkeypatch, caplog):
     """A cancelled start whose engine will not stop says so before re-raising."""
     gate = asyncio.Event()
