@@ -438,6 +438,11 @@ class StrataServerProcess(ServerProcess):
             name: deque(maxlen=OUTPUT_TAIL_LINES) for name in OUTPUT_STREAMS
         }
         self._tail_sequence = 0
+        # The unfinished line of each stream: read, not yet terminated by a newline.
+        # Published here because a descendant can hold a pipe open forever, and the
+        # refusal the leader wrote may be exactly that fragment — it must reach the
+        # error message before the reader is ever cancelled.
+        self._pending: dict[str, bytes] = {name: b"" for name in OUTPUT_STREAMS}
         self._readers: list[asyncio.Task[None]] = []
         # The (generation, pid) whose exit was already reported, so a probe loop
         # logs the reason once instead of once per poll, and the deadline until
@@ -466,11 +471,25 @@ class StrataServerProcess(ServerProcess):
         """
         if limit < 1:
             return []
-        merged = sorted(
-            (line for bucket in self._tail.values() for line in bucket),
-            key=lambda line: line.sequence,
-        )
-        return [line.text for line in merged[-limit:]]
+        return [line.text for line in self._tail_lines()[-limit:]]
+
+    def _tail_lines(self) -> list[_TailLine]:
+        """Every recorded line, plus each stream's unfinished fragment as its newest.
+
+        A line is only recorded once its newline arrives, so the engine's last words
+        can still be sitting in a reader's pending buffer when the exit is reported —
+        and a refusal written without a trailing newline is exactly that. Treating
+        the fragment as the stream's newest line keeps it visible to the accessors
+        without inventing a record that the newline would later duplicate.
+        """
+        lines = [line for bucket in self._tail.values() for line in bucket]
+        sequence = self._tail_sequence
+        for name, fragment in self._pending.items():
+            text = fragment[-OUTPUT_LINE_LIMIT:].decode("utf-8", errors="replace").strip()
+            if text:
+                sequence += 1
+                lines.append(_TailLine(sequence, name, text))
+        return sorted(lines, key=lambda line: line.sequence)
 
     def last_output_detail(self) -> str:
         """Return the tail as one bounded line for an error message or log entry.
@@ -487,10 +506,7 @@ class StrataServerProcess(ServerProcess):
         for the same reason: when a long progress line and the refusal that follows
         it do not both fit, the newest output is what survives.
         """
-        merged = sorted(
-            (line for bucket in self._tail.values() for line in bucket),
-            key=lambda line: line.sequence,
-        )
+        merged = self._tail_lines()
         if not merged:
             return ""
         streams = len({line.stream for line in merged})
@@ -653,13 +669,19 @@ class StrataServerProcess(ServerProcess):
                     # A line that never ends must not grow the buffer unbounded;
                     # its newest bytes are the part that carries the reason.
                     pending = pending[-OUTPUT_LINE_LIMIT:]
+                # Publish the unfinished line: while this reader is blocked on a pipe
+                # a descendant keeps open, the fragment is all the engine has said,
+                # and the exit report must be able to quote it.
+                self._pending[name] = pending
             # A last line without its newline is still a line the engine wrote.
             self._record_line(name, pending)
+            self._pending[name] = b""
         except asyncio.CancelledError:
             # Text already read is evidence even without its newline. A stop that
             # cancels this reader must not throw away the fragment it is holding —
             # a refusal written without a trailing newline would otherwise vanish.
             self._record_line(name, pending)
+            self._pending[name] = b""
             raise
         except Exception as exc:  # noqa: BLE001 - a reader must never break a start
             logger.warning(
@@ -698,6 +720,8 @@ class StrataServerProcess(ServerProcess):
             self._close_child_pipes(self._proc)
         for bucket in self._tail.values():
             bucket.clear()
+        for name in OUTPUT_STREAMS:
+            self._pending[name] = b""
         self._tail_sequence = 0
         self._exit_drain_deadline = None
 

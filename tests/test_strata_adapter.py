@@ -2607,6 +2607,43 @@ async def test_a_stop_closes_the_pipe_transports_its_readers_left_open(
     assert process._readers == []
 
 
+async def test_an_unterminated_fragment_reaches_the_exit_report(
+    clean_strata_env, monkeypatch
+):
+    """A refusal without its newline must reach the log, not only the buffer.
+
+    The leader writes, exits, and a descendant keeps the pipe open: no EOF ever
+    arrives, so the fragment stays in the reader's pending buffer. When the drain
+    deadline is spent the report must quote it instead of logging an empty reason —
+    and a later stop must not be the first place it becomes visible.
+    """
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    monkeypatch.setattr(manager_strata, "OUTPUT_DRAIN_GRACE", 0.05)
+    fragment = _FragmentStream(b"[strata] refused: needs a newer engine")
+    child = _ScriptedChild(stdout=fragment, stderr=None, pid=4380, returncode=0)
+    _capture_spawn(clean_strata_env, child)
+
+    process = StrataServerProcess()
+    await process.start()
+    for _ in range(20):
+        await asyncio.sleep(0)
+        if fragment.sent:
+            break
+    assert fragment.sent, "the reader read the fragment, and is now blocked"
+
+    with caplog_at_warning() as records:
+        assert await process.health_ok() is False       # inside the grace: deferred
+        await asyncio.sleep(0.1)
+        assert await process.health_ok() is False       # grace spent: reported
+
+    reported = [r for r in records if "before it was ready" in r.getMessage()]
+    assert len(reported) == 1
+    assert "needs a newer engine" in reported[0].getMessage(), (
+        "the fragment is the only thing the engine said, so it is the reason"
+    )
+    assert process.last_output_tail() == ["[strata] refused: needs a newer engine"]
+
+
 async def test_a_reader_error_is_logged_and_never_breaks_the_lifecycle(clean_strata_env):
     """A capture problem is a logging problem: the start must be unaffected."""
     clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
