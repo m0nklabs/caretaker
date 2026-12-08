@@ -35,18 +35,69 @@ adopt our own engine through the readiness probe and be unable to stop it. An
 engine it did not spawn is left alone on purpose (see ``_drain_owned_engine``,
 which also names the case this does not cover: a hard crash).
 
+Which model a start serves
+--------------------------
+
+``strata serve`` takes one start input, ``--profile CONFIG.json``, and that file
+is what decides which model the engine loads. It was therefore the *whole*
+per-model switch, and expecting an operator to edit ``.env`` and restart
+caretaker for every model is not a control surface: a model the catalog already
+describes must be startable by naming it.
+
+A start therefore resolves its target from the caretaker's own catalog:
+
+1. **Model → strata variant.** The catalog entry for the requested model is
+   reduced to its Strata variant — the flat ``kind: strata`` entry (#43) or the
+   ``engines.strata`` block of a multi-engine entry (#46). A model with no such
+   variant cannot be served by this engine, and saying so is a typed refusal, not
+   a start of something else.
+2. **Variant → profile.** :func:`caretaker.strata_profile.generate_profile` writes
+   ``<name>.profile.json`` into the state dir
+   (:func:`caretaker.strata_profile.profiles_dir` — ``$XDG_STATE_HOME`` or
+   ``~/.local/state``) and returns the path. Nothing is copied or re-derived
+   here: the generator is the only writer of that format, and two generations
+   from one entry stay byte-identical.
+3. **Profile → the adapter.** The path is passed as
+   ``StrataServerProcess(profile=...)``, the per-start parameter from #43, so the
+   rest of the launch contract (host, port, engine, parallel) stays process-wide.
+
+The model comes from ``POST /strata/ensure``'s optional ``{"model": ...}`` body,
+which accepts the bare name and the exported ``<name>@strata`` form (both resolve
+to the same target — the suffix names the engine, not a second profile). Without
+a body the catalog must answer unambiguously: exactly one strata-capable model is
+used, and zero or several raise :data:`CODE_MODEL_AMBIGUOUS` listing the
+candidates. There is deliberately no "first match" and no remembered default — a
+silent choice would make the profile behind a measurement unknowable.
+
+``CARETAKER_STRATA_PROFILE`` survives that resolution as an **explicit override**,
+and it wins: when it is set, the profile is that file and no model is resolved or
+generated. That is the bootstrap and test escape hatch (a catalog that is not
+ready yet, a one-off run), so it deliberately short-circuits the resolution
+*including* its validation. Unset it and the model-derived profile is what a start
+uses; the variable is no longer required for a model start.
+
 Configuration (env, read at call time, in the module's ``_env`` idiom). The
-launch contract itself — binary, profile, host, port, engine, ready file,
-parallel, stop timeout, extra args — belongs to :mod:`caretaker.manager_strata`
-and is deliberately not duplicated here:
+launch contract itself — binary, host, port, engine, ready file, parallel, stop
+timeout, extra args — belongs to :mod:`caretaker.manager_strata` and is
+deliberately not duplicated here:
 
 - ``CARETAKER_STRATA_IDLE_SECONDS``  idle budget before release (default 600;
   ``0`` = never release)
 - ``CARETAKER_STRATA_WAKE_TIMEOUT``  cold-start readiness budget (default 120 s)
+- ``CARETAKER_STRATA_PROFILE``  explicit profile override (default: none — the
+  profile is generated from the resolved model)
+
+An engine that is already serving is adopted as it is (see
+:func:`_ensure_locked`): the profile is a *start* input, and switching it is a
+release followed by an ensure, never a runtime call.
 
 Tests inject a process double by replacing the module-level
-``_process_factory``: the surface only ever calls ``start()``, ``stop()`` and
-``health_ok()``, plus ``build_argv()`` when the object offers it.
+``_process_factory``, which is called as ``_process_factory(profile=...)`` — the
+double records that argument, which is how the chosen profile is observable
+without starting an engine. The surface only ever calls ``start()``, ``stop()``
+and ``health_ok()`` on it, plus ``build_argv()`` when the object offers it. The
+manager accessor is the second injection point: its ``models`` mapping is the
+catalog resolved against.
 """
 
 from __future__ import annotations
@@ -56,11 +107,22 @@ import logging
 import math
 import os
 import time
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
+from .manager_llamacpp import parse_model_id
 from .manager_strata import (
     StrataAlreadyRunningError,
     StrataConfigError,
     StrataServerProcess,
+)
+from .strata_profile import (
+    PROFILE_SUFFIX,
+    StrataProfileError,
+    generate_profile,
+    profiles_dir,
 )
 
 logger = logging.getLogger("caretaker.strata")
@@ -76,6 +138,23 @@ CODE_START_CONFLICT = "strata_start_conflict"
 CODE_START_FAILED = "strata_start_failed"
 CODE_WAKE_TIMEOUT = "strata_wake_timeout"
 CODE_STOP_FAILED = "strata_stop_failed"
+# The catalog could not answer "which model?" — no strata-capable model at all, or
+# several and no body picked one. The repair is to name one (or to add one), so it
+# is reported as its own code instead of the generic not-configured.
+CODE_MODEL_AMBIGUOUS = "strata_model_ambiguous"
+# The requested model exists (or is asked for by name) but the catalog has no
+# strata variant for it: asking this surface for that model can never start.
+CODE_MODEL_UNSUPPORTED = "strata_model_unsupported"
+# The model does have a strata variant, but it cannot produce a complete profile
+# (a required field missing or mistyped). A catalog defect, not a caller mistake.
+CODE_PROFILE_INVALID = "strata_profile_invalid"
+# The requested model id itself is unusable (an engine suffix with no name, or one
+# for an engine this surface does not start). The control API answers 422: the
+# caller can fix the body, the host has nothing to repair.
+CODE_MODEL_INVALID = "strata_model_invalid"
+
+# The catalog's engine discriminator for this module (see ``KNOWN_MODEL_ENGINES``).
+STRATA_ENGINE = "strata"
 
 DEFAULT_IDLE_SECONDS = 600.0
 DEFAULT_WAKE_TIMEOUT = 120.0
@@ -97,11 +176,38 @@ IDLE_WATCH_MAX_TICK = 5.0
 # exists only so a wedged stop cannot hold the shutdown open.
 SHUTDOWN_DRAIN_TIMEOUT = 60.0
 
+
+@dataclass(frozen=True)
+class _StartTarget:
+    """The profile one start uses, and where it came from.
+
+    ``source`` is ``"model"`` for a profile generated from a catalog entry and
+    ``"env"`` for the ``CARETAKER_STRATA_PROFILE`` override. ``model`` is the bare
+    catalog name — the same for ``<name>`` and ``<name>@strata``, because the
+    suffix names the engine, not a second profile — and ``None`` under the
+    override, which starts a file whose model this caretaker never resolved.
+    """
+
+    model: str | None
+    profile: Path
+    source: str
+
+
 # Replaced by tests to inject the process double; the real default is the PR #37
-# adapter, which spawns ``strata serve`` from the env contract.
+# adapter, which spawns ``strata serve`` from the env contract. It is called with
+# the resolved profile as a keyword, exactly like ``StrataServerProcess`` itself.
 _process_factory = StrataServerProcess
 
 _process: object | None = None
+# The profile path ``_process`` was built for, or ``None`` when it was built
+# without one (the env-bound adapter). Kept beside the object because the adapter
+# keeps its override private, and a start must be able to tell whether the cached
+# adapter is the one for the target it just resolved.
+_process_profile: str | None = None
+# The last start target that resolved successfully, reported by ``/strata/status``
+# so a measurement is traceable to the model and profile behind it. Reporting
+# only: a body-less ensure never falls back to it (see the module docstring).
+_resolved_target: _StartTarget | None = None
 _watcher_task: asyncio.Task | None = None
 _last_use_monotonic: float | None = None
 _manager_getter = None  # set by init(): lazy access to the Caretaker singleton
@@ -134,11 +240,25 @@ class StrataLifecycleError(RuntimeError):
         self.code = code
 
 
+class StrataModelError(StrataLifecycleError):
+    """The requested model id cannot be used for a Strata start.
+
+    A subclass of :class:`StrataLifecycleError` because it is the same family —
+    a start that will not happen, with a code to branch on — but a *caller*
+    mistake rather than a host problem, so ``server.py`` answers it as a client
+    error (HTTP 422) instead of the 503 a lifecycle refusal carries.
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code=CODE_MODEL_INVALID)
+
+
 def init(manager_getter) -> None:
     """Inject the lazy manager accessor (``lambda: _manager()`` from server.py).
 
     Without it a start cannot prove the host's llama-server is gone, and
-    :func:`ensure_strata` refuses to start rather than trust that it is.
+    :func:`ensure_strata` refuses to start rather than trust that it is. The
+    accessor is also the catalog a start resolves its model against.
     """
     global _manager_getter
     _manager_getter = manager_getter
@@ -147,6 +267,170 @@ def init(manager_getter) -> None:
 def _env(name: str, default: str = "") -> str:
     """Read an env var, treating whitespace-only as unset so ``default`` applies."""
     return os.environ.get(name, "").strip() or default
+
+
+def _manager():
+    """Return the injected manager, or refuse: no start without one.
+
+    A start cannot prove the host's llama-server is gone without the manager, so a
+    missing accessor is a wiring failure rather than something to work around.
+    Raised from the catalog lookup as well: resolving a model needs the manager
+    too, and naming a model problem when the wiring is what broke would send the
+    operator to the wrong file.
+    """
+    getter = _manager_getter
+    if getter is None:
+        raise StrataLifecycleError(
+            "cannot unload llama-server: no manager accessor was injected "
+            "(strata.init), so a second engine cannot be ruled out — refusing to start",
+            code=CODE_UNLOAD_FAILED,
+        )
+    return getter()
+
+
+def _catalog() -> Mapping[str, Any]:
+    """Return the manager's ``models`` catalog, or an empty mapping."""
+    models = getattr(_manager(), "models", None)
+    return models if isinstance(models, Mapping) else {}
+
+
+def _reportable_catalog() -> Mapping[str, Any]:
+    """The catalog, with an unreadable one reported as "no candidates".
+
+    ``/strata/status`` is how an operator finds out what a start would launch, so
+    it must stay answerable on the host where the models file is missing or broken
+    — a 500 there would hide the very problem. The start path uses
+    :func:`_catalog` and fails loudly instead.
+    """
+    try:
+        return _catalog()
+    except Exception as exc:  # noqa: BLE001 — reporting stays best-effort
+        logger.debug("strata: catalog unavailable for status: %r", exc)
+        return {}
+
+
+def _strata_variant(entry: Any) -> Mapping[str, Any] | None:
+    """Return the entry's Strata variant, or ``None`` when it serves no Strata.
+
+    Two catalog forms mean "this model has a Strata variant": the flat
+    ``kind: strata`` entry (#43), and an ``engines`` block that names a
+    ``strata`` variant (#46). A nested variant carries no ``kind`` of its own —
+    its key under ``engines`` *is* the engine (see ``_engines_errors``) — so it is
+    normalized to the flat form the profile generator validates. An explicit
+    ``kind`` inside the variant is preserved rather than overwritten, so an entry
+    that says something contradictory still reaches the generator's own check.
+    """
+    if not isinstance(entry, Mapping):
+        return None
+    engines = entry.get("engines")
+    if isinstance(engines, Mapping) and engines:
+        variant = engines.get(STRATA_ENGINE)
+        if not isinstance(variant, Mapping):
+            return None
+        normalized = dict(variant)
+        normalized.setdefault("kind", STRATA_ENGINE)
+        return normalized
+    if entry.get("kind") == STRATA_ENGINE:
+        return entry
+    return None
+
+
+def _strata_models(catalog: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
+    """Map every strata-capable model name to its variant, in catalog order."""
+    variants: dict[str, Mapping[str, Any]] = {}
+    for name, entry in catalog.items():
+        variant = _strata_variant(entry)
+        if variant is not None:
+            variants[name] = variant
+    return variants
+
+
+def _ambiguous_message(variants: Mapping[str, Any]) -> str:
+    """Name the candidates so the caller can make the choice, not this module."""
+    if not variants:
+        return (
+            "no strata-capable model is in the catalog (candidates: none) — add a "
+            f"'kind: {STRATA_ENGINE}' entry or an 'engines.{STRATA_ENGINE}' variant, "
+            "or name a model in the request body"
+        )
+    names = ", ".join(sorted(variants))
+    return (
+        f"{len(variants)} strata-capable models (candidates: {names}) — name one in "
+        f'the request body as {{"model": "<name>"}}'
+    )
+
+
+def _requested_model(model_id: str) -> tuple[str, Mapping[str, Any]]:
+    """Resolve a caller-supplied model id to ``(name, strata variant)``.
+
+    ``<name>`` and ``<name>@strata`` are the same target. An unknown engine suffix
+    (``<name>@llama``) is a valid id for another engine and a refusal here, not a
+    name to look up: this surface only starts Strata.
+    """
+    model_id = model_id.strip()
+    name, engine = parse_model_id(model_id)
+    if not name.strip():
+        raise StrataModelError(f"model id {model_id!r} names no model")
+    if engine is not None and engine != STRATA_ENGINE:
+        raise StrataModelError(
+            f"model id {model_id!r} pins engine {engine!r}; this surface starts "
+            f"only {STRATA_ENGINE!r} engines"
+        )
+    entry = _catalog().get(name)
+    if entry is None:
+        raise StrataLifecycleError(
+            f"unknown model {name!r}: this caretaker's catalog has no such entry",
+            code=CODE_MODEL_UNSUPPORTED,
+        )
+    variant = _strata_variant(entry)
+    if variant is None:
+        raise StrataLifecycleError(
+            f"model {name!r} has no {STRATA_ENGINE!r} variant, so this engine cannot "
+            f"serve it (add a 'kind: {STRATA_ENGINE}' entry or an "
+            f"'engines.{STRATA_ENGINE}' block, or ask for another model)",
+            code=CODE_MODEL_UNSUPPORTED,
+        )
+    return name, variant
+
+
+def _only_model() -> tuple[str, Mapping[str, Any]]:
+    """Resolve the catalog's single strata-capable model, or refuse ambiguity."""
+    variants = _strata_models(_catalog())
+    if len(variants) != 1:
+        raise StrataLifecycleError(
+            _ambiguous_message(variants), code=CODE_MODEL_AMBIGUOUS
+        )
+    name, variant = next(iter(variants.items()))
+    return name, variant
+
+
+def _resolve_target(model_id: str | None) -> _StartTarget:
+    """Resolve the profile a start uses: the env override, else the model's own.
+
+    Precedence, highest first: an explicit ``CARETAKER_STRATA_PROFILE`` (which
+    short-circuits resolution entirely — see the module docstring), then the
+    caller's ``model_id``, then the catalog's only strata-capable model. Every
+    refusal is typed, and every one of them happens before llama-server is
+    unloaded, so a start that was never going to work costs this host nothing.
+    """
+    override = _env("CARETAKER_STRATA_PROFILE")
+    if override:
+        if model_id is not None:
+            logger.info(
+                "strata: CARETAKER_STRATA_PROFILE overrides the requested model %r",
+                model_id,
+            )
+        return _StartTarget(model=None, profile=Path(override), source="env")
+
+    name, variant = _requested_model(model_id) if model_id is not None else _only_model()
+    try:
+        profile = generate_profile(variant, name, profiles_dir())
+    except StrataProfileError as exc:
+        raise StrataLifecycleError(
+            f"model {name!r} cannot produce a {STRATA_ENGINE} profile: {exc}",
+            code=CODE_PROFILE_INVALID,
+        ) from exc
+    return _StartTarget(model=name, profile=profile, source="model")
 
 
 def _env_float(name: str, default: float) -> float:
@@ -190,17 +474,53 @@ def _watch_interval(idle_seconds: float) -> float:
     return min(IDLE_WATCH_MAX_TICK, max(IDLE_WATCH_MIN_TICK, idle_seconds / 10.0))
 
 
-def _new_process():
-    """Build (once) and return the process object the surface drives."""
-    global _process
-    if _process is None:
-        _process = _process_factory()
+def _new_process(profile: str | None):
+    """Build the process object the surface drives for ``profile``."""
+    global _process, _process_profile
+    _process = _process_factory(profile=profile)
+    _process_profile = profile
     return _process
 
 
 def _process_or_new():
-    """Return the current process object, building one on first use."""
-    return _process if _process is not None else _new_process()
+    """Return the current process object, building one on first use.
+
+    The adapter is built without a profile, i.e. env-bound: release, status and
+    the idle watcher act on whatever engine is there, and only a start knows which
+    model it wants. A start path replaces it through :func:`_process_for`.
+    """
+    return _process if _process is not None else _new_process(None)
+
+
+def _process_for(target: _StartTarget):
+    """Return an adapter built for ``target``'s profile, rebuilding on a change.
+
+    The profile is always named explicitly, never left to the adapter's own env
+    read: a start that resolved a model and a start that honours the override then
+    launch the same way, and the reported profile is the one the adapter was
+    actually given.
+
+    A profile is a *start* input, so an adapter built for another one is useless
+    for this start. Rebuilding is safe while this caretaker owns no engine; when it
+    does, the old adapter is the only handle on a process group that may still be
+    running (a leader can exit and leave its workers holding the VRAM), and
+    dropping it would leak that allocation. That case is refused instead, with the
+    same conflict code the adapter uses for "a start cannot happen now": release
+    first, then start the other profile.
+    """
+    global _resolved_target
+    profile = str(target.profile)
+    if _process_profile != profile:
+        if _owns_engine and _process is not None:
+            raise StrataLifecycleError(
+                "this caretaker still holds the engine it started "
+                f"(profile {_process_profile!r}); release it before starting "
+                f"profile {profile!r}",
+                code=CODE_START_CONFLICT,
+            )
+        _new_process(profile)
+    _resolved_target = target
+    return _process
 
 
 def _pid_of(proc) -> int | None:
@@ -226,6 +546,47 @@ def _disarm_idle_timer() -> None:
     _last_use_monotonic = None
 
 
+def _profile_report() -> dict:
+    """Describe the profile a start uses: model, path, source, candidates, configured.
+
+    Two questions, deliberately answered separately, because they differ after a
+    start: ``model``/``profile``/``profile_source`` say what the *last* resolution
+    chose (or, before any start, what the catalog's only strata-capable model would
+    produce), while ``configured`` answers only "can a body-less ensure resolve a
+    profile right now?" — an override is set, or the catalog holds exactly one
+    strata model. A caretaker that was asked for one of two models reports the one
+    it started and ``configured: false``, because the next body-less ensure would
+    still have to be told which.
+
+    Precedence for the reported target is the resolution's own: the env override (a
+    file whose model this caretaker does not know), then the last resolved target.
+    When the catalog cannot answer, every target field is ``None`` and
+    ``candidates`` says why — nothing is guessed, for the same reason a body-less
+    ensure refuses to guess.
+    """
+    candidates = sorted(_strata_models(_reportable_catalog()))
+    override = _env("CARETAKER_STRATA_PROFILE")
+    configured = bool(override) or len(candidates) == 1
+    target = _resolved_target
+    report: dict = {"candidates": candidates, "configured": configured}
+    if override:
+        return report | {"model": None, "profile": override, "profile_source": "env"}
+    if target is not None:
+        return report | {
+            "model": target.model,
+            "profile": str(target.profile),
+            "profile_source": target.source,
+        }
+    if configured:
+        name = candidates[0]
+        return report | {
+            "model": name,
+            "profile": str(profiles_dir() / f"{name}{PROFILE_SUFFIX}"),
+            "profile_source": "model",
+        }
+    return report | {"model": None, "profile": None, "profile_source": None}
+
+
 def _snapshot(*, up: bool) -> dict:
     """Describe the surface: readiness, idle budget/timer, pid, configuration.
 
@@ -233,6 +594,12 @@ def _snapshot(*, up: bool) -> dict:
     route an operator uses to find out why the engine never releases, so a 503
     caused by the very knob under investigation would hide the answer. The
     watcher logs the same reason on every tick it skips.
+
+    ``model``/``profile``/``profile_source`` make a measurement traceable: which
+    model a start served, which profile file the engine read, and whether that file
+    came from the catalog or from ``CARETAKER_STRATA_PROFILE``. ``configured`` says
+    whether a body-less ensure can resolve a profile at all (see
+    :func:`_profile_report`, which also reports the candidates that decide it).
     """
     try:
         idle_seconds: float | None = _idle_seconds()
@@ -240,6 +607,7 @@ def _snapshot(*, up: bool) -> dict:
     except StrataConfigError as exc:
         idle_seconds, idle_error = None, str(exc)
     last = _last_use_monotonic
+    report = _profile_report()
     return {
         "engine": "strata",
         "up": bool(up),
@@ -247,7 +615,7 @@ def _snapshot(*, up: bool) -> dict:
         # Cold start needs a profile (the adapter refuses without one); the
         # status says so up front instead of leaving the operator to discover
         # it through a 503 on ensure.
-        "configured": bool(_env("CARETAKER_STRATA_PROFILE")),
+        **report,
         "idle_seconds": idle_seconds,
         "idle_error": idle_error,
         "idle_for_seconds": (
@@ -282,15 +650,11 @@ async def _unload_llama() -> None:
     working host fail differently. ``unload()`` is idempotent, so the no-model
     case is free.
     """
-    getter = _manager_getter
-    if getter is None:
-        raise StrataLifecycleError(
-            "cannot unload llama-server: no manager accessor was injected "
-            "(strata.init), so a second engine cannot be ruled out — refusing to start",
-            code=CODE_UNLOAD_FAILED,
-        )
+    # Resolved outside the ``try``: a missing accessor is already a typed refusal,
+    # and wrapping it would bury that message under "did not unload".
+    manager = _manager()
     try:
-        await getter().unload()
+        await manager.unload()
     except Exception as exc:  # any failure means the engine may still be running
         raise StrataLifecycleError(
             f"llama-server did not unload ({exc}) — refusing to start Strata next to it",
@@ -378,21 +742,32 @@ async def _drain_cancelled_start(proc) -> None:
         logger.error("strata: the cancelled start could not be stopped: %r", stop_error)
 
 
-async def ensure_strata() -> dict:
+async def ensure_strata(model: str | None = None) -> dict:
     """Start the Strata engine on demand and refresh the idle timer.
 
+    ``model`` is the optional target from ``POST /strata/ensure``'s body: the bare
+    catalog name or the exported ``<name>@strata`` form. ``None`` means "the
+    catalog's only strata-capable model"; the resolution rules — and the typed
+    refusals for an unknown or ambiguous model — are the module docstring's.
+
     Idempotent: a ready engine (ours, adopted after a caretaker restart, or
-    started by hand) is taken as-is. A cold start unloads llama-server first
-    (see the module docstring), spawns through the adapter, and returns only
-    once the adapter reports readiness. Raises :class:`StrataLifecycleError`
-    with a typed code when any of that cannot be completed; a start that misses
-    its wake budget is stopped again before the error is raised.
+    started by hand) is taken as-is, and the returned ``model``/``profile`` then
+    describe *that* engine's last start target rather than the request. A profile
+    is a start input, so switching it is a release followed by an ensure.
+
+    A cold start resolves and generates its profile, validates the launch spec,
+    unloads llama-server (see the module docstring), spawns through the adapter,
+    and returns only once the adapter reports readiness. Raises
+    :class:`StrataLifecycleError` with a typed code when any of that cannot be
+    completed — including the model resolution, which runs *before* the unload so
+    a refused start never costs this host its chat engine. A start that misses its
+    wake budget is stopped again before the error is raised.
     """
     async with _lifecycle_lock:
-        return await _ensure_locked()
+        return await _ensure_locked(model)
 
 
-async def _ensure_locked() -> dict:
+async def _ensure_locked(model: str | None = None) -> dict:
     global _owns_engine
     proc = _process_or_new()
     if await proc.health_ok():
@@ -400,6 +775,13 @@ async def _ensure_locked() -> dict:
         # an engine started elsewhere, or one adopted after a caretaker restart.
         _mark_used()
         return {**_snapshot(up=True), "ok": True, "already_running": True}
+
+    # Resolve before anything is torn down: which model, whether the catalog can
+    # answer, whether the entry yields a complete profile, and only then which
+    # adapter launches it. A refusal here costs no engine — in particular not the
+    # llama-server the exclusivity rule would unload a moment later.
+    target = _resolve_target(model)
+    proc = _process_for(target)
 
     # Validate everything that can be validated before the unload: a start that
     # was never going to happen must not cost this host its chat engine. An
@@ -599,7 +981,7 @@ async def _drain_owned_engine() -> None:
     verify against the engine), not a handle. That is a conscious residual bound,
     not an overlooked case: this hook closes the clean-shutdown half only.
     """
-    global _process
+    global _process, _process_profile
     if not _owns_engine or _process is None:
         return
     try:
@@ -618,8 +1000,11 @@ async def _drain_owned_engine() -> None:
         logger.warning("strata: shutdown release failed: %r", exc)
         return
     # The group is gone and the timer is disarmed: drop the adapter object as
-    # well, so a later startup in this process cannot inherit a stale handle.
+    # well, so a later startup in this process cannot inherit a stale handle —
+    # together with the profile it was built for, or the next start would treat a
+    # fresh adapter as the one of a previous target.
     _process = None
+    _process_profile = None
 
 
 async def _idle_watcher_loop() -> None:

@@ -322,15 +322,39 @@ async def stt_status_route() -> dict:
 # ── Strata engine lifecycle — see caretaker/strata.py (issue #36) ──
 @app.get("/strata/status", dependencies=[Depends(require_caretaker_key)])
 async def strata_status_route() -> dict:
-    """Strata engine state: readiness, idle timer and pid."""
+    """Strata engine state: readiness, resolved model/profile, idle timer and pid."""
     return await _strata.status_strata()
 
 
 @app.post("/strata/ensure", dependencies=[Depends(require_caretaker_key)])
-async def strata_ensure_route() -> JSONResponse:
-    """Start the Strata engine on demand; llama-server is unloaded first (exclusive)."""
+async def strata_ensure_route(request: Request) -> JSONResponse:
+    """Start the Strata engine on demand; llama-server is unloaded first (exclusive).
+
+    The body is optional: ``{"model": "<name>"}`` (or ``"<name>@strata"``) picks
+    which catalog entry the engine serves, by naming the profile the surface
+    generates for it. Without a body the catalog must resolve to exactly one
+    strata-capable model — a second one is a typed refusal that names the
+    candidates, never a silent pick.
+    """
+    raw = await request.body()
+    model: str | None = None
+    if raw.strip():
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return _invalid_request("request body must be valid JSON")
+        if not isinstance(body, dict):
+            return _invalid_request("body must be a JSON object")
+        requested = body.get("model")
+        if requested is not None and (not isinstance(requested, str) or not requested.strip()):
+            return _invalid_request("'model' must be a non-empty string when present")
+        model = requested
     try:
-        return JSONResponse(content=await _strata.ensure_strata())
+        return JSONResponse(content=await _strata.ensure_strata(model))
+    except _strata.StrataModelError as exc:
+        # A malformed or foreign model id is the caller's to fix, so it is a
+        # client error (422) rather than the 503 a host-side refusal carries.
+        return _invalid_request(str(exc))
     except _strata.StrataLifecycleError as exc:
         # Flat machine-readable body — the repo contract, no "detail" wrapper.
         # A start that was refused, timed out or could not unload llama-server
