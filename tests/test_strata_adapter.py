@@ -126,6 +126,23 @@ class _StubbornChild(_FakeChild):
         return self.returncode
 
 
+class _ReapedDuringDrainChild(_FakeChild):
+    """The leader is reaped while ``stop()`` is still waiting out its drain.
+
+    A race the adapter has to survive: ``asyncio.wait_for`` expires on a child the
+    event loop has *already* reaped, so by the time the escalation runs the group
+    id is free for reuse. ``wait()`` therefore never returns before the deadline,
+    while ``returncode`` already reports the exit — the shape that reap produces.
+    A later ``wait()`` (the SIGKILL reap) returns at once.
+    """
+
+    async def wait(self) -> int | None:
+        if self.returncode is None:
+            self.returncode = -signal.SIGTERM   # reaped: the pid is free from here
+            await asyncio.sleep(0.2)            # ... but after the drain deadline
+        return self.returncode
+
+
 class _GatedTransport(httpx.AsyncBaseTransport):
     """Holds the probe open until the test releases it, so a stop can overtake it."""
 
@@ -1829,6 +1846,64 @@ async def test_a_sweep_stops_waiting_when_the_group_id_is_recycled_mid_drain(
     )
     assert process._proc is None
     assert process._engine_down is True
+
+
+async def test_the_sigkill_escalation_skips_a_group_recycled_during_the_drain(
+    clean_strata_env, monkeypatch
+):
+    """A drain that outlives the leader must not SIGKILL the id's new owner.
+
+    The escalation was the one group signal without the ownership re-check the
+    sweep does. A reap is exactly what frees the pid, so the leader can be gone —
+    and a stranger's session leader can hold the id — precisely when the drain
+    deadline expires. SIGKILL there hits processes caretaker does not own, and
+    since the reaped leader is already gone, nothing of ours is left to escalate
+    against either.
+    """
+    clean_strata_env.setenv("CARETAKER_STRATA_STOP_TIMEOUT", "0.05")
+    monkeypatch.setattr(manager_strata, "SIGKILL_REAP_TIMEOUT", 0.05)
+    child = _ReapedDuringDrainChild(pid=5150)
+    recorder = _record_signals(monkeypatch, child, release_on=set())
+    monkeypatch.setattr(os, "kill", lambda pid, sig: None)   # a live stranger holds it
+
+    process = StrataServerProcess()
+    process._proc = child
+
+    with caplog_at_warning() as records:
+        await process.stop()
+
+    assert [sig for _, sig, _ in recorder.signals] == [signal.SIGTERM], (
+        "the escalation must not signal a group the reap handed to a stranger"
+    )
+    assert any("recycled" in r.message for r in records)
+    assert process._proc is None
+    assert process._engine_down is True
+
+
+async def test_the_sigkill_escalation_still_kills_a_group_that_was_not_recycled(
+    clean_strata_env, monkeypatch
+):
+    """The guard may only skip a *provably* foreign group: unclear is not foreign.
+
+    The same reap-during-drain race, but no live process took the pid, so the id
+    can still be our own leftover workers. Skipping there would leave an engine
+    holding its VRAM — the failure the escalation exists to prevent — so this is
+    the side that must keep signalling.
+    """
+    clean_strata_env.setenv("CARETAKER_STRATA_STOP_TIMEOUT", "0.05")
+    monkeypatch.setattr(manager_strata, "SIGKILL_REAP_TIMEOUT", 0.05)
+    child = _ReapedDuringDrainChild(pid=5151)
+    # ``_record_signals`` already answers os.kill with ProcessLookupError: no
+    # process holds the reaped pid, so an existing group behind it is our own.
+    recorder = _record_signals(monkeypatch, child, release_on=set())
+
+    process = StrataServerProcess()
+    process._proc = child
+
+    await process.stop()
+
+    assert [sig for _, sig, _ in recorder.signals] == [signal.SIGTERM, signal.SIGKILL]
+    assert process._proc is None
 
 
 async def test_stop_without_a_started_process_is_a_noop(clean_strata_env, monkeypatch):

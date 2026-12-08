@@ -550,7 +550,11 @@ class StrataServerProcess(ServerProcess):
         this a *group* stop and a group can outlive its leader: the leader is
         drained (SIGTERM, then SIGKILL), and the group is swept afterwards with
         whatever budget is left — an exited leader is not an exited engine, and a
-        leader that leaves in 100 ms must not shorten its workers' drain. Success
+        leader that leaves in 100 ms must not shorten its workers' drain. Every
+        signal that can arrive after a reap — the escalation and the sweep's own
+        pair — re-checks ``_owns_group()`` first, so a group id the kernel handed
+        to a stranger is never signalled.
+        Success
         is reported only once the group is gone; a surviving group raises and
         keeps the handle, so a later ``stop()`` can retry instead of reporting a
         stop that never happened. The engine is marked down as soon as the
@@ -595,21 +599,34 @@ class StrataServerProcess(ServerProcess):
                     await asyncio.wait_for(proc.wait(), timeout=timeout)
                     logger.info("strata: leader exited on SIGTERM within the drain budget")
                 except TimeoutError:
-                    self._signal_group(proc, signal.SIGKILL)
-                    logger.warning(
-                        "strata: SIGTERM drain exceeded %.1fs; SIGKILL to group of pid %s",
-                        timeout,
-                        proc.pid,
-                    )
-                    try:
-                        await asyncio.wait_for(proc.wait(), timeout=SIGKILL_REAP_TIMEOUT)
-                    except TimeoutError as exc:
-                        # Keep the handle: a later stop() must be able to retry, and
-                        # callers must not read "we waited" as "it is gone".
-                        logger.error("strata: leader %s survived SIGKILL", proc.pid)
-                        raise TimeoutError(
-                            f"strata: pid {proc.pid} did not exit after SIGKILL"
-                        ) from exc
+                    # The one group signal that skipped the ownership re-check. A
+                    # reap is what frees the pid, so the leader can be gone — and a
+                    # stranger's session leader can hold the id — exactly when the
+                    # drain deadline expires. Skip only a *provably* foreign group;
+                    # an unclear owner escalates, because an engine left running
+                    # holds its VRAM while a stranger's group loses nothing important.
+                    if self._owns_group(proc):
+                        self._signal_group(proc, signal.SIGKILL)
+                        logger.warning(
+                            "strata: SIGTERM drain exceeded %.1fs; SIGKILL to group of pid %s",
+                            timeout,
+                            proc.pid,
+                        )
+                        try:
+                            await asyncio.wait_for(proc.wait(), timeout=SIGKILL_REAP_TIMEOUT)
+                        except TimeoutError as exc:
+                            # Keep the handle: a later stop() must be able to retry, and
+                            # callers must not read "we waited" as "it is gone".
+                            logger.error("strata: leader %s survived SIGKILL", proc.pid)
+                            raise TimeoutError(
+                                f"strata: pid {proc.pid} did not exit after SIGKILL"
+                            ) from exc
+                    else:
+                        logger.warning(
+                            "strata: pid %s was recycled by an unrelated process "
+                            "group; not escalating to SIGKILL",
+                            proc.pid,
+                        )
 
             await self._sweep_group(proc, deadline)
             self._clear_ready_file(_env("CARETAKER_STRATA_READY_FILE") or None, strict=False)
