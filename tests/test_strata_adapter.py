@@ -2674,6 +2674,31 @@ async def test_a_deferred_exit_is_reported_when_its_readers_finish_in_cleanup(
     assert refusal in reported[0].getMessage()
 
 
+async def test_a_ready_engine_that_is_stopped_is_not_reported_as_a_failed_start(
+    clean_strata_env, monkeypatch, tmp_path
+):
+    """A normal shutdown must not be diagnosed as "exited before it was ready"."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    ready = tmp_path / "strata.ready.json"
+    clean_strata_env.setenv("CARETAKER_STRATA_READY_FILE", str(ready))
+    child = _ScriptedChild(stdout="shutting down\n", pid=4390)   # no returncode yet
+    _capture_spawn(clean_strata_env, child)
+    _record_signals(monkeypatch, child, release_on={signal.SIGTERM})
+
+    process = StrataServerProcess()
+    await process.start()             # start() removes a stale ready file first
+    ready.write_text(json.dumps(READY_PAYLOAD), encoding="utf-8")
+    assert await process.health_ok() is True, "it served before the stop"
+
+    child.returncode = 0              # it exits on the SIGTERM the stop sends
+    with caplog_at_warning() as records:
+        await process.stop()
+
+    assert not [r for r in records if "before it was ready" in r.getMessage()], (
+        "a deliberate stop of a ready engine is not a failed start"
+    )
+
+
 async def test_a_reader_error_is_logged_and_never_breaks_the_lifecycle(clean_strata_env):
     """A capture problem is a logging problem: the start must be unaffected."""
     clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")

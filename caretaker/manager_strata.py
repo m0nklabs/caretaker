@@ -449,6 +449,9 @@ class StrataServerProcess(ServerProcess):
         # which the readers may still be delivering that reason.
         self._reported_exit: tuple[int, int] | None = None
         self._exit_drain_deadline: float | None = None
+        # The handle that was once observed serving. Its exit is a shutdown, not a
+        # failed start, and must not be reported as one.
+        self._ready_proc: asyncio.subprocess.Process | None = None
 
     def build_argv(self) -> list[str]:
         """Return the argv ``start()`` would exec, or raise for anything ``start()``
@@ -805,6 +808,11 @@ class StrataServerProcess(ServerProcess):
         proc = self._proc
         if proc is None or proc.returncode is None:
             return
+        if proc is self._ready_proc:
+            # It was serving before it exited: this is a shutdown, and calling it
+            # "exited before it was ready" would be a wrong diagnosis on every
+            # normal stop.
+            return
         marker = (self._generation, proc.pid)
         if self._reported_exit == marker:
             return
@@ -852,7 +860,7 @@ class StrataServerProcess(ServerProcess):
         # Only a handle this adapter owns may speak through the file; the payload's
         # pid is no witness (unattributed, and a pid can be reused), so probe live.
         if ready_file and self._proc is not None:
-            return _ready_from_file(ready_file)
+            return _ready_from_file(ready_file) and self._mark_ready()
         try:
             generation = self._generation
             async with httpx.AsyncClient(timeout=DEFAULT_HEALTH_TIMEOUT) as client:
@@ -866,9 +874,18 @@ class StrataServerProcess(ServerProcess):
                 return False
             if self._engine_unusable():
                 return False
-            return resp.status_code == 200
+            return resp.status_code == 200 and self._mark_ready()
         except Exception:  # noqa: BLE001 - unreachable/!200 is "not ready", not an error
             return False
+
+    def _mark_ready(self) -> bool:
+        """Record which handle was just observed serving, and answer True.
+
+        Kept per handle (identity, not pid) so a replacement generation is never
+        covered by the previous one's readiness.
+        """
+        self._ready_proc = self._proc
+        return True
 
     def _engine_unusable(self) -> bool:
         """True when this adapter has no engine it can vouch for as ready.
