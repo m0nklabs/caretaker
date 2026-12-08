@@ -31,6 +31,7 @@ import sys
 import time
 import uuid
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -653,6 +654,229 @@ def _is_non_empty_string(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
+# --------------------------------------------------- model → engine variants
+# One model name may be served by MORE THAN ONE engine (issue #46). The flat
+# entry stays exactly what it always was — a single ``llama`` variant — so every
+# existing models file keeps working with no migration; ``engines:`` adds named
+# variants underneath the SAME name, and ``default_engine`` says which variant
+# answers the bare name:
+#
+#     qwen4-35b-a3b:
+#       default_engine: llama
+#       engines:
+#         llama: {path: ..., ngl: 99}
+#         strata: {engine: strata, strata: {data_dir: ...}, model: UD-Q4_K_XL}
+#
+# The identity the rest of the system keys on is ``(name, engine)`` — never the
+# file that declared the entry — so the future second models file
+# (``models.strata.settings.yaml``) merges on that pair, not on the name.
+KNOWN_MODEL_ENGINES: tuple[str, ...] = ("llama", "strata")
+# The engine an entry is served by when it declares none: the historical flat
+# form, and the reason a plain entry needs no ``engines`` block at all.
+DEFAULT_MODEL_ENGINE = "llama"
+# Separator between a model name and an engine variant in an exported id. ``@``
+# is URL-safe in a path segment (RFC 3986), shell-safe, and absent from every
+# model name — see issue #46 for the alternatives that collide.
+MODEL_ID_ENGINE_SEPARATOR = "@"
+
+
+def parse_model_id(model_id: str) -> tuple[str, str | None]:
+    """Split an exported model id into ``(name, engine)``.
+
+    Applies the issue #46 parse rule: split on the LAST separator, and treat the
+    tail as an engine suffix ONLY when it names a known engine. An unknown tail
+    is not a suffix — the whole string stays the model name, because silently
+    reinterpreting ``qwen4@vllm`` as "``qwen4`` on the default engine" would
+    serve a model the caller never asked for. Rejecting such an id is the
+    catalog resolver's job (a clean ``404``), not this parser's.
+
+    ``engine`` is ``None`` for an id without a known suffix.
+
+    >>> parse_model_id("qwen4-35b-a3b@strata")
+    ('qwen4-35b-a3b', 'strata')
+    >>> parse_model_id("qwen4-35b-a3b")
+    ('qwen4-35b-a3b', None)
+    >>> parse_model_id("qwen4@vllm")
+    ('qwen4@vllm', None)
+    """
+    head, separator, tail = model_id.rpartition(MODEL_ID_ENGINE_SEPARATOR)
+    if separator and tail in KNOWN_MODEL_ENGINES:
+        return head, tail
+    return model_id, None
+
+
+def exported_model_ids(name: str, entry: Mapping[str, Any]) -> list[str]:
+    """Return the model ids one catalog entry offers, bare name first.
+
+    A flat entry (no ``engines``) is one llama variant and exports exactly its
+    own name — the unchanged historical behavior. An entry with ``engines``
+    exports the bare name (which ``default_engine`` answers) plus
+    ``name@<engine>`` for EVERY variant, the default included, so a client can
+    pin an engine explicitly or take the default by asking for the bare name.
+
+    Only ids for a well-formed entry are meaningful; :func:`_config_validation_errors`
+    is what refuses a malformed one before it reaches a running config, so a
+    non-mapping or empty ``engines`` merely falls back to the flat answer.
+    """
+    engines = entry.get("engines") if isinstance(entry, Mapping) else None
+    if not isinstance(engines, dict) or not engines:
+        return [name]
+    return [name, *(f"{name}{MODEL_ID_ENGINE_SEPARATOR}{engine}" for engine in engines)]
+
+
+def resolve_model_id(
+    model_id: str,
+    models: Mapping[str, Any],
+) -> tuple[str, str]:
+    """Resolve an accepted model id to the ``(name, engine)`` identity.
+
+    The counterpart of :func:`exported_model_ids`, and what a later ``/ensure``
+    uses to accept ``name@engine``: a suffixed id yields that variant, a bare
+    name yields its entry's default engine — ``default_engine``, or the entry's
+    own ``kind`` for a flat ``kind: strata`` entry, or the implicit ``llama``
+    for a plain one.
+
+    Round trip: every id :func:`exported_model_ids` emits resolves back to the
+    entry that emitted it. That holds because the hot-reload gate refuses a model
+    KEY ending in a known engine suffix, so a published catalog cannot contain a
+    name the parser would steal for a variant.
+
+    ``models`` is the catalog the id is resolved against — the manager's own
+    ``models`` mapping, or any ``name → entry`` mapping a caller holds. An id
+    that resolves to no entry (including one whose ``@`` tail is not a known
+    engine, so the whole string is the name) keeps the implicit default engine;
+    refusing it is the caller's job, since only the caller knows whether the
+    pair is exported at all.
+    """
+    name, engine = parse_model_id(model_id)
+    if engine is not None:
+        return name, engine
+    return name, _default_engine(models.get(name))
+
+
+def _expected_engines() -> str:
+    """The accepted engine names, formatted for an error message."""
+    return " or ".join(repr(engine) for engine in KNOWN_MODEL_ENGINES)
+
+
+def _default_engine(entry: Any) -> str:
+    """The engine a bare model name resolves to, given its catalog entry.
+
+    Precedence, and each step is a different form of the same catalog:
+
+    - an ``engines`` entry: ``default_engine`` when it names a usable default,
+      otherwise its only variant (which is the default by definition — the
+      reason a single-variant entry may omit the field);
+    - a FLAT entry: its own ``kind`` discriminator, because ``kind: strata``
+      (#43) is a strata entry with no ``engines`` block — reporting it as llama
+      would name an engine that does not serve it;
+    - anything else: the implicit :data:`DEFAULT_MODEL_ENGINE`, i.e. the
+      historical flat llama model and the fallback for a name the catalog does
+      not carry (which the caller rejects as unserved).
+    """
+    if isinstance(entry, Mapping):
+        engines = entry.get("engines")
+        if isinstance(engines, dict) and engines:
+            configured = entry.get("default_engine")
+            if _is_non_empty_string(configured):
+                return configured
+            if len(engines) == 1:
+                return next(iter(engines))
+            return DEFAULT_MODEL_ENGINE
+        kind = entry.get("kind")
+        if isinstance(kind, str) and kind in KNOWN_MODEL_ENGINES:
+            return kind
+    return DEFAULT_MODEL_ENGINE
+
+
+def _kind_field_errors(label: str, entry: dict, *, kind: str) -> list[str]:
+    """Required fields for ONE entry of ``kind`` — the single kind rulebook.
+
+    ``label`` names the checked thing in the message, so the flat form keeps its
+    historical wording (``model entry 'x'``) while an engine variant says which
+    variant broke (``model entry 'x' engine 'strata'``). Both forms reach the
+    same rules: a ``strata`` variant is a ``strata`` entry.
+
+    ``llama`` requires a GGUF ``path``; ``strata`` requires ``engine`` and
+    ``strata.data_dir`` and has no ``path`` at all; anything else is refused
+    rather than silently defaulted — a typo must not turn a Strata model into a
+    llama entry that then fails at switch time.
+    """
+    errors: list[str] = []
+    if kind == "llama":
+        if not _is_non_empty_string(entry.get("path")):
+            errors.append(f"{label} has no non-empty string 'path'")
+    elif kind == "strata":
+        if not _is_non_empty_string(entry.get("engine")):
+            errors.append(f"{label} (kind: strata) has no non-empty string 'engine'")
+        strata = entry.get("strata")
+        data_dir = strata.get("data_dir") if isinstance(strata, dict) else None
+        if not _is_non_empty_string(data_dir):
+            errors.append(f"{label} (kind: strata) has no non-empty string 'strata.data_dir'")
+    else:
+        errors.append(f"{label} has unknown kind {kind!r}: expected {_expected_engines()}")
+    return errors
+
+
+def _engines_errors(name: str, entry: dict) -> list[str]:
+    """Validate an entry that declares ``engines`` (issue #46).
+
+    The variant key IS the engine, so each variant is validated by the kind
+    rulebook under its own key (``_kind_field_errors``): a ``strata`` variant
+    must carry ``engine`` + ``strata.data_dir`` exactly like a flat
+    ``kind: strata`` entry, and adds no parallel rule set.
+
+    Two structural rules, both hard refusals at hot-reload:
+
+    - ``default_engine`` is required once ``engines`` holds more than one
+      variant and must name one of them; an entry with a single variant may omit
+      it (that variant is the default by definition).
+    - the nested ``engines`` form and the flat ``kind``/``path`` fields are
+      mutually exclusive. An entry carrying both is ambiguous — two answers to
+      "what launches this?" — so it is rejected instead of silently preferring
+      one; the flat fields belong to a flat entry, the variants' fields to the
+      variant that owns them.
+    """
+    errors: list[str] = []
+    label = f"model entry {name!r}"
+    for flat_field in ("kind", "path"):
+        if flat_field in entry:
+            errors.append(
+                f"{label} declares 'engines' AND a flat {flat_field!r} field: "
+                "use one form, not both"
+            )
+    engines = entry.get("engines")
+    if not isinstance(engines, dict) or not engines:
+        errors.append(f"{label} has an 'engines' that is not a non-empty mapping")
+        return errors
+    for engine, variant in engines.items():
+        if not isinstance(engine, str) or engine not in KNOWN_MODEL_ENGINES:
+            errors.append(
+                f"{label} has unknown engine {engine!r} under 'engines': "
+                f"expected {_expected_engines()}"
+            )
+            continue
+        if not isinstance(variant, dict):
+            errors.append(
+                f"{label} engine {engine!r} is not a mapping (got {type(variant).__name__})"
+            )
+            continue
+        errors.extend(_kind_field_errors(f"{label} engine {engine!r}", variant, kind=engine))
+    default_engine = entry.get("default_engine")
+    if default_engine is None:
+        if len(engines) > 1:
+            errors.append(
+                f"{label} serves {len(engines)} engines but has no non-empty string "
+                "'default_engine'"
+            )
+    elif not _is_non_empty_string(default_engine) or default_engine not in engines:
+        errors.append(
+            f"{label} names default_engine {default_engine!r}, which is not one of "
+            f"its engines ({', '.join(str(engine) for engine in engines)})"
+        )
+    return errors
+
+
 def _config_validation_errors(loaded: config_mod.ModelsConfig) -> list[str]:
     """Deep-validate a freshly loaded models config BEFORE publishing it.
 
@@ -669,37 +893,45 @@ def _config_validation_errors(loaded: config_mod.ModelsConfig) -> list[str]:
     ``strata.data_dir`` and has no ``path`` at all. Anything else is refused
     rather than silently defaulted — a typo must not turn a Strata model into
     a llama entry that then fails at switch time.
+
+    An entry carrying ``engines`` (issue #46) is validated by
+    :func:`_engines_errors` instead: each variant is a kind rulebook entry keyed
+    by its engine, plus the ``default_engine`` and form-exclusivity rules. The
+    flat path stays the flat form, so a config with no ``engines`` anywhere sees
+    byte-identical messages.
+
+    One rule belongs to the NAMESPACE rather than to a form: a model key must
+    not end in a known engine suffix. Such a key exports an id that
+    :func:`parse_model_id` reads as a different model on a pinned engine — the
+    id would not round-trip to the entry that emitted it, which is exactly the
+    ambiguity the suffix introduces.
     """
     errors: list[str] = []
     for name, entry in loaded["models"].items():
         if not isinstance(name, str) or not name.strip():
             errors.append(f"model key {name!r} is not a non-empty string")
             continue
+        prefix, suffix_engine = parse_model_id(name)
+        if suffix_engine is not None:
+            errors.append(
+                f"model key {name!r} ends in the known engine suffix "
+                f"'{MODEL_ID_ENGINE_SEPARATOR}{suffix_engine}': its exported id "
+                f"would parse as model {prefix!r} on engine {suffix_engine!r}"
+            )
         if not isinstance(entry, dict):
             errors.append(
                 f"model entry {name!r} is not a mapping (got {type(entry).__name__})"
             )
             continue
-        kind = entry.get("kind", "llama")
-        if kind == "llama":
-            if not _is_non_empty_string(entry.get("path")):
-                errors.append(f"model entry {name!r} has no non-empty string 'path'")
-        elif kind == "strata":
-            if not _is_non_empty_string(entry.get("engine")):
-                errors.append(
-                    f"model entry {name!r} (kind: strata) has no non-empty string 'engine'"
-                )
-            strata = entry.get("strata")
-            data_dir = strata.get("data_dir") if isinstance(strata, dict) else None
-            if not _is_non_empty_string(data_dir):
-                errors.append(
-                    f"model entry {name!r} (kind: strata) has no non-empty string "
-                    "'strata.data_dir'"
-                )
+        if "engines" in entry:
+            errors.extend(_engines_errors(name, entry))
         else:
-            errors.append(
-                f"model entry {name!r} has unknown kind {kind!r}: "
-                "expected 'llama' or 'strata'"
+            errors.extend(
+                _kind_field_errors(
+                    f"model entry {name!r}",
+                    entry,
+                    kind=entry.get("kind", DEFAULT_MODEL_ENGINE),
+                )
             )
     for alias, target in loaded.get("aliases", {}).items():
         if not isinstance(alias, str) or not alias.strip():
