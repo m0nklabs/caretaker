@@ -2389,6 +2389,16 @@ def test_work_sniffer_tracks_the_whole_request_and_its_boundaries():
     assert sniff.pending_body is False
     assert marks == [1]
 
+    # A head that arrives in fragments is a message in progress: the release
+    # must not be able to land inside it, even between two requests.
+    sniff.feed(b"POST /pro")
+    assert sniff.in_message is True  # partial head buffered
+    sniff.feed(b"mpt HTTP/1.1\r\nContent-Le")
+    assert sniff.in_message is True
+    sniff.feed(b"ngth: 2\r\n\r\n{}")
+    assert sniff.in_message is False  # complete request: between requests again
+    assert marks == [1, 1]
+
     # A body that looks exactly like a submission is still a body: never parsed.
     marks.clear()
     body = b"POST /prompt HTTP/1.1\r\n\r\n"
@@ -2519,6 +2529,60 @@ async def test_a_stalled_upload_holds_only_until_the_silence_budget(
 
         # The silence budget closes the pipe and releases the hold.
         await _wait_until(lambda: comfy_mod._idle_holds == 0, timeout=5)
+        assert await comfy_mod._idle_watcher_tick() == "stopped"
+        assert shell.calls == [("stop", "echo stop")]
+    finally:
+        writer.close()
+    upstream.close()
+
+
+@pytest.mark.asyncio
+async def test_fragmented_submission_header_is_never_cut_off(
+    monkeypatch, proxy_listener, allow_test_listener
+):
+    """Review finding (round 3): a head that arrives in several chunks.
+
+    On a keep-alive socket that has already served a ``GET /queue``, a
+    ``POST /prompt`` head that is still being assembled is a request in
+    progress: the idle release must not land inside it.
+    """
+    _env(monkeypatch, CARETAKER_COMFY_IDLE_SECONDS="1")
+    upstream, up_port, _handle = await _fake_comfy_upstream(allow_test_listener)
+    _point_comfy_at(monkeypatch, up_port)
+    shell = _StopRecorder()
+    monkeypatch.setattr(comfy_mod, "_shell", shell)
+    port = await proxy_listener()
+
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        # The socket is warm from a completed poll: the framer is between
+        # requests, so nothing delays a stop yet.
+        assert (await _keepalive_request(reader, writer, "GET", "/queue"))[0] == 200
+        await _wait_until(lambda: comfy_mod._idle_holds == 0)
+
+        # Now a submission whose HEAD arrives in pieces, clock already expired.
+        comfy_mod._last_activity_monotonic = time.monotonic() - 2
+        body = b'{"prompt": {}}'
+        for fragment in (
+            b"POST /pro",
+            b"mpt HTTP/1.1\r\nHost: 127.0.0.1\r\n",
+            b"Content-Type: application/json\r\n",
+        ):
+            writer.write(fragment)
+            await writer.drain()
+            await _wait_until(lambda: comfy_mod._idle_holds == 1)
+            assert await comfy_mod._idle_watcher_tick() == "deferred"
+            assert shell.calls == []  # the half-sent head is not cut off
+
+        writer.write(b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+        await writer.drain()
+        status, payload = await _read_response(reader)
+        assert status == 200
+        assert json.loads(payload)["prompt_id"] == "p1"
+        await _wait_until(lambda: comfy_mod._idle_holds == 0)
+
+        # Complete request + empty queue: the budget runs from the submission.
+        await asyncio.sleep(1.1)
         assert await comfy_mod._idle_watcher_tick() == "stopped"
         assert shell.calls == [("stop", "echo stop")]
     finally:

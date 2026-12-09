@@ -303,9 +303,11 @@ def mark_used() -> None:
 # The documented submission surfaces: Comfy's own ``POST /prompt`` and the
 # prefixed form a fronting proxy or client may use. Only these count as work.
 _SUBMISSION_PATHS: tuple[str, ...] = ("/prompt", "/api/prompt")
-# A request head that has not ended its first line within this many bytes is
-# not parsed any further: the queue snapshot stays the authority.
-_REQUEST_HEAD_MAX = 1024
+# How many bytes of a single request head are buffered before the framer gives
+# up. 8 KiB covers a real client head with cookies and an authorization header
+# (the common server default is 8-16 KiB); beyond it the queue snapshot stays
+# the authority instead of buffering without bound.
+_REQUEST_HEAD_MAX = 8192
 
 
 def _is_submission(request_line: str) -> bool:
@@ -378,6 +380,22 @@ class _WorkSniffer:
         The proxy keeps the idle release off for as long as this holds, so a
         slow upload is never cut off by an idle stop."""
         return not self._stopped and self._body_left > 0
+
+    @property
+    def in_message(self) -> bool:
+        """True while a request is only partially received.
+
+        That covers every state between "the connection was accepted" and "the
+        request is complete": nothing classified yet, a *fragmented head* being
+        assembled (a request line can arrive in several chunks), and a body
+        still uploading. Exactly one state is *not* a message in progress: a
+        completed request, which is where a keep-alive client waits between
+        requests. The proxy keys its idle deferral on this, so the release can
+        never land inside a request — and a poll that has just completed still
+        leaves the backend releasable."""
+        return not self._stopped and (
+            not self._decided or bool(self._head) or self._body_left > 0
+        )
 
     def feed(self, chunk: bytes) -> None:
         if self._stopped or not chunk:
@@ -617,10 +635,11 @@ async def _pipe(
     on the bytes. Every chunk is still passed through unchanged — nothing is
     buffered, so the proxy adds no latency.
 
-    ``hold`` follows the request, not the connection: it stays open until the
-    first request line is classified and is re-armed per request while that
-    request's body is still arriving. A poll (no body) closes it immediately, a
-    slow upload keeps it open until the last body byte. A body that never
+    ``hold`` follows the *message*, not the connection: it stays open while a
+    request is only partially received — nothing classified yet, a head still
+    being assembled across chunks, or a body still arriving — and closes between
+    requests. A poll closes it as soon as it is complete, a slow upload keeps it
+    open until the last body byte. A body that never
     completes — a stalled client, or a ``Content-Length`` that lies — keeps it
     open until the silence budget closes the connection, which is bounded by
     design: the alternative is either cutting live uploads or letting an idle
@@ -637,7 +656,11 @@ async def _pipe(
             if sniff is not None:
                 sniff.feed(chunk)
                 if hold is not None:
-                    if sniff.pending_body or not sniff.decided:
+                    # Follow the message, not the connection: the hold stays
+                    # open until the request is complete (a fragmented head and
+                    # a streaming body both count) and closes between requests,
+                    # so a keep-alive poller can never pin the release.
+                    if sniff.in_message:
                         hold.open()
                     else:
                         hold.close()
