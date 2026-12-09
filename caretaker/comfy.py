@@ -13,6 +13,17 @@ Two mechanisms live here:
    ``CARETAKER_COMFY_STOP_COMMAND`` (e.g. ``schtasks /End /tn ComfyUIServer``).
    Any queued/executing work resets the timer.
 
+   **Work, not traffic, resets the timer** (correction, 2026-12-09): the queue
+   snapshot is the authority, and the only other thing that counts as work is a
+   job submission the proxy recognises as it passes (``POST /prompt``, or the
+   prefixed ``POST /api/prompt``). A proxied connection is *not* activity — a
+   client polling ``GET /queue``, ``/system_stats`` or ``/object_info``, or
+   holding a ``/ws`` progress socket, used to reset the clock on every connect
+   and kept Comfy alive forever. An accepted request that is still inside the
+   wake pipeline (probe, slot wait, VRAM gate, upstream connect) defers the
+   stop by one tick instead: it must not be cut off, but it does not move the
+   clock either. A job in ``queue_running`` is never stopped.
+
 2. **Wake proxy** — Comfy clients point at ``CARETAKER_COMFY_PROXY_PORT``
    (the public Comfy port); Comfy itself moves to the internal port. On an
    incoming connection the proxy runs ``CARETAKER_COMFY_START_COMMAND``
@@ -40,7 +51,7 @@ Config (env, mirrors the TTS/STT module idiom):
 - ``CARETAKER_COMFY_CONN_IDLE_TIMEOUT``  per-connection silence budget before
                                     the proxy closes it (default 300; 0 =
                                     never) — an abandoned client must not pin
-                                    the idle release forever
+                                    its connection slot forever
 - ``CARETAKER_COMFY_MAX_CONCURRENT``    proxied connection slots (default 1):
                                         clients wait for each other instead of
                                         piling onto the GPU
@@ -103,10 +114,12 @@ _watcher_task: asyncio.Task | None = None
 _proxy_server: asyncio.AbstractServer | None = None
 _start_lock = asyncio.Lock()
 _enabled = False
-# Open proxied connections count as activity: a client holding a session
-# (Comfy web UI, a long-lived websocket) must not have its backend stopped
-# underneath it just because the queue happens to be empty.
-_active_connections = 0
+# Connections the proxy has accepted but not yet forwarded: the wake probe, a
+# slot wait, the VRAM gate and the upstream connect can hold a client's request
+# for seconds, and the idle watcher must not stop Comfy underneath a request it
+# has already taken. This is a *deferral*, never activity — it does not touch
+# the idle clock (an open connection is not work; see ``_WorkSniffer``).
+_clients_preparing = 0
 # Connection-slot serialization (API/MCP clients wait on each other) + the
 # VRAM gate state surfaced through astatus().
 _slot_semaphore: asyncio.Semaphore | None = None
@@ -274,9 +287,75 @@ def _reset_idle_clock() -> None:
 
 
 def mark_used() -> None:
-    """External activity marker (a proxied connection counts as use)."""
+    """Record *work*: a job submission reached Comfy through the proxy.
+
+    Called from the proxy's request-line classifier (``_WorkSniffer``) — never
+    on connection setup. Merely connecting, polling ``/queue`` or holding a
+    ``/ws`` progress socket is traffic, and traffic does not reset the idle
+    clock (the queue snapshot plus this marker are the whole clock)."""
     global _last_activity_monotonic
     _last_activity_monotonic = time.monotonic()
+
+
+# The documented submission surfaces: Comfy's own ``POST /prompt`` and the
+# prefixed form a fronting proxy or client may use. Only these count as work.
+_SUBMISSION_PATHS: tuple[str, ...] = ("/prompt", "/api/prompt")
+# A request head that has not ended its first line within this many bytes is
+# not parsed any further: the queue snapshot stays the authority.
+_REQUEST_HEAD_MAX = 1024
+
+
+def _is_submission(request_line: str) -> bool:
+    """True when a client's first request line submits a job.
+
+    Only the method and the path are read — never a body. An absolute-form
+    request target (a proxy-style client) is normalised, and a query string or
+    trailing slash is ignored."""
+    parts = request_line.split()
+    if len(parts) < 2 or parts[0].upper() != "POST":
+        return False
+    target = parts[1]
+    if "://" in target:  # absolute-form request target
+        target = urlparse(target).path or "/"
+    path = target.split("?", 1)[0].split("#", 1)[0]
+    return (path.rstrip("/") or "/") in _SUBMISSION_PATHS
+
+
+class _WorkSniffer:
+    """Recognise work in the first client → upstream bytes of a connection.
+
+    The proxy is a raw byte pipe and never parses a body: the request line
+    decides, and only until the first one is complete (bounded by
+    ``_REQUEST_HEAD_MAX``). Everything else — ``GET /queue``,
+    ``/system_stats``, ``/object_info``, the ``/ws`` upgrade — is a client
+    watching, not the GPU being asked to do something, and must not touch the
+    idle clock. A head it cannot parse costs nothing: the queue snapshot stays
+    the authority, so the classifier can only miss work, never invent it."""
+
+    __slots__ = ("_done", "_head", "_on_work")
+
+    def __init__(self, on_work: Callable[[], None]) -> None:
+        self._on_work = on_work
+        self._head = b""
+        self._done = False
+
+    def feed(self, chunk: bytes) -> None:
+        if self._done or not chunk:
+            return
+        self._head += chunk
+        end = self._head.find(b"\r\n")
+        if end == -1:
+            end = self._head.find(b"\n")
+            if end == -1:
+                if len(self._head) >= _REQUEST_HEAD_MAX:
+                    self._done = True  # unparsable head — leave it to /queue
+                    self._head = b""
+                return
+        line = self._head[:end].decode("latin-1")
+        self._done = True
+        self._head = b""
+        if _is_submission(line):
+            self._on_work()
 
 
 async def astatus() -> dict[str, Any]:
@@ -343,7 +422,8 @@ async def astatus() -> dict[str, Any]:
 
 
 async def _idle_watcher_tick() -> str:
-    """One watcher pass: returns "stopped" | "busy" | "idle" | "down" | "off".
+    """One watcher pass: returns "stopped" | "stop_failed" | "busy" |
+    "deferred" | "idle" | "down" | "off".
 
     Kept as its own awaitable so pins can drive a single tick without the
     30 s loop."""
@@ -356,25 +436,28 @@ async def _idle_watcher_tick() -> str:
         # Comfy down — nothing to release; keep the clock parked.
         _last_activity_monotonic = None
         return "down"
-    busy = bool(
-        snapshot.get("queue_running")
-        or snapshot.get("queue_pending")
-        or _active_connections > 0
-    )
-    if busy:
+    if snapshot.get("queue_running") or snapshot.get("queue_pending"):
+        # Queued or executing work is the authority: it resets the timer, and a
+        # running job is never stopped. Traffic does not do this any more.
         _last_activity_monotonic = time.monotonic()
         return "busy"
+    if _clients_preparing > 0:
+        # A client is inside the wake pipeline (probe, slot wait, VRAM gate,
+        # upstream connect) and its request has not reached Comfy yet. Defer by
+        # one tick so the release cannot cut it off — but do NOT reset the
+        # clock: an accepted connection is not work either.
+        return "deferred"
     if _last_activity_monotonic is None:
         _last_activity_monotonic = time.monotonic()
         return "idle"
-    if (time.monotonic() - _last_activity_monotonic) > idle_seconds:
-        logger.info(
-            "Comfy idle for %.0fs (limit %ds) — releasing",
-            time.monotonic() - _last_activity_monotonic,
-            idle_seconds,
-        )
-        stopped = await stop_comfy()
-        return "stopped" if stopped else "stop_failed"
+    idle_for = time.monotonic() - _last_activity_monotonic
+    if idle_for > idle_seconds:
+        if await stop_comfy():
+            # One decision line per stop: the operator's answer to "why did
+            # Comfy go down?" — and the idle budget that was configured.
+            logger.info("Comfy stopped after %.0f s idle", idle_for)
+            return "stopped"
+        return "stop_failed"
     return "idle"
 
 
@@ -391,14 +474,23 @@ async def _idle_watcher_loop() -> None:
 # ------------------------------------------------------------------ wake proxy
 
 
-async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+async def _pipe(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    *,
+    sniff: _WorkSniffer | None = None,
+) -> None:
     """Pump bytes one direction; give up after connection silence.
 
     A peer that vanishes without a FIN (dropped websocket, hung tab) would
-    otherwise pin ``_active_connections`` up forever and defeat the idle
-    release — so a connection silent for
+    otherwise pin its connection slot up forever — so a connection silent for
     ``CARETAKER_COMFY_CONN_IDLE_TIMEOUT`` seconds (default 300; 0 = never) is
-    closed from our side. Comfy's own ws client reconnects transparently."""
+    closed from our side. Comfy's own ws client reconnects transparently.
+
+    ``sniff`` (client → upstream only) sees each chunk *before* it is
+    forwarded: a submission is recorded as work before Comfy can act on it, and
+    every chunk is still passed through unchanged — nothing is buffered, so the
+    proxy adds no latency."""
     conn_idle = _env_int("CARETAKER_COMFY_CONN_IDLE_TIMEOUT", 300)
     try:
         while True:
@@ -408,6 +500,8 @@ async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> N
                 chunk = await reader.read(65536)
             if not chunk:
                 break
+            if sniff is not None:
+                sniff.feed(chunk)
             writer.write(chunk)
             await writer.drain()
     except TimeoutError:
@@ -897,20 +991,44 @@ async def _handle_client(
     client_reader: asyncio.StreamReader,
     client_writer: asyncio.StreamWriter,
 ) -> None:
-    """Wake Comfy on an incoming connection, then pump bytes both ways."""
-    global _active_connections
-    mark_used()
-    _active_connections += 1
+    """Wake Comfy on an incoming connection, then pump bytes both ways.
+
+    A connection is not activity: this handler never touches the idle clock
+    (that is what let a polling client keep Comfy alive forever). What the
+    connection *carries* is recognised as it passes — ``_WorkSniffer`` — and
+    only a job submission resets the clock. While the connection is still in
+    the wake pipeline it is counted in ``_clients_preparing`` instead, so the
+    watcher defers a stop that would cut the request off, without treating the
+    connection as work."""
+    global _clients_preparing
+    _clients_preparing += 1
     try:
-        await _handle_client_inner(client_reader, client_writer)
+        prepared = await _prepare_upstream(client_reader, client_writer)
     finally:
-        _active_connections -= 1
+        _clients_preparing -= 1
+    if prepared is None:
+        return
+    upstream_reader, upstream_writer, sem = prepared
+    try:
+        to_upstream = asyncio.create_task(
+            _pipe(client_reader, upstream_writer, sniff=_WorkSniffer(mark_used))
+        )
+        to_client = asyncio.create_task(_pipe(upstream_reader, client_writer))
+        await asyncio.gather(to_upstream, to_client, return_exceptions=True)
+    finally:
+        _release_slot(sem)
 
 
-async def _handle_client_inner(
+async def _prepare_upstream(
     client_reader: asyncio.StreamReader,
     client_writer: asyncio.StreamWriter,
-) -> None:
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter, asyncio.Semaphore] | None:
+    """Wake/gate/slot/connect. Returns the upstream pair plus the held slot, or
+    None when the connection was already answered (503 or closed) and must not
+    be pumped.
+
+    Nothing here marks work: the client's request has not been read yet, so
+    what it is remains unknown until the pump classifies it."""
     internal_host, internal_port = upstream_target()
     comfy_up = await _queue_snapshot() is not None
     if not comfy_up:
@@ -929,11 +1047,11 @@ async def _handle_client_inner(
                     "⚠️ Comfy wake proxy: not starting comfy — %s", gate_error["message"]
                 )
                 await _synthetic_503(client_reader, client_writer, gate_error)
-                return
+                return None
         logger.info("Comfy wake proxy: connection on the public port — starting Comfy")
         if not await start_comfy():
             client_writer.close()
-            return
+            return None
     ok, sem = await _acquire_slot(_slot_wait_timeout())
     if not ok:
         await _synthetic_503(
@@ -941,7 +1059,8 @@ async def _handle_client_inner(
             client_writer,
             {"error": "comfy_slot_timeout", "message": "Comfy proxy slot wait timed out"},
         )
-        return
+        return None
+    handed_over = False
     try:
         # The gate runs INSIDE the slot (and is lock-serialized) so probing
         # and /free nudges stay bounded by max_concurrent instead of fanning
@@ -949,7 +1068,7 @@ async def _handle_client_inner(
         gate_error = await _vram_gate()
         if gate_error is not None:
             await _synthetic_503(client_reader, client_writer, gate_error)
-            return
+            return None
         try:
             upstream_reader, upstream_writer = await asyncio.open_connection(
                 internal_host, int(internal_port)
@@ -957,12 +1076,15 @@ async def _handle_client_inner(
         except Exception as exc:  # noqa: BLE001 — comfy refusing after a "successful" start
             logger.warning("Comfy wake proxy: upstream connect failed: %r", exc)
             client_writer.close()
-            return
-        to_upstream = asyncio.create_task(_pipe(client_reader, upstream_writer))
-        to_client = asyncio.create_task(_pipe(upstream_reader, client_writer))
-        await asyncio.gather(to_upstream, to_client, return_exceptions=True)
+            return None
+        handed_over = True
+        return upstream_reader, upstream_writer, sem
     finally:
-        _release_slot(sem)
+        # The caller owns the permit once the pump (and the connection's
+        # lifetime) starts; every earlier exit releases it here, including an
+        # exception from the 503 path.
+        if not handed_over:
+            _release_slot(sem)
 
 
 async def start_proxy() -> None:

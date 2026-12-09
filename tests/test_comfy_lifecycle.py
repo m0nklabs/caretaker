@@ -4,6 +4,8 @@ the next request)."""
 
 import asyncio
 import contextlib
+import json
+import logging
 import socket
 import time
 
@@ -15,6 +17,7 @@ from caretaker import comfy as comfy_mod
 @pytest.fixture(autouse=True)
 def _fresh_state():
     comfy_mod._last_activity_monotonic = None
+    comfy_mod._clients_preparing = 0
     comfy_mod._proxy_server = None
     comfy_mod._enabled = False
     comfy_mod._slot_semaphore = None
@@ -240,11 +243,11 @@ async def test_unbindable_port_degrades_instead_of_boot_failure(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_silent_connection_times_out_and_releases(monkeypatch, allow_test_listener):
-    """An abandoned connection (no bytes, no FIN) must not pin the idle
-    release forever — the pipe closes after the silence budget."""
+    """An abandoned connection (no bytes, no FIN) must not pin its connection
+    slot forever — the pipe closes after the silence budget."""
     _env(monkeypatch)
     monkeypatch.setenv("CARETAKER_COMFY_CONN_IDLE_TIMEOUT", "1")
-    comfy_mod._active_connections = 1
+
     async def black_hole(reader, writer):
         await asyncio.sleep(60)  # holds the connection open, never sends
 
@@ -265,29 +268,6 @@ async def test_silent_connection_times_out_and_releases(monkeypatch, allow_test_
     client_writer.close()
     server.close()
     upstream_writer.close()
-    comfy_mod._active_connections = 0
-
-
-@pytest.mark.asyncio
-async def test_open_connection_blocks_idle_stop(monkeypatch):
-    """A client holding an open proxied session (web UI / websocket) counts as
-    activity — the backend must not be stopped underneath it."""
-    _env(monkeypatch, CARETAKER_COMFY_IDLE_SECONDS="5")
-    async def snap():
-        return {"queue_running": [], "queue_pending": []}  # queue empty
-
-    monkeypatch.setattr(comfy_mod, "_queue_snapshot", snap)
-    stops = []
-
-    async def ok_stop():
-        stops.append(1)
-        return True
-
-    monkeypatch.setattr(comfy_mod, "stop_comfy", ok_stop)
-    comfy_mod._last_activity_monotonic = time.monotonic() - 999
-    comfy_mod._active_connections = 1  # a client is connected
-    assert await comfy_mod._idle_watcher_tick() == "busy"
-    assert stops == []
 
 
 def test_malformed_env_falls_back_to_defaults(monkeypatch):
@@ -1619,7 +1599,7 @@ async def test_evict_prewake_release_failure_reports_and_never_starts(monkeypatc
     monkeypatch.setattr(comfy_mod, "start_comfy", fake_start)
 
     writer = _FakeWriter()
-    await comfy_mod._handle_client_inner(_EofReader(), writer)
+    assert await comfy_mod._prepare_upstream(_EofReader(), writer) is None
 
     body = writer.body()
     assert b"503 Service Unavailable" in body
@@ -1666,7 +1646,7 @@ async def test_wait_policy_never_releases_strata(monkeypatch):
     monkeypatch.setattr(comfy_mod, "start_comfy", fake_start)
 
     writer = _FakeWriter()
-    await comfy_mod._handle_client_inner(_EofReader(), writer)
+    assert await comfy_mod._prepare_upstream(_EofReader(), writer) is None
 
     assert b"503 Service Unavailable" in writer.body()
     assert events == ["comfy_start"]  # the historical start-then-gate order
@@ -1946,3 +1926,337 @@ async def test_evict_concurrent_wake_rechecks_readiness_inside_the_gate(
     assert releases == [1]  # B did not release another engine on stale knowledge
     assert state["nudged"] is True  # B reclaimed comfy's cache instead
     assert comfy_mod._evict_count == 1
+
+
+# --- the idle clock counts work, not traffic (operator finding, 2026-12-09) ---
+#
+# With the wake proxy enabled, every proxied connection used to reset the idle
+# clock — including a client that only polls ``GET /queue`` — so Comfy was never
+# stopped while ``comfy-mcp`` polled the public port. The documented contract
+# (module docstring, mechanism 1) says the queue snapshot is the authority and
+# only work resets the timer. These pins use the operator's real shape: a fake
+# upstream whose ``/queue`` always reports empty, a client polling the public
+# port, and the watcher's own clock.
+#
+# This inverts the earlier pin ``test_open_connection_blocks_idle_stop`` ("a
+# client is connected -> busy"), which is exactly the behaviour that kept Comfy
+# alive forever. An open connection is now covered by two narrower things: a
+# running job in the queue, and the one-tick deferral for a request that is
+# still inside the wake pipeline.
+
+
+async def _fake_comfy_upstream(allow_test_listener, state=None):
+    """A real HTTP upstream standing in for Comfy.
+
+    ``state`` is read on every request, so a pin can move a job into
+    ``queue_running`` between two ticks exactly as Comfy would. Polls and
+    submissions both answer 200, so a proxied client can really poll and really
+    submit. Returns ``(server, port, handler)`` — ``handler`` lets a pin bring
+    the backend "back" on the same port, like the real start command does.
+    """
+    state = {"running": [], "pending": []} if state is None else state
+
+    async def handle(reader, writer):
+        try:
+            while True:
+                head = await reader.readuntil(b"\r\n\r\n")
+                parts = head.split(b"\r\n", 1)[0].decode("latin-1").split()
+                path = parts[1].split("?", 1)[0] if len(parts) > 1 else "/"
+                if path.startswith("/queue"):
+                    body = json.dumps(
+                        {"queue_running": state["running"], "queue_pending": state["pending"]}
+                    )
+                else:
+                    body = json.dumps({"prompt_id": "p1", "number": 1})
+                payload = body.encode()
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                    + str(len(payload)).encode()
+                    + b"\r\n\r\n"
+                    + payload
+                )
+                await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError, OSError):
+            pass
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    allow_test_listener(server)
+    return server, server.sockets[0].getsockname()[1], handle
+
+
+def _point_comfy_at(monkeypatch, port):
+    """Both the probe URL and the forward target are the fake upstream."""
+    url = f"http://127.0.0.1:{port}"
+    monkeypatch.setenv("CARETAKER_COMFY_URL", url)
+    monkeypatch.setenv("CARETAKER_COMFY_INTERNAL_URL", url)
+
+
+async def _read_response(reader):
+    head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=10)
+    text = head.decode("latin-1")
+    length = 0
+    for line in text.split("\r\n"):
+        if line.lower().startswith("content-length:"):
+            length = int(line.split(":", 1)[1])
+    body = await asyncio.wait_for(reader.readexactly(length), timeout=10) if length else b""
+    return int(text.split()[1]), body
+
+
+async def _poll_queue(port, *, path="/queue"):
+    """One read-only poll through the public (proxied) port."""
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        writer.write(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".encode())
+        await writer.drain()
+        return await _read_response(reader)
+    finally:
+        writer.close()
+
+
+async def _submit_prompt(port, *, path="/prompt"):
+    """One job submission through the public (proxied) port."""
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    body = b'{"prompt": {}}'
+    try:
+        writer.write(
+            f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\n\r\n".encode()
+            + body
+        )
+        await writer.drain()
+        return await _read_response(reader)
+    finally:
+        writer.close()
+
+
+async def _wait_until(predicate, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("condition not reached in time")
+
+
+class _StopRecorder:
+    """Stand-in for the shell seam that runs the configured start/stop commands
+    (the unit-test I/O sandbox forbids spawning one)."""
+
+    def __init__(self):
+        self.calls = []
+        self.on_start = None
+
+    async def __call__(self, command, *, label):
+        self.calls.append((label, command))
+        if label == "start" and self.on_start is not None:
+            await self.on_start()
+        return True
+
+    def labels(self):
+        return [label for label, _command in self.calls]
+
+
+@pytest.mark.asyncio
+async def test_polling_client_never_resets_the_idle_clock(
+    monkeypatch, caplog, proxy_listener, allow_test_listener
+):
+    """Red→green for the operator's aikvm3 measurement.
+
+    ``/queue`` is always empty and a client polls the public port. Poll traffic
+    must not move the clock, and a poll connection that is still open must not
+    keep the watcher from firing — so the configured stop command runs exactly
+    once, at the window.
+    """
+    _env(monkeypatch, CARETAKER_COMFY_IDLE_SECONDS="5")
+    upstream, up_port, _handle = await _fake_comfy_upstream(allow_test_listener)
+    _point_comfy_at(monkeypatch, up_port)
+    shell = _StopRecorder()
+    monkeypatch.setattr(comfy_mod, "_shell", shell)
+    port = await proxy_listener()
+
+    # Five poll round-trips, each its own short connection.
+    comfy_mod._last_activity_monotonic = time.monotonic()
+    clock_before = comfy_mod._last_activity_monotonic
+    for _ in range(5):
+        status, body = await _poll_queue(port)
+        assert status == 200
+        assert json.loads(body)["queue_running"] == []
+    assert comfy_mod._last_activity_monotonic == clock_before, "a poll reset the idle clock"
+    assert shell.calls == []
+
+    # A client that keeps its poll connection open is not activity either: with
+    # the budget expired the stop fires — once.
+    held_reader, held_writer = await asyncio.open_connection("127.0.0.1", port)
+    held_writer.write(b"GET /queue HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+    await held_writer.drain()
+    assert (await _read_response(held_reader))[0] == 200
+    caplog.set_level(logging.INFO, logger="caretaker.comfy")
+    comfy_mod._last_activity_monotonic = time.monotonic() - 6  # past the 5 s budget
+    assert await comfy_mod._idle_watcher_tick() == "stopped"
+    assert shell.calls == [("stop", "echo stop")]  # exactly one stop, one command
+    # The operator can see why it went down — one decision line per stop.
+    assert caplog.text.count("Comfy stopped after") == 1
+    assert "Comfy stopped after 6 s idle" in caplog.text
+
+    held_writer.close()
+    upstream.close()
+
+
+@pytest.mark.asyncio
+async def test_job_submission_resets_the_clock_and_never_stops_a_running_job(
+    monkeypatch, proxy_listener, allow_test_listener
+):
+    """Work resets the timer: a recognised submission, and the job it queued.
+
+    The queue snapshot stays the authority — a run in ``queue_running`` is never
+    stopped, whatever the clock says.
+    """
+    _env(monkeypatch, CARETAKER_COMFY_IDLE_SECONDS="5")
+    state = {"running": [], "pending": []}
+    upstream, up_port, _handle = await _fake_comfy_upstream(allow_test_listener, state)
+    _point_comfy_at(monkeypatch, up_port)
+    shell = _StopRecorder()
+    monkeypatch.setattr(comfy_mod, "_shell", shell)
+    port = await proxy_listener()
+
+    stale = time.monotonic() - 999
+    # POST /prompt is a submission: it resets the clock ...
+    comfy_mod._last_activity_monotonic = stale
+    assert (await _submit_prompt(port))[0] == 200
+    assert comfy_mod._last_activity_monotonic > stale
+    assert time.monotonic() - comfy_mod._last_activity_monotonic < 5
+
+    # ... so is the prefixed /api/prompt surface ...
+    comfy_mod._last_activity_monotonic = stale
+    assert (await _submit_prompt(port, path="/api/prompt"))[0] == 200
+    assert comfy_mod._last_activity_monotonic > stale
+
+    # ... and the job it queued is what keeps the backend alive: an expired
+    # clock must never stop a run in progress.
+    state["running"] = [["p1", 1, 0, {}, {}, []]]
+    expired = time.monotonic() - 999
+    comfy_mod._last_activity_monotonic = expired
+    assert await comfy_mod._idle_watcher_tick() == "busy"
+    assert shell.calls == []  # never stopped mid-job
+    assert comfy_mod._last_activity_monotonic > expired
+    upstream.close()
+
+
+@pytest.mark.asyncio
+async def test_a_request_inside_the_wake_pipeline_defers_the_stop(
+    monkeypatch, proxy_listener, allow_test_listener
+):
+    """A client whose request the proxy has accepted but not yet forwarded must
+    not have Comfy stopped underneath it.
+
+    This is the narrow replacement for "an open connection is activity": the
+    tick defers while a request waits in the pipeline (probe, slot, gate,
+    upstream connect) — and, unlike work, a deferral does not move the clock.
+    """
+    _env(
+        monkeypatch,
+        CARETAKER_COMFY_IDLE_SECONDS="5",
+        CARETAKER_COMFY_MAX_CONCURRENT="1",
+        CARETAKER_COMFY_SLOT_WAIT_TIMEOUT="2",
+    )
+    upstream, up_port, _handle = await _fake_comfy_upstream(allow_test_listener)
+    _point_comfy_at(monkeypatch, up_port)
+    shell = _StopRecorder()
+    monkeypatch.setattr(comfy_mod, "_shell", shell)
+    port = await proxy_listener()
+
+    # The first client takes the single slot and keeps it (it is being served).
+    holder_reader, holder_writer = await asyncio.open_connection("127.0.0.1", port)
+    holder_writer.write(b"GET /queue HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+    await holder_writer.drain()
+    assert (await _read_response(holder_reader))[0] == 200
+    assert comfy_mod._slot_active == 1
+
+    # The second client is accepted and waits for the slot: its request has not
+    # reached Comfy yet, so the idle release must not cut it off.
+    waiter_reader, waiter_writer = await asyncio.open_connection("127.0.0.1", port)
+    waiter_writer.write(b"GET /queue HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+    await waiter_writer.drain()
+    await _wait_until(lambda: comfy_mod._slot_waiting == 1)
+    await _wait_until(lambda: comfy_mod._clients_preparing == 1)
+
+    clock = time.monotonic() - 999
+    comfy_mod._last_activity_monotonic = clock
+    assert await comfy_mod._idle_watcher_tick() == "deferred"
+    assert comfy_mod._last_activity_monotonic == clock, "a deferral moved the idle clock"
+    assert shell.calls == []
+
+    # The waiter's slot budget runs out; it is answered and the pipeline drains.
+    assert (await _read_response(waiter_reader))[0] == 503
+    await _wait_until(lambda: comfy_mod._clients_preparing == 0)
+    waiter_writer.close()
+    holder_writer.close()
+    upstream.close()
+
+
+@pytest.mark.asyncio
+async def test_idle_stop_is_followed_by_a_wake_on_the_next_connection(
+    monkeypatch, proxy_listener, allow_test_listener
+):
+    """The wake path survives the new clock: an idle-stopped Comfy is started
+    again by the next client connection, immediately after the stop."""
+    _env(monkeypatch, CARETAKER_COMFY_IDLE_SECONDS="5")
+    state = {"running": [], "pending": [], "up": True}
+    upstream, up_port, _handle = await _fake_comfy_upstream(allow_test_listener, state)
+    _point_comfy_at(monkeypatch, up_port)
+    shell = _StopRecorder()
+    monkeypatch.setattr(comfy_mod, "_shell", shell)
+
+    # "Down" is the fake's own readiness flag, not a closed port: a probe of a
+    # closed listener is real I/O the unit sandbox rejects, and the wake path is
+    # what this pin is about.
+    probe = comfy_mod._queue_snapshot
+
+    async def snapshot(timeout_s=5.0):
+        if not state["up"]:
+            return None
+        return await probe(timeout_s=timeout_s)
+
+    monkeypatch.setattr(comfy_mod, "_queue_snapshot", snapshot)
+    port = await proxy_listener()
+
+    # The watcher stops an idle Comfy (the stop command is configured).
+    comfy_mod._last_activity_monotonic = time.monotonic() - 6
+    assert await comfy_mod._idle_watcher_tick() == "stopped"
+    assert shell.calls == [("stop", "echo stop")]
+
+    # The stop command "ran": Comfy is down until the start command runs.
+    state["up"] = False
+
+    async def restart_upstream():
+        state["up"] = True
+
+    shell.on_start = restart_upstream
+
+    status, body = await _poll_queue(port)
+    assert status == 200  # the client was served after the wake
+    assert json.loads(body)["queue_running"] == []
+    assert shell.calls == [("stop", "echo stop"), ("start", "echo start")]
+    upstream.close()
+
+
+@pytest.mark.asyncio
+async def test_zero_budget_still_disables_the_stop_under_polling_traffic(
+    monkeypatch, proxy_listener, allow_test_listener
+):
+    """``IDLE_SECONDS=0`` stays the documented "never stop" switch, whatever
+    traffic the public port carries."""
+    _env(monkeypatch, CARETAKER_COMFY_IDLE_SECONDS="0")
+    upstream, up_port, _handle = await _fake_comfy_upstream(allow_test_listener)
+    _point_comfy_at(monkeypatch, up_port)
+    shell = _StopRecorder()
+    monkeypatch.setattr(comfy_mod, "_shell", shell)
+    port = await proxy_listener()
+
+    comfy_mod._last_activity_monotonic = time.monotonic() - 999
+    assert (await _poll_queue(port))[0] == 200
+    assert await comfy_mod._idle_watcher_tick() == "off"
+    assert shell.calls == []
+    upstream.close()
