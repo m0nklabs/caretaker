@@ -25,10 +25,15 @@ def _fresh_state():
     comfy_mod._vram_policy_warned = False
     comfy_mod._vram_gate_lock = asyncio.Lock()
     comfy_mod._llama_evict_hook = None
+    comfy_mod._strata_evict_hook = None
     comfy_mod._last_evict_monotonic = None
+    comfy_mod._last_evict_by_engine = {}
     comfy_mod._evict_count = 0
     comfy_mod._evict_task = None
+    comfy_mod._evict_running_engine = None
     yield
+    comfy_mod._llama_evict_hook = None
+    comfy_mod._strata_evict_hook = None
     if comfy_mod._proxy_server is not None:
         comfy_mod._proxy_server.close()
         comfy_mod._proxy_server = None
@@ -1103,12 +1108,13 @@ async def test_evict_tenure_blocks_repeat_unloads(monkeypatch):
 
     comfy_mod.set_llama_evict_hook(ok_evict)
     try:
-        comfy_mod._last_evict_monotonic = time.monotonic()  # evicted 0 s ago
+        # evicted 0 s ago — the tenure is per engine, so only llama is blocked
+        comfy_mod._last_evict_by_engine["llama"] = time.monotonic()
         assert await comfy_mod._vram_gate() is not None  # budget burns out waiting
         assert evictions == []  # tenure blocked the second unload
     finally:
         comfy_mod.set_llama_evict_hook(None)
-        comfy_mod._last_evict_monotonic = None
+        comfy_mod._last_evict_by_engine.clear()
 
 
 @pytest.mark.asyncio
@@ -1397,6 +1403,7 @@ async def test_stalled_evict_hook_does_not_block_the_next_connection(monkeypatch
         # The abandoned hook is detached (still pending), never stacked twice.
         assert comfy_mod._evict_task is not None
         assert not comfy_mod._evict_task.done()
+        assert comfy_mod._evict_running_engine == "llama"  # named while it drains
     finally:
         if second is not None and not second.done():
             second.cancel()
@@ -1438,3 +1445,504 @@ async def test_eviction_completing_after_the_budget_is_recorded_once(monkeypatch
         assert comfy_mod._last_evict_monotonic is not None
     finally:
         await _drop_stalled_evict_hook()
+
+
+# --- evict policy: Strata, the other engine on this host --------------------
+#
+# The arbiter used to evict llama only. On this host the warm engine is often
+# Strata (24 GB across two cards, freed by its own 600 s idle timer), so a comfy
+# wake waited for that timer instead of claiming the GPU. Strata is now a
+# second, ordered candidate released through its own surface (never a shell
+# command, never a second controller) — and, because its only release path is a
+# process-group drain that can fail, the wake gate runs BEFORE comfy starts: a
+# release that fails, or whose result cannot be confirmed, answers 503 instead
+# of starting comfy on top of the engine that still holds the VRAM.
+
+
+class _FakeWriter:
+    """Minimal StreamWriter double: a rejected wake writes and closes."""
+
+    def __init__(self) -> None:
+        self.chunks: list[bytes] = []
+        self.closed = False
+
+    def write(self, data) -> None:
+        self.chunks.append(data)
+
+    async def drain(self) -> None:
+        return None
+
+    def close(self) -> None:
+        self.closed = True
+
+    async def wait_closed(self) -> None:
+        return None
+
+    def body(self) -> bytes:
+        return b"".join(self.chunks)
+
+
+class _EofReader:
+    """Minimal StreamReader double: no inbound bytes, immediate EOF."""
+
+    async def read(self, _size: int = -1) -> bytes:
+        return b""
+
+
+def _comfy_down(monkeypatch) -> None:
+    """Comfy never answers: the pre-start pass keeps its pre-start shape."""
+
+    async def snap():
+        return None
+
+    monkeypatch.setattr(comfy_mod, "_queue_snapshot", snap)
+
+
+@pytest.mark.asyncio
+async def test_evict_prewake_releases_strata_then_starts_comfy(
+    monkeypatch, proxy_listener, allow_test_listener
+):
+    """RED→GREEN: comfy down + Strata warm + ``evict`` -> ONE Strata release, and
+    comfy starts only after it landed.
+
+    On the llama-only head this wake starts comfy immediately and has no Strata
+    release path at all; the assertion is on the call sequence (release called
+    once, start after it), not on a status field.
+    """
+    _env(
+        monkeypatch,
+        CARETAKER_COMFY_VRAM_MIN_FREE_MB="1000",
+        CARETAKER_COMFY_VRAM_POLICY="evict",
+        CARETAKER_COMFY_VRAM_WAIT_SECONDS="15",
+    )
+    monkeypatch.delenv("CARETAKER_COMFY_EVICT_MIN_TENURE_S", raising=False)
+
+    # comfy is down until this wake starts it; after that it is up and idle.
+    state = {"comfy_up": False}
+
+    async def snap():
+        if not state["comfy_up"]:
+            return None
+        return {"queue_running": [], "queue_pending": []}
+
+    monkeypatch.setattr(comfy_mod, "_queue_snapshot", snap)
+
+    events: list[str] = []
+    strata_free = asyncio.Event()
+
+    async def release():
+        events.append("strata_release")
+        strata_free.set()
+
+    comfy_mod.set_strata_evict_hook(release)
+
+    async def fake_probe():
+        return 5000 if strata_free.is_set() else 500
+
+    monkeypatch.setattr(comfy_mod, "_probe_free_vram_mb", fake_probe)
+
+    async def fake_start():
+        # A COMPLETED release is recorded before comfy claims the GPU; a
+        # requested-but-unfinished release is not freed memory.
+        assert comfy_mod._evict_count == 1, "comfy started before the release completed"
+        events.append("comfy_start")
+        state["comfy_up"] = True
+        return True
+
+    monkeypatch.setattr(comfy_mod, "start_comfy", fake_start)
+
+    async def echo(reader, writer):
+        data = await reader.read(100)
+        writer.write(data.upper())
+        await writer.drain()
+        writer.close()
+
+    upstream = await asyncio.start_server(echo, "127.0.0.1", 0)
+    allow_test_listener(upstream)
+    monkeypatch.setenv(
+        "CARETAKER_COMFY_URL", f"http://127.0.0.1:{upstream.sockets[0].getsockname()[1]}"
+    )
+    port = await proxy_listener()
+
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    writer.write(b"ping")
+    await writer.drain()
+    assert await asyncio.wait_for(reader.read(100), timeout=15) == b"PING"
+    writer.close()
+    upstream.close()
+
+    assert events == ["strata_release", "comfy_start"]  # once, and in that order
+    assert comfy_mod._evict_count == 1
+    assert comfy_mod._last_evict_monotonic is not None
+
+
+@pytest.mark.asyncio
+async def test_evict_prewake_release_failure_reports_and_never_starts(monkeypatch):
+    """A failed Strata release is reported (503) and comfy is never started.
+
+    The release verdict is never trusted as proof of free memory: the pass
+    degrades to probe-only waiting, never retries the release, and the wake ends
+    in the 503 rather than starting comfy over the engine it could not free.
+    """
+    _env(
+        monkeypatch,
+        CARETAKER_COMFY_VRAM_MIN_FREE_MB="1000",
+        CARETAKER_COMFY_VRAM_POLICY="evict",
+        CARETAKER_COMFY_VRAM_WAIT_SECONDS="5",
+    )
+    monkeypatch.delenv("CARETAKER_COMFY_EVICT_MIN_TENURE_S", raising=False)
+
+    async def snap():
+        return None  # comfy stays down: this wake must not start it
+
+    monkeypatch.setattr(comfy_mod, "_queue_snapshot", snap)
+
+    releases: list[int] = []
+
+    async def failing_release():
+        releases.append(1)
+        raise RuntimeError("strata did not stop")
+
+    comfy_mod.set_strata_evict_hook(failing_release)
+
+    async def low_probe():
+        return 500
+
+    monkeypatch.setattr(comfy_mod, "_probe_free_vram_mb", low_probe)
+
+    starts: list[int] = []
+
+    async def fake_start():
+        starts.append(1)
+        return True
+
+    monkeypatch.setattr(comfy_mod, "start_comfy", fake_start)
+
+    writer = _FakeWriter()
+    await comfy_mod._handle_client_inner(_EofReader(), writer)
+
+    body = writer.body()
+    assert b"503 Service Unavailable" in body
+    assert b"comfy_vram_unavailable" in body
+    assert releases == [1]  # one attempt; a failed release is not retried in this wake
+    assert starts == []  # never start comfy on top of an engine it could not free
+    assert comfy_mod._evict_count == 0
+    assert comfy_mod._last_evict_monotonic is None
+
+
+@pytest.mark.asyncio
+async def test_wait_policy_never_releases_strata(monkeypatch):
+    """``wait`` stays untouched: no pre-wake release, no eviction, start-first kept."""
+    _env(
+        monkeypatch,
+        CARETAKER_COMFY_VRAM_MIN_FREE_MB="1000",
+        CARETAKER_COMFY_VRAM_WAIT_SECONDS="3",
+    )
+    monkeypatch.delenv("CARETAKER_COMFY_VRAM_POLICY", raising=False)  # default: wait
+
+    releases: list[int] = []
+
+    async def release():
+        releases.append(1)
+
+    comfy_mod.set_strata_evict_hook(release)
+
+    async def low_probe():
+        return 500
+
+    monkeypatch.setattr(comfy_mod, "_probe_free_vram_mb", low_probe)
+    _comfy_down(monkeypatch)  # no live queue probe: comfy never answers here
+
+    # The gate itself refuses to release under wait, in the pre-wake shape too.
+    assert await comfy_mod._vram_gate(comfy_running=False) is not None
+    assert releases == []
+
+    events: list[str] = []
+
+    async def fake_start():
+        events.append("comfy_start")
+        return True
+
+    monkeypatch.setattr(comfy_mod, "start_comfy", fake_start)
+
+    writer = _FakeWriter()
+    await comfy_mod._handle_client_inner(_EofReader(), writer)
+
+    assert b"503 Service Unavailable" in writer.body()
+    assert events == ["comfy_start"]  # the historical start-then-gate order
+    assert releases == []  # and no release path at all under wait
+    assert comfy_mod._evict_count == 0
+
+
+@pytest.mark.asyncio
+async def test_evict_releases_llama_before_strata(monkeypatch):
+    """Both candidates armed: llama is released first, Strata only after that
+    release completed and the probe still shows a shortfall."""
+    _env(
+        monkeypatch,
+        CARETAKER_COMFY_VRAM_MIN_FREE_MB="1000",
+        CARETAKER_COMFY_VRAM_POLICY="evict",
+        CARETAKER_COMFY_VRAM_WAIT_SECONDS="20",
+    )
+    monkeypatch.delenv("CARETAKER_COMFY_EVICT_MIN_TENURE_S", raising=False)
+
+    _comfy_down(monkeypatch)  # the pre-start pass stays pre-start
+
+    events: list[str] = []
+
+    async def llama():
+        events.append("llama")
+
+    async def strata():
+        events.append("strata")
+
+    comfy_mod.set_llama_evict_hook(llama)
+    comfy_mod.set_strata_evict_hook(strata)
+
+    async def fake_probe():
+        return 5000 if "strata" in events else 500
+
+    monkeypatch.setattr(comfy_mod, "_probe_free_vram_mb", fake_probe)
+
+    assert await comfy_mod._vram_gate(comfy_running=False) is None
+    assert events == ["llama", "strata"]
+    assert comfy_mod._evict_count == 2
+
+
+@pytest.mark.asyncio
+async def test_evict_llama_only_frees_enough_and_leaves_strata_alone(monkeypatch):
+    """The llama path is unchanged: one llama release, and Strata is never
+    touched when that release already freed enough — never both blindly."""
+    _env(
+        monkeypatch,
+        CARETAKER_COMFY_VRAM_MIN_FREE_MB="1000",
+        CARETAKER_COMFY_VRAM_POLICY="evict",
+        CARETAKER_COMFY_VRAM_WAIT_SECONDS="20",
+    )
+    monkeypatch.delenv("CARETAKER_COMFY_EVICT_MIN_TENURE_S", raising=False)
+
+    _comfy_down(monkeypatch)  # the pre-start pass stays pre-start
+
+    events: list[str] = []
+
+    async def llama():
+        events.append("llama")
+
+    async def strata():
+        events.append("strata")
+
+    comfy_mod.set_llama_evict_hook(llama)
+    comfy_mod.set_strata_evict_hook(strata)
+
+    async def fake_probe():
+        return 5000 if events else 500
+
+    monkeypatch.setattr(comfy_mod, "_probe_free_vram_mb", fake_probe)
+
+    assert await comfy_mod._vram_gate(comfy_running=False) is None
+    assert events == ["llama"]  # exactly the previous llama-only sequence
+    assert comfy_mod._evict_count == 1
+    assert "strata" not in comfy_mod._last_evict_by_engine
+
+
+@pytest.mark.asyncio
+async def test_evict_concurrent_wake_attempts_release_once(monkeypatch):
+    """Two wake attempts in flight, one release: ``_vram_gate_lock`` serialises
+    the pass, so the second probes AFTER the first release and finds the GPU
+    free instead of stacking a second release."""
+    _env(
+        monkeypatch,
+        CARETAKER_COMFY_VRAM_MIN_FREE_MB="1000",
+        CARETAKER_COMFY_VRAM_POLICY="evict",
+        CARETAKER_COMFY_VRAM_WAIT_SECONDS="30",
+    )
+    monkeypatch.delenv("CARETAKER_COMFY_EVICT_MIN_TENURE_S", raising=False)
+
+    _comfy_down(monkeypatch)  # the pre-start pass stays pre-start
+
+    release_started = asyncio.Event()
+    let_go = asyncio.Event()
+    free = asyncio.Event()
+    releases: list[int] = []
+
+    async def slow_release():
+        releases.append(1)
+        release_started.set()
+        await let_go.wait()
+        free.set()
+
+    comfy_mod.set_strata_evict_hook(slow_release)
+
+    async def fake_probe():
+        return 5000 if free.is_set() else 500
+
+    monkeypatch.setattr(comfy_mod, "_probe_free_vram_mb", fake_probe)
+
+    first = asyncio.create_task(comfy_mod._vram_gate(comfy_running=False))
+    await asyncio.wait_for(release_started.wait(), timeout=5)
+    second = asyncio.create_task(comfy_mod._vram_gate(comfy_running=False))
+    await asyncio.sleep(0.2)  # second is queued on the gate lock, not releasing
+    let_go.set()
+
+    assert await asyncio.wait_for(first, timeout=15) is None
+    assert await asyncio.wait_for(second, timeout=15) is None
+    assert releases == [1]  # one release for two wake attempts
+    assert comfy_mod._evict_count == 1
+
+
+@pytest.mark.asyncio
+async def test_evict_strata_eviction_updates_the_status_counters(monkeypatch):
+    """The existing counters record a Strata eviction too; status names the
+    armed candidates without leaking command lines or paths."""
+    _env(
+        monkeypatch,
+        CARETAKER_COMFY_VRAM_MIN_FREE_MB="1000",
+        CARETAKER_COMFY_VRAM_POLICY="evict",
+        CARETAKER_COMFY_VRAM_WAIT_SECONDS="10",
+    )
+    monkeypatch.delenv("CARETAKER_COMFY_EVICT_MIN_TENURE_S", raising=False)
+
+    _comfy_down(monkeypatch)  # the pre-start pass stays pre-start
+
+    freed = asyncio.Event()
+
+    async def release():
+        freed.set()
+
+    comfy_mod.set_strata_evict_hook(release)
+
+    async def fake_probe():
+        return 5000 if freed.is_set() else 500
+
+    monkeypatch.setattr(comfy_mod, "_probe_free_vram_mb", fake_probe)
+
+    assert await comfy_mod._vram_gate(comfy_running=False) is None
+    assert comfy_mod._evict_count == 1
+    assert comfy_mod._last_evict_by_engine.get("strata") is not None
+
+    def offline(request):
+        raise httpx.ConnectError("offline", request=request)
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        comfy_mod.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(offline), **kwargs),
+    )
+    status = await comfy_mod.astatus()
+    assert status["evict_count"] == 1
+    assert status["last_evict_epoch"] is not None
+    assert status["evict_hook_set"] is True
+    assert status["evict_hooks"] == ["strata"]  # engine names only: no commands, no paths
+    assert status["evict_in_flight"] is False
+    assert status["evict_in_flight_engine"] is None
+
+
+@pytest.mark.asyncio
+async def test_evict_concurrent_wake_rechecks_readiness_inside_the_gate(
+    monkeypatch, proxy_listener, allow_test_listener
+):
+    """Review finding (PR #57): a wake pass must not act on a stale "comfy down".
+
+    Two wakes can both observe comfy down; one starts it and its cache fills the
+    GPU again before the other's pass runs. The second pass must recheck
+    readiness inside the gate loop, nudge ``/free`` and proceed — not skip the
+    queue check on the stale observation, find the GPU short and answer 503.
+    """
+    _env(
+        monkeypatch,
+        CARETAKER_COMFY_VRAM_MIN_FREE_MB="1000",
+        CARETAKER_COMFY_VRAM_POLICY="evict",
+        CARETAKER_COMFY_VRAM_WAIT_SECONDS="8",
+        CARETAKER_COMFY_MAX_CONCURRENT="2",
+    )
+    monkeypatch.delenv("CARETAKER_COMFY_EVICT_MIN_TENURE_S", raising=False)
+
+    state = {"comfy_up": False, "cache_loaded": False, "nudged": False, "freed": False}
+
+    async def snap():
+        if not state["comfy_up"]:
+            return None
+        return {"queue_running": [], "queue_pending": []}
+
+    monkeypatch.setattr(comfy_mod, "_queue_snapshot", snap)
+
+    async def fake_probe():
+        if not state["comfy_up"]:
+            return 5000 if state["freed"] else 500
+        if state["cache_loaded"] and not state["nudged"]:
+            return 500  # comfy's own startup/queued job refilled the GPU
+        return 5000
+
+    monkeypatch.setattr(comfy_mod, "_probe_free_vram_mb", fake_probe)
+
+    releases: list[int] = []
+    freed = asyncio.Event()
+
+    async def release_strata():
+        releases.append(1)
+        state["freed"] = True
+        freed.set()
+
+    comfy_mod.set_strata_evict_hook(release_strata)
+
+    starts: list[int] = []
+
+    async def fake_start():
+        if state["comfy_up"]:
+            return True  # the real start_comfy re-probes before starting
+        starts.append(1)
+        state["comfy_up"] = True
+        state["cache_loaded"] = True
+        return True
+
+    monkeypatch.setattr(comfy_mod, "start_comfy", fake_start)
+
+    def transport_handler(request):
+        if request.url.path == "/free":
+            state["nudged"] = True
+        return httpx.Response(200, json={})
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        comfy_mod.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(transport_handler), **kwargs),
+    )
+
+    async def echo(reader, writer):
+        data = await reader.read(100)
+        writer.write(data.upper())
+        await writer.drain()
+        writer.close()
+
+    upstream = await asyncio.start_server(echo, "127.0.0.1", 0)
+    allow_test_listener(upstream)
+    monkeypatch.setenv(
+        "CARETAKER_COMFY_URL", f"http://127.0.0.1:{upstream.sockets[0].getsockname()[1]}"
+    )
+    port = await proxy_listener()
+
+    # Wake A observes comfy down and gets through: it releases Strata and starts
+    # comfy, whose cache refills the GPU.
+    a_reader, a_writer = await asyncio.open_connection("127.0.0.1", port)
+    a_writer.write(b"pingA")
+    await a_writer.drain()
+    await asyncio.wait_for(freed.wait(), timeout=10)  # A's release ran
+
+    # Wake B is accepted while comfy is still down (its readiness observation is
+    # the stale one) and has to wait for A's gate pass.
+    b_reader, b_writer = await asyncio.open_connection("127.0.0.1", port)
+    b_writer.write(b"pingB")
+    await b_writer.drain()
+
+    assert await asyncio.wait_for(a_reader.read(100), timeout=20) == b"PINGA"
+    assert await asyncio.wait_for(b_reader.read(100), timeout=20) == b"PINGB"
+    a_writer.close()
+    b_writer.close()
+    upstream.close()
+
+    assert starts == [1]  # one real start, not two
+    assert releases == [1]  # B did not release another engine on stale knowledge
+    assert state["nudged"] is True  # B reclaimed comfy's cache instead
+    assert comfy_mod._evict_count == 1
