@@ -18,6 +18,7 @@ from caretaker import comfy as comfy_mod
 def _fresh_state():
     comfy_mod._last_activity_monotonic = None
     comfy_mod._idle_holds = 0
+    comfy_mod._open_holds.clear()
     comfy_mod._proxy_server = None
     comfy_mod._enabled = False
     comfy_mod._slot_semaphore = None
@@ -1599,7 +1600,8 @@ async def test_evict_prewake_release_failure_reports_and_never_starts(monkeypatc
     monkeypatch.setattr(comfy_mod, "start_comfy", fake_start)
 
     writer = _FakeWriter()
-    assert await comfy_mod._prepare_upstream(_EofReader(), writer) is None
+    session = comfy_mod._ProxySession(_EofReader(), writer)
+    assert await comfy_mod._prepare_upstream(session) is False
 
     body = writer.body()
     assert b"503 Service Unavailable" in body
@@ -1646,7 +1648,8 @@ async def test_wait_policy_never_releases_strata(monkeypatch):
     monkeypatch.setattr(comfy_mod, "start_comfy", fake_start)
 
     writer = _FakeWriter()
-    assert await comfy_mod._prepare_upstream(_EofReader(), writer) is None
+    session = comfy_mod._ProxySession(_EofReader(), writer)
+    assert await comfy_mod._prepare_upstream(session) is False
 
     assert b"503 Service Unavailable" in writer.body()
     assert events == ["comfy_start"]  # the historical start-then-gate order
@@ -2701,3 +2704,233 @@ async def test_slow_chunked_submission_is_never_cut_off(
     finally:
         writer.close()
     upstream.close()
+
+
+# --- connection lifecycle: a disconnected client must not leak a socket or a
+# --- hold (operator finding caretaker#60, 2026-12-09)
+#
+# `_handle_client` waited for BOTH directions to finish before it let go of the
+# slot, and the client socket was only closed by the upstream→client pump. With
+# a client that disconnects after its response (what a polling client does), the
+# upstream direction keeps waiting for the next message — so the accepted socket
+# stays in CLOSE-WAIT, the only proxy slot stays taken, and every later client
+# queues behind it with its own hold open. The tick then defers forever, silently.
+
+
+def _close_wait_sockets(port):
+    """Count this process' CLOSE-WAIT sockets on ``port`` (from /proc/net/tcp*).
+
+    State 08 is TCP_CLOSE_WAIT: the peer sent FIN and we have not closed, which
+    is exactly what the operator measured on aikvm3."""
+    total = 0
+    for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(path, encoding="ascii") as handle:
+                rows = handle.read().splitlines()[1:]
+        except OSError:
+            continue
+        for row in rows:
+            fields = row.split()
+            if len(fields) < 4 or fields[3] != "08":
+                continue
+            try:
+                local_port = int(fields[1].rsplit(":", 1)[1], 16)
+            except (IndexError, ValueError):
+                continue
+            if local_port == port:
+                total += 1
+    return total
+
+
+async def _fake_comfy_keeps_connections(allow_test_listener, state=None):
+    """A fake upstream that behaves like a keep-alive server after our FIN.
+
+    Comfy does not close a half-closed keep-alive connection promptly (that is
+    what the operator observed), so the proxy must not depend on it: this fake
+    answers a complete request and then merely stops reading, holding the socket
+    open, while a peer that vanished leaves it waiting.
+    """
+    state = {"running": [], "pending": []} if state is None else state
+
+    async def handle(reader, writer):
+        try:
+            while True:
+                head = await reader.readuntil(b"\r\n\r\n")
+                body_len = 0
+                for line in head.decode("latin-1").split("\r\n")[1:]:
+                    name, _sep, value = line.partition(":")
+                    if name.strip().lower() == "content-length":
+                        body_len = int(value.strip() or 0)
+                if body_len:
+                    await reader.readexactly(body_len)
+                payload = json.dumps(
+                    {"queue_running": state["running"], "queue_pending": state["pending"]}
+                ).encode()
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                    + str(len(payload)).encode()
+                    + b"\r\n\r\n"
+                    + payload
+                )
+                await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError, OSError):
+            # The peer went away: keep the connection open, like a keep-alive
+            # server that has not noticed (or does not care). Longer than any
+            # assertion window here, so a leaked side is visible rather than
+            # resolved by this fake going away.
+            await asyncio.sleep(30)
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    allow_test_listener(server)
+    return server, server.sockets[0].getsockname()[1]
+
+
+@pytest.mark.asyncio
+async def test_client_that_gives_up_without_a_slot_is_closed_at_once(
+    monkeypatch, proxy_listener, allow_test_listener
+):
+    """Operator finding #60, in the shape that actually leaks.
+
+    A pooled keep-alive client holds the only slot. A second client queues for
+    it and then gives up (its FIN is what ``curl`` sends when it times out).
+    Nothing reads the client socket while it waits, so the handler used to leave
+    it in CLOSE-WAIT with its hold open for the whole slot budget — and that
+    pair is what kept the idle stop deferred forever.
+
+    The probe below is the operator's own evidence: state ``08`` on the proxy
+    port, ``_idle_holds > 0``, and a tick that answers ``deferred``.
+    """
+    _env(
+        monkeypatch,
+        CARETAKER_COMFY_IDLE_SECONDS="1",
+        CARETAKER_COMFY_MAX_CONCURRENT="1",
+        CARETAKER_COMFY_SLOT_WAIT_TIMEOUT="30",
+    )
+    upstream, up_port = await _fake_comfy_keeps_connections(allow_test_listener)
+    _point_comfy_at(monkeypatch, up_port)
+    shell = _StopRecorder()
+    monkeypatch.setattr(comfy_mod, "_shell", shell)
+    port = await proxy_listener()
+
+    # The pooled client: one successful poll, then it stays connected and idle.
+    pooled_reader, pooled_writer = await asyncio.open_connection("127.0.0.1", port)
+    pooled_writer.write(b"GET /queue HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+    await pooled_writer.drain()
+    assert (await _read_response(pooled_reader))[0] == 200
+    assert comfy_mod._slot_active == 1
+    assert comfy_mod._idle_holds == 0  # an idle keep-alive connection never holds
+
+    # The impatient client: queued for the slot, then gone.
+    waiter_reader, waiter_writer = await asyncio.open_connection("127.0.0.1", port)
+    waiter_writer.write(b"GET /queue HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+    await waiter_writer.drain()
+    await _wait_until(lambda: comfy_mod._slot_waiting == 1)
+    assert comfy_mod._idle_holds == 1
+
+    waiter_writer.close()
+    await waiter_writer.wait_closed()
+    waiter_reader.feed_eof()
+
+    # Its socket, its hold and its place in the queue go within a tick.
+    await _wait_until(lambda: comfy_mod._idle_holds == 0, timeout=2)
+    await _wait_until(lambda: comfy_mod._slot_waiting == 0, timeout=2)
+    await _wait_until(lambda: _close_wait_sockets(port) == 0, timeout=2)
+    assert comfy_mod._slot_active == 1  # the pooled client still owns its slot
+
+    # Nothing is waiting any more, so the idle stop is reachable again.
+    comfy_mod._last_activity_monotonic = time.monotonic() - 2
+    assert await comfy_mod._idle_watcher_tick() == "stopped"
+    assert shell.calls == [("stop", "echo stop")]
+    pooled_writer.close()
+    upstream.close()
+
+
+@pytest.mark.asyncio
+async def test_a_disconnected_client_does_not_pin_the_only_slot(
+    monkeypatch, proxy_listener, allow_test_listener
+):
+    """The hung-client symptom of #60, in its own right.
+
+    MAX_CONCURRENT=1: a client that disconnects mid-request must not keep the
+    only slot, or the next client waits for it while holding a deferral of its
+    own — which is how the idle stop became unreachable.
+    """
+    _env(
+        monkeypatch,
+        CARETAKER_COMFY_IDLE_SECONDS="1",
+        CARETAKER_COMFY_MAX_CONCURRENT="1",
+        CARETAKER_COMFY_SLOT_WAIT_TIMEOUT="5",
+    )
+    upstream, up_port = await _fake_comfy_keeps_connections(allow_test_listener)
+    _point_comfy_at(monkeypatch, up_port)
+    shell = _StopRecorder()
+    monkeypatch.setattr(comfy_mod, "_shell", shell)
+    port = await proxy_listener()
+
+    # A client that starts a submission and vanishes mid-body.
+    first_reader, first_writer = await asyncio.open_connection("127.0.0.1", port)
+    first_writer.write(
+        b"POST /prompt HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 40\r\n\r\n{}"
+    )
+    await first_writer.drain()
+    await asyncio.sleep(0.2)
+    first_writer.close()
+    await first_writer.wait_closed()
+    first_reader.feed_eof()
+
+    # The next client must be served, not queued behind a dead connection.
+    await _wait_until(lambda: comfy_mod._slot_active == 0, timeout=2)
+    status, _body = await asyncio.wait_for(_poll_queue(port), timeout=3)
+    assert status == 200
+
+    await _wait_until(lambda: comfy_mod._idle_holds == 0, timeout=5)
+    assert comfy_mod._idle_holds == 0
+    assert _close_wait_sockets(port) == 0
+
+    comfy_mod._last_activity_monotonic = time.monotonic() - 2
+    assert await comfy_mod._idle_watcher_tick() == "stopped"
+    assert shell.calls == [("stop", "echo stop")]
+    upstream.close()
+
+
+@pytest.mark.asyncio
+async def test_deferral_is_logged_and_bounded(monkeypatch, caplog, proxy_listener, allow_test_listener):
+    """A silent client must not be able to defer the stop forever, silently.
+
+    The deferral is correct for a real upload, so it logs why it happened; a
+    hold older than ``CARETAKER_COMFY_REQUEST_MAX_SECONDS`` is either a stuck
+    socket or a stalled client, and that one no longer defers the stop.
+    """
+    _env(
+        monkeypatch,
+        CARETAKER_COMFY_IDLE_SECONDS="1",
+        CARETAKER_COMFY_REQUEST_MAX_SECONDS="1",
+    )
+    upstream, up_port, _handle = await _fake_comfy_upstream(allow_test_listener)
+    _point_comfy_at(monkeypatch, up_port)
+    shell = _StopRecorder()
+    monkeypatch.setattr(comfy_mod, "_shell", shell)
+    port = await proxy_listener()
+    caplog.set_level(logging.INFO, logger="caretaker.comfy")
+
+    # A client that sends half a request head and then goes quiet for good.
+    _reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    writer.write(b"POST /pro")
+    await writer.drain()
+    await _wait_until(lambda: comfy_mod._idle_holds == 1)
+
+    comfy_mod._last_activity_monotonic = time.monotonic() - 2
+    assert await comfy_mod._idle_watcher_tick() == "deferred"
+    assert shell.calls == []
+    assert caplog.text.count("Comfy stop deferred: 1 connection(s) mid-request") == 1
+
+    # Past the bound the deferral stops: a stuck request cannot mute the release.
+    await asyncio.sleep(1.1)
+    assert await comfy_mod._idle_watcher_tick() == "stopped"
+    assert shell.calls == [("stop", "echo stop")]
+    assert "older than 1s" in caplog.text
+    writer.close()
+    upstream.close()
+
