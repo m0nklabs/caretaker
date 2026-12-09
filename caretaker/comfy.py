@@ -24,7 +24,11 @@ Two mechanisms live here:
    a request still sitting unread on the socket, or a body that is still
    uploading — defers the stop by one tick instead: it must not be cut off, but
    it does not move the clock either. A submission only counts as work once its
-   body has fully arrived, and a job in ``queue_running`` is never stopped.
+   body has fully arrived, and a job in ``queue_running`` is never stopped. A
+   hold that outlives ``CARETAKER_COMFY_REQUEST_MAX_SECONDS`` stops deferring
+   and is logged as a stuck socket or a stalled client, and every connection's
+   hold, slot and socket are folded exactly once by its session (caretaker#60: a
+   missing exit left CLOSE-WAIT sockets behind, and the stop deferred forever).
 
 2. **Wake proxy** — Comfy clients point at ``CARETAKER_COMFY_PROXY_PORT``
    (the public Comfy port); Comfy itself moves to the internal port. On an
@@ -50,6 +54,17 @@ Config (env, mirrors the TTS/STT module idiom):
                                     unauthenticated surface)
 - ``CARETAKER_COMFY_INTERNAL_URL``  the real Comfy URL behind the proxy
 - ``CARETAKER_COMFY_WAKE_TIMEOUT``  max seconds to wait for a cold start
+- ``CARETAKER_COMFY_CLOSE_GRACE``   seconds a *complete* request's answer may
+                                    still land after the client's side ended
+                                    (default 2; 0 = close at once). A client
+                                    that disconnects mid-request is closed at
+                                    once regardless — no answer is coming.
+- ``CARETAKER_COMFY_REQUEST_MAX_SECONDS`` how long one request may stay
+                                    partially received before it stops holding
+                                    the idle release off (default 600; 0 =
+                                    never). A real upload is bounded by
+                                    bandwidth, so past this it is a stuck socket
+                                    or a stalled client — and the tick says so.
 - ``CARETAKER_COMFY_CONN_IDLE_TIMEOUT``  per-connection silence budget before
                                     the proxy closes it (default 300; 0 =
                                     never) — an abandoned client must not pin
@@ -122,7 +137,13 @@ _enabled = False
 # request body can stream in for longer still, so the idle watcher must not stop
 # Comfy underneath either. This is a *deferral*, never activity — it does not
 # touch the idle clock (an open connection is not work; see ``_WorkSniffer``).
+#
+# ``_open_holds`` is the same population with each hold's age: a hold that is
+# older than ``CARETAKER_COMFY_REQUEST_MAX_SECONDS`` is a stuck socket or a
+# stalled client, not an upload, and must never defer the release silently for
+# good (caretaker#60).
 _idle_holds = 0
+_open_holds: set = set()
 # Connection-slot serialization (API/MCP clients wait on each other) + the
 # VRAM gate state surfaced through astatus().
 _slot_semaphore: asyncio.Semaphore | None = None
@@ -617,6 +638,32 @@ async def astatus() -> dict[str, Any]:
     }
 
 
+def _defer_for_open_holds() -> bool:
+    """Should an open hold defer the idle release? Logs either way.
+
+    A hold is normally a request genuinely on its way to Comfy, and the release
+    must wait for it. But a hold can also be a stuck socket or a client that
+    stalled, and a silent indefinite deferral is indistinguishable from a healthy
+    proxy — the operator spent twenty minutes on exactly that silence
+    (caretaker#60). So every deferral is logged once per tick, and holds older
+    than ``CARETAKER_COMFY_REQUEST_MAX_SECONDS`` stop deferring and are named."""
+    bound = _request_max_seconds()
+    now = time.monotonic()
+    stale = [hold for hold in list(_open_holds) if bound > 0 and now - hold.opened_at > bound]
+    fresh = len(_open_holds) - len(stale)
+    if stale:
+        logger.warning(
+            "⚠️ Comfy stop: %d connection hold(s) older than %ds — stuck socket or "
+            "stalled client, not deferring on them",
+            len(stale),
+            bound,
+        )
+    if fresh:
+        logger.info("Comfy stop deferred: %d connection(s) mid-request", fresh)
+        return True
+    return False
+
+
 async def _idle_watcher_tick() -> str:
     """One watcher pass: returns "stopped" | "stop_failed" | "busy" |
     "deferred" | "idle" | "down" | "off".
@@ -637,7 +684,7 @@ async def _idle_watcher_tick() -> str:
         # running job is never stopped. Traffic does not do this any more.
         _last_activity_monotonic = time.monotonic()
         return "busy"
-    if _idle_holds > 0:
+    if _idle_holds > 0 and _defer_for_open_holds():
         # A request the proxy has taken is not fully received yet: still inside
         # the wake pipeline, not yet classified, or still uploading its body.
         # Defer by one tick so the release cannot cut it off — but do NOT reset
@@ -685,10 +732,11 @@ class _IdleHold:
     exists to fix. Open and close are idempotent; the pump, its own finally and
     the handler all get to close it."""
 
-    __slots__ = ("_open",)
+    __slots__ = ("_open", "opened_at")
 
     def __init__(self) -> None:
         self._open = False
+        self.opened_at = 0.0
         self.open()
 
     def open(self) -> None:
@@ -696,7 +744,9 @@ class _IdleHold:
         if self._open:
             return
         self._open = True
+        self.opened_at = time.monotonic()
         _idle_holds += 1
+        _open_holds.add(self)
 
     def close(self) -> None:
         global _idle_holds
@@ -704,6 +754,129 @@ class _IdleHold:
             return
         self._open = False
         _idle_holds -= 1
+        _open_holds.discard(self)
+
+
+async def _close_writer(writer: Any) -> None:
+    """Close a socket and wait for the close to land.
+
+    ``close()`` alone schedules the FIN; not waiting leaves a socket that is
+    still open on our side. A CLOSE-WAIT is a socket we never closed, which is
+    exactly what the operator measured on 8033/8188 (caretaker#60)."""
+    if writer is None:
+        return
+    try:
+        writer.close()
+        wait_closed = getattr(writer, "wait_closed", None)
+        if wait_closed is not None:
+            await asyncio.wait_for(wait_closed(), timeout=1.0)
+    except Exception:  # A socket that is already gone is not a problem.
+        logger.debug("Comfy proxy: closing a socket failed", exc_info=True)
+
+
+class _ProxySession:
+    """Everything one accepted connection owns, folded exactly once.
+
+    Besides its bytes a proxied connection holds three things: an idle hold (a
+    deferral, never activity), a connection slot, and two sockets. Every way a
+    connection can end — a completed request/response, a client FIN mid-request,
+    a client that vanishes while queued for a slot, an upstream that closed, a
+    cancelled task — funnels through ``release_request_side()`` and ``close()``,
+    both idempotent. Nothing else may release the slot or close a socket, so no
+    path can leak one of the three: caretaker#60 was a missing exit, and it left
+    a CLOSE-WAIT socket plus an open hold behind every client that disconnected
+    while the handler was still waiting for a slot."""
+
+    def __init__(
+        self,
+        client_reader: asyncio.StreamReader,
+        client_writer: asyncio.StreamWriter,
+    ) -> None:
+        self.client_reader = client_reader
+        self.client_writer = client_writer
+        self.upstream_reader: asyncio.StreamReader | None = None
+        self.upstream_writer: asyncio.StreamWriter | None = None
+        self.sniff = _WorkSniffer(mark_used)
+        self.hold = _IdleHold()
+        self._sem: asyncio.Semaphore | None = None
+        self._released = False
+        self._closed = False
+
+    def client_gone(self) -> bool:
+        """True when the peer closed its side and left us nothing to serve.
+
+        ``_eof`` is set as soon as the peer's FIN arrives, even with request
+        bytes still buffered — where ``at_eof()`` stays False — so it is the
+        only signal that sees a client which sent a request and gave up waiting.
+        Private asyncio state, with the same documented degradation as the
+        semaphore drift check: without it the probe falls back to ``at_eof()``
+        and, if that is missing too, to "still there".
+
+        Deliberate limitation: a FIN that arrives *before* the request has been
+        forwarded is indistinguishable from a client that gave up (``curl`` at
+        its timeout, an abandoned ``nc``), and this treats it as gone. A client
+        that closes after its request was forwarded is unaffected: the pump
+        drains the answer for ``CARETAKER_COMFY_CLOSE_GRACE`` and then folds."""
+        transport = getattr(self.client_writer, "transport", None)
+        if transport is not None and getattr(transport, "is_closing", lambda: False)():
+            return True
+        eof = getattr(self.client_reader, "_eof", None)
+        if eof is not None:
+            return bool(eof)
+        at_eof = getattr(self.client_reader, "at_eof", None)
+        return bool(at_eof()) if at_eof is not None else False
+
+    def attach_slot(self, sem: asyncio.Semaphore) -> None:
+        self._sem = sem
+
+    def attach_upstream(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        self.upstream_reader = reader
+        self.upstream_writer = writer
+
+    def release_request_side(self) -> None:
+        """No more requests can arrive: fold the hold and the slot now.
+
+        The response direction may still be draining, but it needs neither, and
+        holding them until Comfy speaks again is what made the deferral stick."""
+        self.hold.close()
+        if self._released:
+            return
+        self._released = True
+        sem, self._sem = self._sem, None
+        if sem is not None:
+            _release_slot(sem)
+
+    async def close(self) -> None:
+        """Release what the connection held and close both sockets (idempotent)."""
+        self.release_request_side()
+        if self._closed:
+            return
+        self._closed = True
+        await _close_writer(self.client_writer)
+        await _close_writer(self.upstream_writer)
+
+
+def _half_close(writer: Any) -> bool:
+    """Send FIN without closing the read side; False when that is impossible.
+
+    ``StreamWriter.close()`` tears the whole socket down, so propagating a peer's
+    end of stream with it would kill the answer that is still coming the other
+    way — the reason a half-closing client used to lose its response. Only
+    sockets support this (not, say, an SSL transport), so it degrades to "cannot"
+    and the caller closes instead."""
+    write_eof = getattr(writer, "write_eof", None)
+    if write_eof is None:
+        return False
+    try:
+        write_eof()
+    except Exception:  # noqa: BLE001 — a transport without half-close support
+        # is not an error: the caller closes the socket instead.
+        return False
+    return True
 
 
 async def _pipe(
@@ -735,6 +908,7 @@ async def _pipe(
     design: the alternative is either cutting live uploads or letting an idle
     socket pin the release forever."""
     conn_idle = _env_int("CARETAKER_COMFY_CONN_IDLE_TIMEOUT", 300)
+    eof = False
     try:
         while True:
             if conn_idle > 0:
@@ -742,6 +916,7 @@ async def _pipe(
             else:
                 chunk = await reader.read(65536)
             if not chunk:
+                eof = True
                 break
             if sniff is not None:
                 sniff.feed(chunk)
@@ -763,10 +938,16 @@ async def _pipe(
     finally:
         if hold is not None:
             hold.close()  # never leave the release deferred behind a dead pipe
-        try:
-            writer.close()
-        except Exception:
-            logger.debug("Comfy proxy writer close failed", exc_info=True)
+        # A clean end of stream is a HALF-close: the other direction may still
+        # have an answer to deliver. Only an error or a silence timeout tears the
+        # socket down here; the session closes both ends when the conversation is
+        # over (and the idle release is already folded above, so nothing lingers
+        # on the relay's account).
+        if not (eof and _half_close(writer)):
+            try:
+                writer.close()
+            except Exception:
+                logger.debug("Comfy proxy writer close failed", exc_info=True)
 
 
 def upstream_target() -> tuple[str, int]:
@@ -788,6 +969,30 @@ def _max_concurrent() -> int:
 
 def _slot_wait_timeout() -> int:
     return _env_int("CARETAKER_COMFY_SLOT_WAIT_TIMEOUT", 300)
+
+
+def _close_grace() -> int:
+    """Seconds a complete request's answer may still land after the client's
+    side ended (default 2; 0 = close at once).
+
+    A client that half-closes after forwarding its request is entitled to the
+    response (RFC 9112 §9.6: a server may still answer), and the answer can only
+    arrive while the socket exists. Two seconds covers a normal answer on a LAN
+    or a home link; a client that disconnects mid-request is not affected by this
+    at all — that socket is closed at once, because no answer is coming."""
+    return max(0, _env_int("CARETAKER_COMFY_CLOSE_GRACE", 2))
+
+
+def _request_max_seconds() -> int:
+    """How long one request may stay partially received before the idle release
+    stops deferring to it (default 600; 0 = never give up).
+
+    A legitimate upload is bounded by bandwidth, not by the idle budget: Comfy's
+    own UI sends a few hundred KB and a large prompt graph is well under 10 MB,
+    so even on a 100 KB/s link a real request is minutes at worst. Ten minutes is
+    far beyond that — anything older is a stuck socket or a stalled client, and
+    the tick says so instead of deferring forever."""
+    return max(0, _env_int("CARETAKER_COMFY_REQUEST_MAX_SECONDS", 600))
 
 
 def _vram_min_free_mb() -> int:
@@ -1192,22 +1397,40 @@ async def _vram_gate(*, comfy_running: bool | None = None) -> dict[str, Any] | N
             await asyncio.sleep(2.0)
 
 
-async def _acquire_slot(timeout_s: int) -> tuple[bool, asyncio.Semaphore | None]:
-    """Acquire a connection slot; ``(False, None)`` on timeout. Tracks
-    active/waiting. Returns the acquired semaphore so the release credits the
-    exact instance — a mid-connection rebuild must not miscredit a permit."""
+#: How often a slot wait re-checks whether its client is still there. Small
+#: enough that a client which gives up is noticed at once, large enough that a
+#: queue of waiters costs nothing.
+_SLOT_POLL_SECONDS = 0.1
+
+
+async def _acquire_slot(
+    timeout_s: int, *, gone: Callable[[], bool] | None = None
+) -> tuple[bool, asyncio.Semaphore | None]:
+    """Acquire a connection slot; ``(False, None)`` on timeout or when ``gone``
+    reports the waiting client left.
+
+    Tracks active/waiting and returns the acquired semaphore, so the release
+    credits the exact instance — a mid-connection rebuild must not miscredit a
+    permit. The wait is polled rather than one long ``wait_for`` so a client that
+    disconnects while queued is dropped immediately: it used to stay in
+    CLOSE-WAIT with its hold open for the whole slot budget, which kept the idle
+    stop deferred (caretaker#60)."""
     global _slot_active, _slot_waiting
     sem = _get_slot_semaphore()
     started = time.monotonic()
+    deadline = None if timeout_s <= 0 else started + timeout_s
     _slot_waiting += 1
     try:
-        if timeout_s <= 0:
-            await sem.acquire()
-        else:
-            try:
-                await asyncio.wait_for(sem.acquire(), timeout=timeout_s)
-            except TimeoutError:
+        while True:
+            if gone is not None and gone():
                 return False, None
+            try:
+                await asyncio.wait_for(sem.acquire(), timeout=_SLOT_POLL_SECONDS)
+            except TimeoutError:
+                if deadline is not None and time.monotonic() >= deadline:
+                    return False, None
+                continue
+            break
     finally:
         _slot_waiting -= 1
     _slot_active += 1
@@ -1252,45 +1475,76 @@ async def _handle_client(
     connection *carries* is recognised as it passes — ``_WorkSniffer`` — and a
     fully received job submission is what resets the clock.
 
-    What the connection *holds* is an ``_IdleHold``, opened at accept and driven
-    by the pump: open while the request has not been read, reopened while a
-    request body is still arriving, closed once it is complete. That is a
-    deferral, not work — the clock does not move — and it is what keeps the
-    release from cutting off a request the proxy has already taken (including
-    the handoff gap before the pump runs, and a slow upload)."""
-    hold = _IdleHold()
+    What the connection *holds* is an ``_ProxySession``: its idle hold (a
+    deferral, never work), its slot and its two sockets. The session is closed in
+    this handler's ``finally``, whatever path the connection took — that is the
+    one guarantee caretaker#60 was missing."""
+    session = _ProxySession(client_reader, client_writer)
     try:
-        prepared = await _prepare_upstream(client_reader, client_writer)
-        if prepared is None:
+        if not await _prepare_upstream(session):
             return
-        upstream_reader, upstream_writer, sem = prepared
-        try:
-            to_upstream = asyncio.create_task(
-                _pipe(
-                    client_reader,
-                    upstream_writer,
-                    sniff=_WorkSniffer(mark_used),
-                    hold=hold,
-                )
-            )
-            to_client = asyncio.create_task(_pipe(upstream_reader, client_writer))
-            await asyncio.gather(to_upstream, to_client, return_exceptions=True)
-        finally:
-            _release_slot(sem)
+        await _pump(session)
     finally:
-        hold.close()
+        await session.close()
 
 
-async def _prepare_upstream(
-    client_reader: asyncio.StreamReader,
-    client_writer: asyncio.StreamWriter,
-) -> tuple[asyncio.StreamReader, asyncio.StreamWriter, asyncio.Semaphore] | None:
-    """Wake/gate/slot/connect. Returns the upstream pair plus the held slot, or
-    None when the connection was already answered (503 or closed) and must not
-    be pumped.
+async def _pump(session: _ProxySession) -> None:
+    """Pump both directions until either ends, then fold the session.
 
-    Nothing here marks work: the client's request has not been read yet, so
-    what it is remains unknown until the pump classifies it."""
+    The session lives exactly as long as the conversation does: whichever side
+    finishes ends it, so a client that disconnects is closed instead of waiting
+    for Comfy to speak again. The client's side is folded first — hold and slot
+    go the moment no more requests can arrive — and an *incomplete* request ends
+    the session at once, while a complete one still gets its answer delivered
+    within ``CARETAKER_COMFY_CLOSE_GRACE`` (RFC 9112: a server may answer a
+    half-closed client, and the socket has to exist for that)."""
+    to_upstream = asyncio.create_task(
+        _pipe(
+            session.client_reader,
+            session.upstream_writer,
+            sniff=session.sniff,
+            hold=session.hold,
+        )
+    )
+    to_client = asyncio.create_task(
+        _pipe(session.upstream_reader, session.client_writer)
+    )
+    try:
+        done, _pending = await asyncio.wait(
+            {to_upstream, to_client}, return_when=asyncio.FIRST_COMPLETED
+        )
+        if to_upstream in done:
+            # The client's side ended: no more requests can arrive, so its hold
+            # and its slot go now rather than when Comfy speaks again.
+            session.release_request_side()
+            # An INCOMPLETE request is over — nobody is left to read an answer,
+            # and this is the socket that used to stay in CLOSE-WAIT. A complete
+            # one may still have its answer in flight: give the response
+            # direction a bounded drain, or a half-closing client would lose it.
+            if to_client not in done and session.sniff.decided and not session.sniff.in_message:
+                grace = _close_grace()
+                if grace > 0:
+                    await asyncio.wait({to_client}, timeout=grace)
+    finally:
+        for task in (to_upstream, to_client):
+            task.cancel()
+        await asyncio.gather(to_upstream, to_client, return_exceptions=True)
+        session.release_request_side()
+
+
+async def _prepare_upstream(session: _ProxySession) -> bool:
+    """Wake/gate/slot/connect. True when the connection may be pumped.
+
+    False when it was already answered (503 or closed) — or when the client left
+    while we were waking Comfy or queued for a slot. The session folds the slot
+    and the hold on every path, so there is no early return that can leak them.
+
+    Nothing here marks work: the client's request has not been read yet, so what
+    it carries stays unknown until the pump classifies it."""
+    client_reader = session.client_reader
+    client_writer = session.client_writer
+    if session.client_gone():
+        return False
     internal_host, internal_port = upstream_target()
     comfy_up = await _queue_snapshot() is not None
     if not comfy_up:
@@ -1309,44 +1563,39 @@ async def _prepare_upstream(
                     "⚠️ Comfy wake proxy: not starting comfy — %s", gate_error["message"]
                 )
                 await _synthetic_503(client_reader, client_writer, gate_error)
-                return None
+                return False
         logger.info("Comfy wake proxy: connection on the public port — starting Comfy")
         if not await start_comfy():
-            client_writer.close()
-            return None
-    ok, sem = await _acquire_slot(_slot_wait_timeout())
+            return False
+    if session.client_gone():
+        return False  # a cold start can take a minute; the client may be gone
+    ok, sem = await _acquire_slot(_slot_wait_timeout(), gone=session.client_gone)
     if not ok:
+        if session.client_gone():
+            return False  # nobody left to answer: the session closes instead
         await _synthetic_503(
             client_reader,
             client_writer,
             {"error": "comfy_slot_timeout", "message": "Comfy proxy slot wait timed out"},
         )
-        return None
-    handed_over = False
+        return False
+    session.attach_slot(sem)
+    # The gate runs INSIDE the slot (and is lock-serialized) so probing
+    # and /free nudges stay bounded by max_concurrent instead of fanning
+    # out per waiting client.
+    gate_error = await _vram_gate()
+    if gate_error is not None:
+        await _synthetic_503(client_reader, client_writer, gate_error)
+        return False
     try:
-        # The gate runs INSIDE the slot (and is lock-serialized) so probing
-        # and /free nudges stay bounded by max_concurrent instead of fanning
-        # out per waiting client.
-        gate_error = await _vram_gate()
-        if gate_error is not None:
-            await _synthetic_503(client_reader, client_writer, gate_error)
-            return None
-        try:
-            upstream_reader, upstream_writer = await asyncio.open_connection(
-                internal_host, int(internal_port)
-            )
-        except Exception as exc:  # noqa: BLE001 — comfy refusing after a "successful" start
-            logger.warning("Comfy wake proxy: upstream connect failed: %r", exc)
-            client_writer.close()
-            return None
-        handed_over = True
-        return upstream_reader, upstream_writer, sem
-    finally:
-        # The caller owns the permit once the pump (and the connection's
-        # lifetime) starts; every earlier exit releases it here, including an
-        # exception from the 503 path.
-        if not handed_over:
-            _release_slot(sem)
+        upstream_reader, upstream_writer = await asyncio.open_connection(
+            internal_host, int(internal_port)
+        )
+    except Exception as exc:  # noqa: BLE001 — comfy refusing after a "successful" start
+        logger.warning("Comfy wake proxy: upstream connect failed: %r", exc)
+        return False
+    session.attach_upstream(upstream_reader, upstream_writer)
+    return True
 
 
 async def start_proxy() -> None:
