@@ -50,16 +50,31 @@ Config (env, mirrors the TTS/STT module idiom):
                                         off): connections proceed only when the
                                         GPU has at least this much free
 - ``CARETAKER_COMFY_VRAM_POLICY``       ``wait`` (default: nudge Comfy's /free
-                                        and re-probe) or ``fail`` (reject at
-                                        once with a 503)
+                                        and re-probe), ``fail`` (reject at
+                                        once with a 503) or ``evict`` (free the
+                                        memory another engine holds: llama
+                                        first, then Strata)
 - ``CARETAKER_COMFY_VRAM_WAIT_SECONDS`` gate budget before rejecting (default 120)
 - ``CARETAKER_COMFY_EVICT_MIN_TENURE_S`` anti-flap: minimum seconds between two
-                                        LLM evictions under the ``evict``
-                                        policy (default 180) — a queued comfy
-                                        burst must not unload/reload the LLM
-                                        on every request; the evicted LLM
-                                        re-loads itself on its next request
-                                        through the existing /ensure path
+                                        evictions *of the same engine* under the
+                                        ``evict`` policy (default 180) — a queued
+                                        comfy burst must not unload/reload an
+                                        engine on every request; the evicted
+                                        engine re-loads itself on its next
+                                        request through the existing ``/ensure``
+                                        (llama) or ``/strata/ensure`` path
+
+The ``evict`` policy is the cross-workload GPU arbiter. Comfy's own cache is
+released first (its ``/free`` nudge), and only when that is not enough — or
+cannot be asked, because Comfy is still down — does the gate release the engine
+holding the memory. Candidates are tried in a fixed order (see
+``_EVICT_ORDER``), one at a time, each only after the previous release
+*completed* and a fresh probe still reports a shortfall; each released engine
+carries its own anti-flap tenure. Because a release can fail or be
+unconfirmable, a wake that needs one gates BEFORE it starts Comfy: the wake then
+answers 503 instead of starting Comfy on top of the engine that still owns the
+VRAM. ``wait`` and ``fail`` never release another engine and keep their
+start-then-gate order unchanged.
 
 Mirrors the TTS/STT module contract: ``init()`` from server.py, a 30 s
 exception-proof watcher loop, and a ``status()`` for the control API.
@@ -104,21 +119,53 @@ _vram_policy_warned = False
 # loop may run at a time, or N clients turn the /free nudge into a herd that
 # can unload Comfy models mid-job.
 _vram_gate_lock = asyncio.Lock()
-# The evict-policy hook (cross-workload GPU arbiter, fase 2): when a proxied
-# comfy connection cannot get VRAM because the LLM owns it, the gate evicts
-# the llama backend via this hook and the next LLM request re-loads it
-# through the existing /ensure repair path. server.py injects
-# ``manager.unload`` at lifespan startup; the hook is a plain attribute so a
-# missing/injected manager degrades to a warning instead of a broken proxy.
+# The evict-policy hooks (cross-workload GPU arbiter): when a proxied comfy
+# connection cannot get VRAM because another engine owns it, the gate releases
+# that engine through its own owner's hook, and the next request re-loads it
+# (llama via /ensure, Strata via /strata/ensure). server.py wires
+# ``manager.unload`` and the Strata surface's ``release_strata`` at lifespan
+# startup; the hooks are plain attributes so a missing/injected manager degrades
+# to a warning instead of a broken proxy.
+#
+# Fixed candidate order, one release at a time, each only after the previous
+# one completed and a fresh probe still reports a shortfall:
+#
+# 1. ``llama`` — caretaker's primary engine and the arbiter's established
+#    target. ``Caretaker.unload`` is an in-process, lock-serialised stop with
+#    its own bookkeeping and VRAM-slot release; on a host where llama is not
+#    loaded it returns without process or network I/O. Keeping it first means
+#    the llama-only host observes exactly its previous call sequence, and a
+#    Strata occupant pays one cheap no-op instead of a process-group drain on
+#    the wrong engine.
+# 2. ``strata`` — released through the Strata surface's own ``release_strata``
+#    (never a shell command and never a second controller). It is the
+#    process-group drain: the expensive candidate, and the one that can fail on
+#    an engine this caretaker has no handle for.
+#
+# The exclusivity rules make at most one of them hold the GPU today, but the
+# gate does not assume that silently: with both armed, the second release is
+# attempted only on probe evidence that the first freed too little. A failed
+# release stops the escalation (the pass degrades to probe-only waiting), so a
+# broken exclusivity invariant is reported instead of silently starving the
+# wake.
 _llama_evict_hook: Callable[[], Awaitable[object]] | None = None
+_strata_evict_hook: Callable[[], Awaitable[object]] | None = None
+_EVICT_ORDER: tuple[str, ...] = ("llama", "strata")
+# Completion time of the latest eviction, for the status surface, plus the
+# per-engine tenure timestamps: evicting llama must not silence the Strata
+# release (different engines, different reload costs), and neither may a no-op
+# release of the engine that was already down block the engine that is warm.
 _last_evict_monotonic: float | None = None
+_last_evict_by_engine: dict[str, float] = {}
 _evict_count = 0
-# The eviction currently running, if any. The hook *is* a whole manager unload
-# (``stop()`` of a subprocess or ``systemctl stop``), so it is only ever waited
-# on until the gate's deadline — never cancelled (see ``_await_evict``) — and at
-# most ONE runs at a time: a second gate pass that finds it in flight waits its
-# own budget out instead of stacking unloads on the LLM.
+# The eviction currently running, if any. A hook *is* a whole engine unload
+# (``stop()`` of a subprocess or ``systemctl stop``, a Strata process-group
+# drain), so it is only ever waited on until the gate's deadline — never
+# cancelled (see ``_await_evict``) — and at most ONE runs at a time, whatever
+# the engine: a second gate pass that finds it in flight waits its own budget
+# out instead of stacking releases.
 _evict_task: asyncio.Future[bool] | None = None
+_evict_running_engine: str | None = None
 
 
 def _env(name: str, default: str) -> str:
@@ -275,8 +322,19 @@ async def astatus() -> dict[str, Any]:
             if _last_evict_monotonic is not None
             else None
         ),
-        "evict_hook_set": _llama_evict_hook is not None,
+        "evict_hook_set": bool(_armed_evict_candidates()),
+        # Engine names only: this surface never carries a command line, task
+        # name, host or internal path (see start_configured/stop_configured).
+        "evict_hooks": [engine for engine, _hook in _armed_evict_candidates()],
         "evict_in_flight": _evict_task is not None and not _evict_task.done(),
+        # Which candidate's release is still running (e.g. after the wait budget
+        # was exceeded and the client already got its 503) — a name, never a
+        # command line or path.
+        "evict_in_flight_engine": (
+            _evict_running_engine
+            if _evict_task is not None and not _evict_task.done()
+            else None
+        ),
         "max_concurrent": _max_concurrent(),
         "slot_active": _slot_active,
         "slot_waiting": _slot_waiting,
@@ -397,17 +455,51 @@ def _vram_wait_seconds() -> int:
 
 
 def _evict_min_tenure_s() -> int:
-    """Minimum seconds between two LLM evictions (anti-flap: a queued comfy
-    burst must not unload/reload the LLM every request)."""
+    """Minimum seconds between two evictions *of the same engine* (anti-flap: a
+    queued comfy burst must not unload/reload an engine every request)."""
     return max(0, _env_int("CARETAKER_COMFY_EVICT_MIN_TENURE_S", 180))
 
 
 def set_llama_evict_hook(fn: Callable[[], Awaitable[object]] | None) -> None:
-    """Install the LLM-evict hook (server.py wires ``manager.unload`` at
-    lifespan startup). Passing None disarms evict (the gate then behaves as
-    the ``wait`` policy)."""
+    """Install the llama-evict hook (server.py wires ``manager.unload`` at
+    lifespan startup). Passing None disarms that candidate."""
     global _llama_evict_hook
     _llama_evict_hook = fn
+
+
+def set_strata_evict_hook(fn: Callable[[], Awaitable[object]] | None) -> None:
+    """Install the Strata-evict hook (server.py wires the Strata surface's own
+    ``release_strata`` at lifespan startup). Passing None disarms that
+    candidate; the gate then behaves as if Strata were never armed."""
+    global _strata_evict_hook
+    _strata_evict_hook = fn
+
+
+def _armed_evict_candidates() -> list[tuple[str, Callable[[], Awaitable[object]]]]:
+    """The armed release candidates, in the fixed ``_EVICT_ORDER``."""
+    hooks = {"llama": _llama_evict_hook, "strata": _strata_evict_hook}
+    return [(engine, hooks[engine]) for engine in _EVICT_ORDER if hooks[engine] is not None]
+
+
+def _next_evict_candidate(
+    released: set[str],
+) -> tuple[str, Callable[[], Awaitable[object]]] | None:
+    """First armed candidate not already released in this pass and outside its
+    own anti-flap tenure, or None when every candidate is spent.
+
+    ``released`` is the per-pass record: an engine released once in this gate
+    pass is never released again by it, even when the probe still reports a
+    shortfall (a second, immediately repeated unload would free nothing and
+    would hide the shortfall behind a loop)."""
+    now = time.monotonic()
+    for engine, hook in _armed_evict_candidates():
+        if engine in released:
+            continue
+        last = _last_evict_by_engine.get(engine)
+        if last is not None and (now - last) < _evict_min_tenure_s():
+            continue
+        return engine, hook
+    return None
 
 
 def _get_slot_semaphore() -> asyncio.Semaphore:
@@ -497,64 +589,76 @@ async def _synthetic_503(
             await writer.wait_closed()
 
 
-async def _evict_and_record(hook: Callable[[], Awaitable[object]]) -> bool:
-    """Await the injected evict hook and record only a *completed* eviction.
+async def _evict_and_record(
+    engine: str, hook: Callable[[], Awaitable[object]]
+) -> bool:
+    """Await one candidate's release hook and record only a *completed* release.
 
     Runs as its own task (``_evict_task``) so the gate can bound its **wait**
-    without cancelling the unload. Bookkeeping happens here, before the task
+    without cancelling the release. Bookkeeping happens here, before the task
     completes, so ``status()``'s ``evict_count`` / ``last_evict_epoch`` — and
     the anti-flap tenure derived from them — never claim an eviction that did
     not finish: a failed hook records nothing (the gate then behaves as
-    ``wait``), and a timeout leaves the counters untouched until the unload
-    really lands.
+    ``wait``), and a timeout leaves the counters untouched until the release
+    really lands. ``engine`` is recorded per engine as well, so releasing one
+    engine never spends the other's anti-flap tenure.
     """
     global _last_evict_monotonic, _evict_count
     try:
         await hook()
     except asyncio.CancelledError:
-        logger.warning("⚠️ Comfy evict hook was cancelled — no eviction recorded")
+        logger.warning("⚠️ Comfy %s evict hook was cancelled — no eviction recorded", engine)
         raise
     except Exception:
-        logger.warning("⚠️ Comfy evict hook failed — no eviction recorded", exc_info=True)
+        logger.warning(
+            "⚠️ Comfy %s evict hook failed — no eviction recorded", engine, exc_info=True
+        )
         return False
-    _last_evict_monotonic = time.monotonic()
+    _last_evict_by_engine[engine] = time.monotonic()
+    _last_evict_monotonic = _last_evict_by_engine[engine]
     _evict_count += 1
     return True
 
 
 def _harvest_evict() -> bool:
     """Drop the finished hook task; return True while one is still running."""
-    global _evict_task
+    global _evict_task, _evict_running_engine
     task = _evict_task
     if task is None:
         return False
     if not task.done():
         return True
     _evict_task = None  # outcome was already recorded by _evict_and_record
+    _evict_running_engine = None
     return False
 
 
-async def _await_evict(deadline: float, hook: Callable[[], Awaitable[object]]) -> str:
-    """Start (or join) the evict hook and wait at most until ``deadline``.
+async def _await_evict(
+    deadline: float, engine: str, hook: Callable[[], Awaitable[object]]
+) -> str:
+    """Start (or join) one candidate's release hook and wait at most until
+    ``deadline``.
 
     Returns ``"done"`` | ``"failed"`` | ``"cancelled"`` | ``"timeout"``. On
-    ``"timeout"`` the hook is **detached, never cancelled**: the hook is wired
-    to ``Caretaker.unload``, which awaits ``ServerProcess.stop()`` (``sudo
-    systemctl stop`` / SIGTERM+wait). Cancelling that mid-flight would leave the
-    child unreaped while ``_unload_locked`` skips every bookkeeping step — the
-    backend goes down but ``is_unloaded``/``current_model`` still claim a loaded
-    model and the VRAM slot stays booked, so the next ``/ensure`` can think the
-    GPU is full (or race the orphaned stop and have its fresh server killed).
-    The hook is therefore not cancellation-safe by construction; the least
-    harmful behaviour is to bound only *our wait*, answer the client, and let
-    the manager finish its own bounded stop (systemd ``TimeoutStopSec``,
-    ``DirectServerProcess`` 5 s TERM + 5 s KILL).
+    ``"timeout"`` the hook is **detached, never cancelled**: the hooks are wired
+    to ``Caretaker.unload`` / ``StrataSurface.release_strata``, which await
+    ``ServerProcess.stop()`` (``sudo systemctl stop`` / SIGTERM+wait / a
+    process-group drain). Cancelling that mid-flight would leave the child
+    unreaped while the unload hook skips its own bookkeeping — the backend goes
+    down but ``is_unloaded``/``current_model`` still claim a loaded model and the
+    VRAM slot stays booked, so the next ``/ensure`` can think the GPU is full (or
+    race the orphaned stop and have its fresh server killed). The hook is
+    therefore not cancellation-safe by construction; the least harmful behaviour
+    is to bound only *our wait*, answer the client, and let the owner finish its
+    own bounded stop (systemd ``TimeoutStopSec``, ``DirectServerProcess`` 5 s TERM
+    + 5 s KILL, the Strata adapter's stop budget).
     """
-    global _evict_task
+    global _evict_task, _evict_running_engine
     task = _evict_task
     if task is None or task.done():
-        task = asyncio.ensure_future(_evict_and_record(hook))
+        task = asyncio.ensure_future(_evict_and_record(engine, hook))
         _evict_task = task
+        _evict_running_engine = engine
     remaining = deadline - time.monotonic()
     if remaining > 0:
         done, _pending = await asyncio.wait({task}, timeout=remaining)
@@ -563,24 +667,32 @@ async def _await_evict(deadline: float, hook: Callable[[], Awaitable[object]]) -
     elif not task.done():
         return "timeout"
     _evict_task = None
+    _evict_running_engine = None
     if task.cancelled():
         return "cancelled"
     return "done" if task.result() else "failed"
 
 
-async def _vram_gate() -> dict[str, Any] | None:
+async def _vram_gate(*, comfy_running: bool | None = None) -> dict[str, Any] | None:
     """VRAM gate: return None to proceed, or a 503 body dict to reject.
 
     ``wait`` policy nudges Comfy's /free (release cached models) and re-probes
     within the wait budget; ``fail`` rejects on the first below-threshold
-    probe; ``evict`` additionally evicts the LLM backend via the injected
-    hook (once per ``EVICT_MIN_TENURE``) so a queued comfy job can claim the
-    GPU — the LLM re-loads on its next request through the /ensure path.
-    Probe failure always passes (fail-open). Serialized by
-    ``_vram_gate_lock``: concurrent connections must not each spawn their own
-    probe/nudge loop — the /free herd can unload models mid-job — and the
-    whole pass (including the eviction) is bounded by the wait budget, so a
-    stalled unload can never pin that lock (PR #16 review)."""
+    probe; ``evict`` additionally releases the engine holding the memory
+    through its own hook, in the fixed candidate order (llama, then Strata) and
+    once per engine per pass — the released engine re-loads on its next request
+    through /ensure or /strata/ensure. Probe failure always passes (fail-open).
+    Serialized by ``_vram_gate_lock``: concurrent connections must not each
+    spawn their own probe/nudge loop — the /free herd can unload models mid-job
+    — and the whole pass (including an eviction) is bounded by the wait budget,
+    so a stalled release can never pin that lock (PR #16 review).
+
+    ``comfy_running=False`` is the pre-start wake pass: the caller proved Comfy
+    is down (a wake), so there is no Comfy cache to nudge and no queued job to
+    protect — the pass goes straight to the cross-workload candidates. The
+    default (``None``) keeps the post-start behaviour: probe the queue, never
+    touch a busy Comfy, nudge /free before escalating.
+    """
     global _vram_policy_warned
     min_free = _vram_min_free_mb()
     if min_free <= 0:
@@ -594,6 +706,7 @@ async def _vram_gate() -> dict[str, Any] | None:
             policy = "wait"
         deadline = time.monotonic() + _vram_wait_seconds()
         nudged = False
+        released: set[str] = set()
         while True:
             try:
                 free = await _probe_free_vram_mb()
@@ -618,69 +731,85 @@ async def _vram_gate() -> dict[str, Any] | None:
                     "free_mb": free,
                     "required_mb": min_free,
                 }
-            snap = await _queue_snapshot()
-            if not snap or snap.get("queue_running"):
-                # Busy (or unreachable): a job owns the VRAM and /free can
-                # unload models mid-generation — never nudge, never evict;
-                # just keep the re-probe rhythm until the budget runs out.
-                # A job that ran during the wait may have (re)loaded models and
-                # undone an earlier /free, so the cheap nudge path is re-armed:
-                # under ``evict`` the LLM must not be unloaded on the strength
-                # of a nudge that a later job invalidated.
-                nudged = False
-                await asyncio.sleep(2.0)
-                continue
-            if policy == "evict" and nudged:
-                # Comfy's own cache was already released and VRAM is STILL
-                # short — escalate to the LLM hook so the queued comfy job
-                # can claim the GPU; the LLM re-loads via /ensure on demand.
-                if _llama_evict_hook is None:
-                    logger.warning("⚠️ Comfy evict policy without an LLM hook — behaving as wait")
+            if comfy_running is not False:
+                snap = await _queue_snapshot()
+                if not snap or snap.get("queue_running"):
+                    # Busy (or unreachable): a job owns the VRAM and /free can
+                    # unload models mid-generation — never nudge, never evict;
+                    # just keep the re-probe rhythm until the budget runs out.
+                    # A job that ran during the wait may have (re)loaded models
+                    # and undone an earlier /free, so the cheap nudge path is
+                    # re-armed: under ``evict`` the engines must not be released
+                    # on the strength of a nudge that a later job invalidated.
+                    nudged = False
+                    await asyncio.sleep(2.0)
+                    continue
+            if policy == "evict" and (nudged or comfy_running is False):
+                # Comfy's own cache was already released — or does not exist yet,
+                # because this is the pre-start wake pass — and VRAM is STILL
+                # short: release the engines that can hold it, in order, so the
+                # queued comfy job can claim the GPU.
+                if not _armed_evict_candidates():
+                    logger.warning("⚠️ Comfy evict policy without an armed release hook — behaving as wait")
                     policy = "wait"
                     await asyncio.sleep(2.0)
                     continue
                 if _harvest_evict():
-                    # A previous eviction is still running (slow unload): never
-                    # stack a second unload; keep the re-probe rhythm until it
+                    # A previous release is still running (slow unload): never
+                    # stack a second one; keep the re-probe rhythm until it
                     # lands or the budget runs out (deadline check at the top).
                     await asyncio.sleep(2.0)
                     continue
-                now = time.monotonic()
-                if (
-                    _last_evict_monotonic is not None
-                    and (now - _last_evict_monotonic) < _evict_min_tenure_s()
-                ):
-                    # Inside the anti-flap tenure: the LLM stays; the job
-                    # waits exactly like under the wait policy.
+                candidate = _next_evict_candidate(released)
+                if candidate is None:
+                    # Every armed engine was released in this pass already, or is
+                    # inside its own anti-flap tenure: the job waits exactly like
+                    # under the wait policy.
                     await asyncio.sleep(2.0)
                     continue
+                engine, hook = candidate
                 logger.info(
-                    "Comfy VRAM gate: evicting LLM backend (free %s MB < %s MB) for a queued comfy job",
+                    "Comfy VRAM gate: releasing %s engine (free %s MB < %s MB) for a queued comfy job",
+                    engine,
                     free,
                     min_free,
                 )
-                outcome = await _await_evict(deadline, _llama_evict_hook)
+                outcome = await _await_evict(deadline, engine, hook)
+                released.add(engine)
                 if outcome == "timeout":
-                    # The unload outlived the wait budget: the client gets the
-                    # configured 503 now, the hook stays detached and finishes
-                    # on its own (never cancelled — see _await_evict). Nothing
-                    # is recorded for an eviction that has not completed.
+                    # The release outlived the wait budget: the client gets the
+                    # configured 503 now, the hook stays detached and finishes on
+                    # its own (never cancelled — see _await_evict). Nothing is
+                    # recorded for an eviction that has not completed.
                     logger.warning(
-                        "⚠️ Comfy evict hook still running after the %ss wait budget — "
-                        "answering 503, unload left to finish",
+                        "⚠️ Comfy %s evict hook still running after the %ss wait budget — "
+                        "answering 503, release left to finish",
+                        engine,
                         _vram_wait_seconds(),
                     )
                     return {
                         "error": "comfy_vram_unavailable",
-                        "message": "LLM eviction did not finish within the wait budget",
+                        "message": f"{engine} release did not finish within the wait budget",
                         "free_mb": free,
                         "required_mb": min_free,
                     }
                 if outcome != "done":
-                    logger.warning("⚠️ Comfy evict hook did not complete — behaving as wait")
+                    # The release failed or was cancelled: the engine may still
+                    # hold the memory, so the pass stops releasing engines and
+                    # only keeps probing. Free VRAM is the truth — the next pass
+                    # either finds it and proceeds, or answers 503; it never
+                    # starts comfy on the strength of a release that did not
+                    # complete, and it never stacks a second release on top.
+                    logger.warning("⚠️ Comfy %s release did not complete — behaving as wait", engine)
                     policy = "wait"
                     await asyncio.sleep(2.0)
                     continue
+                await asyncio.sleep(2.0)
+                continue
+            if comfy_running is False:
+                # Wait-shaped pass with no comfy process: there is no cache to
+                # nudge and a ``wait``/degraded pass releases nothing. Keep the
+                # re-probe rhythm until the budget answers for us.
                 await asyncio.sleep(2.0)
                 continue
             # Nudge Comfy to release cached models, then re-probe. The wait
@@ -698,7 +827,7 @@ async def _vram_gate() -> dict[str, Any] | None:
             else:
                 # Only a nudge that actually ran counts as "comfy released its
                 # cache". A failed /free frees nothing, so marking it would let
-                # the next pass evict the LLM while the shortfall is unchanged —
+                # the next pass evict an engine while the shortfall is unchanged —
                 # retry the cheap path instead (bounded by the wait budget).
                 nudged = True
             await asyncio.sleep(2.0)
@@ -772,7 +901,24 @@ async def _handle_client_inner(
     client_writer: asyncio.StreamWriter,
 ) -> None:
     internal_host, internal_port = upstream_target()
-    if await _queue_snapshot() is None:
+    comfy_up = await _queue_snapshot() is not None
+    if not comfy_up:
+        # Under ``evict`` the GPU must be free BEFORE Comfy claims it. The
+        # wake's own release is done here, ahead of the start, because (a)
+        # comfy has no cache to nudge while it is down, and (b) a release that
+        # fails or cannot be confirmed must reject the wake rather than start
+        # comfy on top of the engine that still holds the VRAM. ``wait`` and
+        # ``fail`` deliberately keep the historical start-then-gate order: they
+        # never release another engine, and a client's 503 is the same either
+        # way. Gate off (threshold 0) makes this a no-op.
+        if _vram_policy() == "evict":
+            gate_error = await _vram_gate(comfy_running=False)
+            if gate_error is not None:
+                logger.warning(
+                    "⚠️ Comfy wake proxy: not starting comfy — %s", gate_error["message"]
+                )
+                await _synthetic_503(client_reader, client_writer, gate_error)
+                return
         logger.info("Comfy wake proxy: connection on the public port — starting Comfy")
         if not await start_comfy():
             client_writer.close()

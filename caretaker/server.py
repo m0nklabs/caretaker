@@ -114,16 +114,21 @@ async def _lifespan(app: FastAPI):
     """Arm the Comfy idle watcher + wake proxy and the llama-server crash
     watchdog at startup (both config-gated; no-ops when disabled/unset) — and
     clean them up at shutdown."""
-    # The comfy evict-policy hook (cross-workload GPU arbiter): when a proxied
-    # comfy connection cannot get VRAM, the gate may unload the LLM backend;
-    # the next LLM request re-loads it via /ensure. Fail-open: no manager
-    # instance (broken models config, test double) simply leaves evict
-    # unhooked and the gate behaves as the wait policy.
+    # The comfy evict-policy hooks (cross-workload GPU arbiter): when a proxied
+    # comfy connection cannot get VRAM, the gate releases the engine holding it
+    # — llama via the manager's unload, Strata via the Strata surface's own
+    # release path (one controller per engine; never a shell command) — and the
+    # next request re-loads it via /ensure or /strata/ensure. Fail-open: no
+    # manager instance (broken models config, test double) leaves the llama
+    # candidate unarmed. The Strata candidate does not read the models catalog,
+    # so a broken config must not disarm it too: the engine can be warm either
+    # way.
     try:
         _comfy.set_llama_evict_hook(_manager().unload)
     except Exception as exc:  # noqa: BLE001 — fail-open by design
-        logger.warning("comfy evict hook not armed: %s", exc)
+        logger.warning("comfy llama evict hook not armed: %s", exc)
         _comfy.set_llama_evict_hook(None)
+    _comfy.set_strata_evict_hook(_strata.release_strata)
     await _comfy.init_async()
     # The Strata idle watcher: without it a started engine keeps its 11-15 GB
     # until something else stops it (no Strata setting hands VRAM back).
