@@ -12,7 +12,12 @@ gateway's repair logic can branch on ``error`` directly. A 200 from
 ``GET /props``) to serve the requested model; when verification fails even
 after one bounded retry, ``/ensure`` returns ``503
 {"error": "model_mismatch", "expected": ..., "actual": ..., "model": ...}``
-and never reports success (2026-09-01 false-positive incident).
+and never reports success (2026-09-01 false-positive incident). A model whose
+catalog entry belongs to another engine (a flat ``kind: strata`` entry, or an
+``engines`` entry whose default is strata) is refused with ``409
+{"error": "model_engine_not_served", "message": ..., "model": ..., "engine":
+..., "serve_route": "/strata/ensure"}``: this route drives the llama engine
+only, and the other engine surface serves its own models.
 """
 
 from __future__ import annotations
@@ -34,8 +39,10 @@ from .manager_llamacpp import (
     DEFAULT_WATCHDOG_INTERVAL,
     DEFAULT_WATCHDOG_MAX_BACKOFF,
     Caretaker,
+    LlamaLaunchConfigError,
     ModelLoadError,
     ModelMismatchError,
+    UnsupportedModelEngineError,
 )
 from .stt import ensure_stt as _stt_ensure
 from .stt import init as _stt_init
@@ -244,6 +251,38 @@ def _invalid_request(message: str) -> JSONResponse:
     )
 
 
+def _engine_not_served(exc: UnsupportedModelEngineError) -> JSONResponse:
+    """Typed refusal for a model owned by another engine's surface.
+
+    ``409`` rather than ``404``/``422``: the model exists and the request body
+    is well formed — what conflicts is the surface. A caller must be able to
+    tell this apart from "unknown model" and branch on ``error``; the body
+    names the model, the engine and the route that can serve it.
+    """
+    return JSONResponse(
+        status_code=status.HTTP_409_CONFLICT,
+        content={
+            "error": "model_engine_not_served",
+            "message": str(exc),
+            "model": exc.model,
+            "engine": exc.engine,
+            "serve_route": exc.serve_route,
+        },
+    )
+
+
+def _entry_not_launchable(exc: LlamaLaunchConfigError) -> JSONResponse:
+    """Typed refusal for an entry the llama engine cannot launch as configured."""
+    return JSONResponse(
+        status_code=status.HTTP_409_CONFLICT,
+        content={
+            "error": "model_entry_not_launchable",
+            "message": str(exc),
+            "model": exc.model,
+        },
+    )
+
+
 @app.get("/comfy/status", dependencies=[Depends(require_caretaker_key)])
 async def comfy_status() -> dict:
     """Comfy lifecycle status (idle budget, queue, proxy, commands)."""
@@ -379,7 +418,14 @@ async def strata_release_route() -> JSONResponse:
 
 @app.post("/ensure", dependencies=[Depends(require_caretaker_key)])
 async def ensure(request: Request) -> dict:
-    """Load/swap a model idempotently: any drift is repaired via switch_model."""
+    """Load/swap a llama model idempotently: any drift is repaired via switch_model.
+
+    Only models whose resolved engine is llama reach the llama lifecycle. A
+    model owned by another engine (``kind: strata`` / ``engines`` default
+    strata) is a typed 409 naming that engine's surface — never a delegation,
+    so exactly one route can start each engine. Resolution happens inside
+    ``switch_model`` after its hot reload, under the lifecycle lock.
+    """
     try:
         body = await request.json()
     except Exception:  # noqa: BLE001
@@ -397,12 +443,24 @@ async def ensure(request: Request) -> dict:
     if context_hint is not None and (isinstance(context_hint, bool) or not isinstance(context_hint, int)):
         return _invalid_request("'context_hint' must be an integer or null")
 
+    mgr = _manager()
     try:
-        fresh_load = await _manager().switch_model(
+        # Pass the caller's id UNCHANGED: switch_model hot-reloads the catalog
+        # under the lifecycle lock and resolves alias + engine there. Resolving
+        # it on this request's pre-lock snapshot would let a retargeted alias
+        # load the previous target and still report 200. The manager guards
+        # refuse a non-llama entry before any lifecycle action; the typed
+        # errors below are the /ensure surface for that refusal (never a
+        # delegation: /strata/ensure owns the other engine).
+        fresh_load = await mgr.switch_model(
             model,
             enable_vision=enable_vision,
             context_hint=context_hint,
         )
+    except UnsupportedModelEngineError as exc:
+        return _engine_not_served(exc)
+    except LlamaLaunchConfigError as exc:
+        return _entry_not_launchable(exc)
     except VramLimitExceededError as exc:
         # A model that alone exceeds the VRAM budget can never fit: the
         # gateway must not retry blindly, so surface the persistent
@@ -446,7 +504,6 @@ async def ensure(request: Request) -> dict:
             },
         )
 
-    mgr = _manager()
     return {
         "ok": True,
         "loaded_model": mgr.current_model,
