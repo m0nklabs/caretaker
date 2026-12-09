@@ -2934,3 +2934,93 @@ async def test_deferral_is_logged_and_bounded(monkeypatch, caplog, proxy_listene
     writer.close()
     upstream.close()
 
+
+
+@pytest.mark.asyncio
+async def test_a_half_closing_client_still_gets_its_answer(
+    monkeypatch, proxy_listener, allow_test_listener
+):
+    """Review finding (caretaker#60 round): a complete request's answer.
+
+    A client may close its write side once the request is forwarded and still
+    read the answer (RFC 9112 §9.6). The pump used to cancel the response
+    direction the moment the client's side ended, so that answer was dropped —
+    and the socket/CLOSE-WAIT bookkeeping must not turn that into a lost
+    response. The upstream answers late, so the FIN is guaranteed to arrive
+    first.
+    """
+    _env(monkeypatch, CARETAKER_COMFY_IDLE_SECONDS="1")
+    request_seen = asyncio.Event()
+
+    async def slow_upstream(reader, writer):
+        try:
+            while True:
+                head = await reader.readuntil(b"\r\n\r\n")
+                # Only the *proxied* request is delayed: the caretaker's own
+                # health probe also comes through here, and the client must
+                # half-close after its request was forwarded, not before.
+                if b"proxied" in head:
+                    request_seen.set()
+                    await asyncio.sleep(0.3)  # the client's FIN lands in here
+                payload = b'{"queue_running": [], "queue_pending": []}'
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                    + str(len(payload)).encode()
+                    + b"\r\n\r\n"
+                    + payload
+                )
+                await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError, OSError):
+            pass
+        finally:
+            writer.close()
+
+    upstream = await asyncio.start_server(slow_upstream, "127.0.0.1", 0)
+    allow_test_listener(upstream)
+    _point_comfy_at(monkeypatch, upstream.sockets[0].getsockname()[1])
+    shell = _StopRecorder()
+    monkeypatch.setattr(comfy_mod, "_shell", shell)
+    port = await proxy_listener()
+
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    writer.write(b"GET /queue?proxied=1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+    await writer.drain()
+    await asyncio.wait_for(request_seen.wait(), timeout=5)  # forwarded ...
+    writer.write_eof()  # ... and only now does the client half-close
+
+    status, body = await asyncio.wait_for(_read_response(reader), timeout=5)
+    assert status == 200
+    assert json.loads(body)["queue_running"] == []
+    # The hold went with the client's side, so the stop is not deferred.
+    await _wait_until(lambda: comfy_mod._idle_holds == 0, timeout=2)
+    writer.close()
+    upstream.close()
+
+
+@pytest.mark.asyncio
+async def test_an_incomplete_request_is_closed_without_waiting_for_an_answer(
+    monkeypatch, proxy_listener, allow_test_listener
+):
+    """The other half of the same rule: no request, no answer, no wait.
+
+    A client that leaves mid-request has nothing coming, so its socket must not
+    sit for the close grace — that is the CLOSE-WAIT the operator measured.
+    """
+    _env(monkeypatch, CARETAKER_COMFY_IDLE_SECONDS="1", CARETAKER_COMFY_CLOSE_GRACE="30")
+    upstream, up_port = await _fake_comfy_keeps_connections(allow_test_listener)
+    _point_comfy_at(monkeypatch, up_port)
+    shell = _StopRecorder()
+    monkeypatch.setattr(comfy_mod, "_shell", shell)
+    port = await proxy_listener()
+
+    _reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    writer.write(b"POST /prompt HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 40\r\n\r\n{}")
+    await writer.drain()
+    await asyncio.sleep(0.2)
+    writer.close()
+    await writer.wait_closed()
+
+    # Even with a 30 s grace configured, an unfinished request closes at once.
+    await _wait_until(lambda: _close_wait_sockets(port) == 0, timeout=2)
+    await _wait_until(lambda: comfy_mod._idle_holds == 0, timeout=2)
+    upstream.close()

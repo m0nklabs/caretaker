@@ -54,6 +54,11 @@ Config (env, mirrors the TTS/STT module idiom):
                                     unauthenticated surface)
 - ``CARETAKER_COMFY_INTERNAL_URL``  the real Comfy URL behind the proxy
 - ``CARETAKER_COMFY_WAKE_TIMEOUT``  max seconds to wait for a cold start
+- ``CARETAKER_COMFY_CLOSE_GRACE``   seconds a *complete* request's answer may
+                                    still land after the client's side ended
+                                    (default 2; 0 = close at once). A client
+                                    that disconnects mid-request is closed at
+                                    once regardless — no answer is coming.
 - ``CARETAKER_COMFY_REQUEST_MAX_SECONDS`` how long one request may stay
                                     partially received before it stops holding
                                     the idle release off (default 600; 0 =
@@ -807,11 +812,11 @@ class _ProxySession:
         semaphore drift check: without it the probe falls back to ``at_eof()``
         and, if that is missing too, to "still there".
 
-        Deliberate limitation: a FIN before the request has been forwarded is
-        indistinguishable from a client that half-closed and still expects its
-        answer (e.g. ``nc -N``), and this treats it as gone. A client that closes
-        *after* its request was forwarded is unaffected: the pump serves the
-        answer and then folds the session."""
+        Deliberate limitation: a FIN that arrives *before* the request has been
+        forwarded is indistinguishable from a client that gave up (``curl`` at
+        its timeout, an abandoned ``nc``), and this treats it as gone. A client
+        that closes after its request was forwarded is unaffected: the pump
+        drains the answer for ``CARETAKER_COMFY_CLOSE_GRACE`` and then folds."""
         transport = getattr(self.client_writer, "transport", None)
         if transport is not None and getattr(transport, "is_closing", lambda: False)():
             return True
@@ -855,6 +860,25 @@ class _ProxySession:
         await _close_writer(self.upstream_writer)
 
 
+def _half_close(writer: Any) -> bool:
+    """Send FIN without closing the read side; False when that is impossible.
+
+    ``StreamWriter.close()`` tears the whole socket down, so propagating a peer's
+    end of stream with it would kill the answer that is still coming the other
+    way — the reason a half-closing client used to lose its response. Only
+    sockets support this (not, say, an SSL transport), so it degrades to "cannot"
+    and the caller closes instead."""
+    write_eof = getattr(writer, "write_eof", None)
+    if write_eof is None:
+        return False
+    try:
+        write_eof()
+    except Exception:  # noqa: BLE001 — a transport without half-close support
+        # is not an error: the caller closes the socket instead.
+        return False
+    return True
+
+
 async def _pipe(
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
@@ -884,6 +908,7 @@ async def _pipe(
     design: the alternative is either cutting live uploads or letting an idle
     socket pin the release forever."""
     conn_idle = _env_int("CARETAKER_COMFY_CONN_IDLE_TIMEOUT", 300)
+    eof = False
     try:
         while True:
             if conn_idle > 0:
@@ -891,6 +916,7 @@ async def _pipe(
             else:
                 chunk = await reader.read(65536)
             if not chunk:
+                eof = True
                 break
             if sniff is not None:
                 sniff.feed(chunk)
@@ -912,10 +938,16 @@ async def _pipe(
     finally:
         if hold is not None:
             hold.close()  # never leave the release deferred behind a dead pipe
-        try:
-            writer.close()
-        except Exception:
-            logger.debug("Comfy proxy writer close failed", exc_info=True)
+        # A clean end of stream is a HALF-close: the other direction may still
+        # have an answer to deliver. Only an error or a silence timeout tears the
+        # socket down here; the session closes both ends when the conversation is
+        # over (and the idle release is already folded above, so nothing lingers
+        # on the relay's account).
+        if not (eof and _half_close(writer)):
+            try:
+                writer.close()
+            except Exception:
+                logger.debug("Comfy proxy writer close failed", exc_info=True)
 
 
 def upstream_target() -> tuple[str, int]:
@@ -937,6 +969,18 @@ def _max_concurrent() -> int:
 
 def _slot_wait_timeout() -> int:
     return _env_int("CARETAKER_COMFY_SLOT_WAIT_TIMEOUT", 300)
+
+
+def _close_grace() -> int:
+    """Seconds a complete request's answer may still land after the client's
+    side ended (default 2; 0 = close at once).
+
+    A client that half-closes after forwarding its request is entitled to the
+    response (RFC 9112 §9.6: a server may still answer), and the answer can only
+    arrive while the socket exists. Two seconds covers a normal answer on a LAN
+    or a home link; a client that disconnects mid-request is not affected by this
+    at all — that socket is closed at once, because no answer is coming."""
+    return max(0, _env_int("CARETAKER_COMFY_CLOSE_GRACE", 2))
 
 
 def _request_max_seconds() -> int:
@@ -1450,7 +1494,10 @@ async def _pump(session: _ProxySession) -> None:
     The session lives exactly as long as the conversation does: whichever side
     finishes ends it, so a client that disconnects is closed instead of waiting
     for Comfy to speak again. The client's side is folded first — hold and slot
-    go the moment no more requests can arrive."""
+    go the moment no more requests can arrive — and an *incomplete* request ends
+    the session at once, while a complete one still gets its answer delivered
+    within ``CARETAKER_COMFY_CLOSE_GRACE`` (RFC 9112: a server may answer a
+    half-closed client, and the socket has to exist for that)."""
     to_upstream = asyncio.create_task(
         _pipe(
             session.client_reader,
@@ -1470,6 +1517,14 @@ async def _pump(session: _ProxySession) -> None:
             # The client's side ended: no more requests can arrive, so its hold
             # and its slot go now rather than when Comfy speaks again.
             session.release_request_side()
+            # An INCOMPLETE request is over — nobody is left to read an answer,
+            # and this is the socket that used to stay in CLOSE-WAIT. A complete
+            # one may still have its answer in flight: give the response
+            # direction a bounded drain, or a half-closing client would lose it.
+            if to_client not in done and session.sniff.decided and not session.sniff.in_message:
+                grace = _close_grace()
+                if grace > 0:
+                    await asyncio.wait({to_client}, timeout=grace)
     finally:
         for task in (to_upstream, to_client):
             task.cancel()
