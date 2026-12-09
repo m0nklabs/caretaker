@@ -36,7 +36,13 @@ from caretaker.manager_llamacpp import (
 from caretaker.server import app, init
 from fastapi.testclient import TestClient
 
-from test_phase_a import SLOTS, FakeServerProcess, _make_manager
+from test_phase_a import (
+    SLOTS,
+    FakeServerProcess,
+    _make_manager,
+    _stub_lifecycle_io,
+    _stub_props_ok,
+)
 
 AUTH_HEADER = {"Authorization": "Bearer test-secret"}
 NAME = "qwen4-35b-a3b"
@@ -108,8 +114,6 @@ def _manager(
             health_polls=3,
             health_interval=0.0,
         )
-        from test_phase_a import _stub_lifecycle_io, _stub_props_ok
-
         _stub_props_ok(mgr)
         _stub_lifecycle_io(mgr)
     else:
@@ -212,6 +216,52 @@ def test_api_ensure_resolves_a_pinned_llama_id_to_its_base_model(
 
     assert resp.status_code == 200, resp.text
     assert resp.json()["loaded_model"] == NAME
+    assert process.events.count("start") == 1
+
+
+def test_api_ensure_resolves_an_alias_after_the_lifecycle_lock_reload(
+    tmp_path: Path,
+    isolated_paths: None,
+    injection_reset: None,
+) -> None:
+    """A retargeted alias must load the new target, not the route's snapshot.
+
+    ``switch_model`` hot-reloads the catalog under the lifecycle lock. If the
+    route resolved the alias first and passed the canonical name, a retarget
+    that landed while the request waited would be invisible: the old target is
+    still configured, so the backend would load it and answer 200. Passing the
+    caller's id unchanged makes resolution happen against the post-reload
+    catalog.
+    """
+    old = "old-llama"
+    new = "new-llama-model"  # different length: a distinct config signature
+    models = {
+        old: {"path": "/home/flip/models/old.gguf"},
+        new: {"path": "/home/flip/models/new.gguf"},
+    }
+    cfg = tmp_path / "models.local.settings.yaml"
+    cfg.write_text(
+        yaml.safe_dump({"models": models, "aliases": {"fast": old}}), encoding="utf-8"
+    )
+    process = FakeServerProcess()
+    mgr = Caretaker(
+        config_path=str(cfg), server_process=process, health_polls=3, health_interval=0.0
+    )
+    _stub_props_ok(mgr)
+    _stub_lifecycle_io(mgr)
+    mgr.current_model = None
+    init(mgr)
+
+    # The manager still holds the old snapshot when the request starts; the
+    # file is what switch_model will read under its lock.
+    cfg.write_text(
+        yaml.safe_dump({"models": models, "aliases": {"fast": new}}), encoding="utf-8"
+    )
+
+    resp = _post_ensure("fast")
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["loaded_model"] == new
     assert process.events.count("start") == 1
 
 

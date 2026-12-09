@@ -35,7 +35,6 @@ from fastapi.responses import JSONResponse
 from . import comfy as _comfy
 from . import strata as _strata
 from .manager_llamacpp import (
-    DEFAULT_MODEL_ENGINE,
     DEFAULT_WATCHDOG_INITIAL_BACKOFF,
     DEFAULT_WATCHDOG_INTERVAL,
     DEFAULT_WATCHDOG_MAX_BACKOFF,
@@ -421,10 +420,11 @@ async def strata_release_route() -> JSONResponse:
 async def ensure(request: Request) -> dict:
     """Load/swap a llama model idempotently: any drift is repaired via switch_model.
 
-    Only models whose resolved engine is llama reach the manager. A model
-    owned by another engine (``kind: strata`` / ``engines`` default strata) is
-    a typed 409 naming that engine's surface — never a delegation, so exactly
-    one route can start each engine.
+    Only models whose resolved engine is llama reach the llama lifecycle. A
+    model owned by another engine (``kind: strata`` / ``engines`` default
+    strata) is a typed 409 naming that engine's surface — never a delegation,
+    so exactly one route can start each engine. Resolution happens inside
+    ``switch_model`` after its hot reload, under the lifecycle lock.
     """
     try:
         body = await request.json()
@@ -445,18 +445,15 @@ async def ensure(request: Request) -> dict:
 
     mgr = _manager()
     try:
-        # Dispatch on the entry's engine BEFORE the llama lifecycle: a
-        # ``kind: strata`` entry (or an ``engines`` entry whose default is
-        # strata) has no llama ``path``, so handing it to switch_model used to
-        # die in the args builder as an untyped ``KeyError: 'path'`` 500 — and
-        # on a host without a persisted launch signature it stopped the
-        # running backend first. Two surfaces, each owning its own engine:
-        # this route drives llama only, and refuses the other engine by name.
-        target, engine = mgr.resolve_model_target(model)
-        if engine != DEFAULT_MODEL_ENGINE and target in mgr.models:
-            raise UnsupportedModelEngineError(target, engine)
+        # Pass the caller's id UNCHANGED: switch_model hot-reloads the catalog
+        # under the lifecycle lock and resolves alias + engine there. Resolving
+        # it on this request's pre-lock snapshot would let a retargeted alias
+        # load the previous target and still report 200. The manager guards
+        # refuse a non-llama entry before any lifecycle action; the typed
+        # errors below are the /ensure surface for that refusal (never a
+        # delegation: /strata/ensure owns the other engine).
         fresh_load = await mgr.switch_model(
-            target,
+            model,
             enable_vision=enable_vision,
             context_hint=context_hint,
         )
