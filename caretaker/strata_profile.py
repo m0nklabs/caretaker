@@ -15,11 +15,12 @@ Contract:
   endings, and no timestamp or other run-dependent value. Two generations from
   the same entry are byte-identical, so a diff always means a real change.
 - **No invention.** Only explicit data becomes a profile field. ``strata.gpu``,
-  ``strata.layer_split`` and the Strata keys named in :data:`PROFILE_FIELDS` are
-  copied when the entry provides them; the module never synthesizes an argv, a
-  model path, a data dir or an engine binary. An entry key that is not listed
-  never reaches the profile, with one deliberate exception: the entry's
-  ``strata.model_name`` becomes the profile's ``model_name`` (see below).
+  ``strata.layer_split``, the Strata keys named in :data:`PROFILE_FIELDS` and the
+  optional path key named in :data:`LOOP_PROFILE_FIELD` are copied when the entry
+  provides them; the module never synthesizes an argv, a model path, a data dir or
+  an engine binary. An entry key that is not listed never reaches the profile,
+  with one deliberate exception: the entry's ``strata.model_name`` becomes the
+  profile's ``model_name`` (see below).
 - **The engine's two start inputs are required.** ``strata.tokenizer`` and
   ``strata.cwd`` are engine inputs, not entry-side launch options: the engine
   refuses a run config with no tokenizer path, and needs the working directory
@@ -38,6 +39,19 @@ Contract:
   module checks presence and the entry's own string type; whether a GPU list or
   a layer split is acceptable to the engine remains Strata's verdict, so its
   value semantics are not duplicated here.
+- **The Loop file must be there.** ``strata.qwen4_loop`` is the one value this
+  module resolves against the filesystem, and the asymmetry is deliberate: the
+  engine's own start guard is ``Path(loop).is_file()``, so a key naming a file
+  that is missing — or naming a directory — is *silently ignored*, and the run
+  falls back to no Loop while the config still claims Loop is on. That is a field
+  that does not take part with nothing saying so, which is the one thing a
+  fail-closed generator must not emit. The check asks exactly the engine's
+  question — no ``expanduser``, no resolve, no relative rebasing — so generator
+  and engine cannot disagree about which path was meant; a value that is not
+  absolute is refused rather than guessed at, because the engine resolves it
+  against the profile's ``cwd``. An entry *without* the key keeps a profile
+  without it: absent is the engine's own "Loop off", so a host that has no Loop
+  file still produces a valid profile.
 - **A file-name-safe catalog key.** ``model_name`` — the parameter, i.e. the
   catalog key that becomes ``<model>.profile.json`` — is validated as one path
   component in UTF-8 *bytes*, not characters: C0 control characters (including
@@ -103,6 +117,14 @@ PROFILE_FIELDS = (
 
 #: Required entry fields that become same-named profile keys.
 _PASSTHROUGH_FIELDS = ("gpu", "layer_split")
+
+#: Optional profile key carrying the Loop adapter's file path. The engine reads it
+#: as its single Loop switch (``qwen4_family.LOOP_CONFIG_KEY``): present means Loop
+#: is on and the value is the file handed to the engine, absent means off. It is
+#: deliberately not in :data:`PROFILE_FIELDS` — that tuple is copied verbatim and
+#: unvalidated, while this value is a path the engine opens, so it is validated by
+#: :func:`_optional_string` and then by :func:`_require_existing_file`.
+LOOP_PROFILE_FIELD = "qwen4_loop"
 
 #: Required ``strata`` fields that also reach the profile, because they are
 #: engine *inputs* rather than entry-side launch options. Without a tokenizer
@@ -219,8 +241,52 @@ def _optional_string(
     return value
 
 
+def _require_existing_file(value: str, field: str, model_name: str) -> str:
+    """Return ``value`` when it names an existing file; raise otherwise.
+
+    The engine's start guard is ``Path(loop).is_file()`` and a value that fails it
+    is skipped without a word, so this asks the same question with the same
+    spelling: no ``expanduser``, no ``resolve``, no rebasing of a relative path.
+    Anything else would validate one path and let the engine open another.
+
+    A relative value is refused rather than interpreted. The engine runs with the
+    profile's ``cwd`` as its working directory and resolves a relative path against
+    *that*, while this function would resolve it against the caretaker process's
+    directory — so a relative Loop path is a check of one file naming another. The
+    two must agree, which means the value has to be absolute.
+
+    A directory and a path that is simply not there get different messages: both
+    are silent fallbacks in the engine, and the operator needs to know which.
+    """
+    path = Path(value)
+    if not path.is_absolute():
+        raise StrataProfileError(
+            f"model entry {model_name!r} (kind: strata): optional field {field!r} "
+            f"must be an absolute path when present, got {value!r}; the engine opens "
+            "it relative to the profile's cwd, so a relative value here would name a "
+            "different file there"
+        )
+    try:
+        if path.is_file():
+            return value
+        detail = "is a directory, not a file" if path.is_dir() else "does not exist"
+    except (OSError, ValueError) as exc:
+        # A value the OS cannot even stat (an embedded NUL, a name over the
+        # limit) is still this module's typed error, never a raw exception.
+        detail = f"cannot be inspected ({exc})"
+    raise StrataProfileError(
+        f"model entry {model_name!r} (kind: strata): optional field {field!r} "
+        f"names {value!r}, which {detail}"
+    )
+
+
 def _profile_from_entry(entry: Mapping[str, Any], model_name: str) -> dict[str, Any]:
-    """Validate the entry and build the profile dict; no filesystem access."""
+    """Validate the entry and build the profile dict.
+
+    The only filesystem access here is the ``stat`` behind
+    :func:`_require_existing_file` for the Loop file; every other value is entry
+    data. Nothing is written, so a refusal still leaves the target dir untouched.
+    """
     kind = entry.get("kind")
     if kind != "strata":
         raise StrataProfileError(
@@ -252,6 +318,15 @@ def _profile_from_entry(entry: Mapping[str, Any], model_name: str) -> dict[str, 
     for field in PROFILE_FIELDS:
         if field in strata:
             profile[field] = strata[field]
+    # The Loop switch: absent stays absent (the engine's own "off"), present has to
+    # name a file the engine can actually open — see the module docstring.
+    loop = _optional_string(
+        strata, LOOP_PROFILE_FIELD, f"strata.{LOOP_PROFILE_FIELD}", model_name
+    )
+    if loop is not None:
+        profile[LOOP_PROFILE_FIELD] = _require_existing_file(
+            loop, f"strata.{LOOP_PROFILE_FIELD}", model_name
+        )
     return profile
 
 
