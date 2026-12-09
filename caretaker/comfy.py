@@ -687,9 +687,12 @@ async def _vram_gate(*, comfy_running: bool | None = None) -> dict[str, Any] | N
     — and the whole pass (including an eviction) is bounded by the wait budget,
     so a stalled release can never pin that lock (PR #16 review).
 
-    ``comfy_running=False`` is the pre-start wake pass: the caller proved Comfy
-    is down (a wake), so there is no Comfy cache to nudge and no queued job to
-    protect — the pass goes straight to the cross-workload candidates. The
+    ``comfy_running=False`` is the pre-start wake pass: the caller observed
+    Comfy down, so there is no Comfy cache to nudge and no queued job to protect
+    — the pass goes straight to the cross-workload candidates. That observation
+    is re-checked *inside* the loop: a concurrent wake can start Comfy (and fill
+    its cache) while this pass waits for the gate lock, and the pass then turns
+    into a normal post-start pass instead of acting on stale knowledge. The
     default (``None``) keeps the post-start behaviour: probe the queue, never
     touch a busy Comfy, nudge /free before escalating.
     """
@@ -707,6 +710,9 @@ async def _vram_gate(*, comfy_running: bool | None = None) -> dict[str, Any] | N
         deadline = time.monotonic() + _vram_wait_seconds()
         nudged = False
         released: set[str] = set()
+        # Only the caller's *observation* is pre-start; the flag is dropped as
+        # soon as a readiness probe answers inside the loop (concurrent wake).
+        prestart = comfy_running is False
         while True:
             try:
                 free = await _probe_free_vram_mb()
@@ -731,20 +737,24 @@ async def _vram_gate(*, comfy_running: bool | None = None) -> dict[str, Any] | N
                     "free_mb": free,
                     "required_mb": min_free,
                 }
-            if comfy_running is not False:
-                snap = await _queue_snapshot()
-                if not snap or snap.get("queue_running"):
-                    # Busy (or unreachable): a job owns the VRAM and /free can
-                    # unload models mid-generation — never nudge, never evict;
-                    # just keep the re-probe rhythm until the budget runs out.
-                    # A job that ran during the wait may have (re)loaded models
-                    # and undone an earlier /free, so the cheap nudge path is
-                    # re-armed: under ``evict`` the engines must not be released
-                    # on the strength of a nudge that a later job invalidated.
-                    nudged = False
-                    await asyncio.sleep(2.0)
-                    continue
-            if policy == "evict" and (nudged or comfy_running is False):
+            snap = await _queue_snapshot()
+            if prestart and snap is not None:
+                # Another wake started comfy while this pass waited: from here on
+                # this is a normal post-start pass — its cache is reclaimable and
+                # its queue must be protected.
+                prestart = False
+            if not prestart and (not snap or snap.get("queue_running")):
+                # Busy (or unreachable): a job owns the VRAM and /free can
+                # unload models mid-generation — never nudge, never release an
+                # engine; just keep the re-probe rhythm until the budget runs
+                # out. A job that ran during the wait may have (re)loaded models
+                # and undone an earlier /free, so the cheap nudge path is
+                # re-armed: under ``evict`` the engines must not be released on
+                # the strength of a nudge that a later job invalidated.
+                nudged = False
+                await asyncio.sleep(2.0)
+                continue
+            if policy == "evict" and (nudged or prestart):
                 # Comfy's own cache was already released — or does not exist yet,
                 # because this is the pre-start wake pass — and VRAM is STILL
                 # short: release the engines that can hold it, in order, so the
@@ -806,10 +816,11 @@ async def _vram_gate(*, comfy_running: bool | None = None) -> dict[str, Any] | N
                     continue
                 await asyncio.sleep(2.0)
                 continue
-            if comfy_running is False:
-                # Wait-shaped pass with no comfy process: there is no cache to
+            if prestart:
+                # Wait-shaped pass with comfy still down: there is no cache to
                 # nudge and a ``wait``/degraded pass releases nothing. Keep the
-                # re-probe rhythm until the budget answers for us.
+                # re-probe rhythm until the budget answers for us (or another
+                # wake starts comfy, which flips ``prestart`` above).
                 await asyncio.sleep(2.0)
                 continue
             # Nudge Comfy to release cached models, then re-probe. The wait

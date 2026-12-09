@@ -83,6 +83,11 @@ async def test_wired_strata_release_satisfies_the_hook_contract(
     monkeypatch.setenv("CARETAKER_COMFY_VRAM_WAIT_SECONDS", "10")
     monkeypatch.delenv("CARETAKER_COMFY_EVICT_MIN_TENURE_S", raising=False)
 
+    async def snap():
+        return None  # comfy stays down: the pre-start pass keeps its shape
+
+    monkeypatch.setattr(comfy_mod, "_queue_snapshot", snap)
+
     freed = False
 
     async def fake_probe():
