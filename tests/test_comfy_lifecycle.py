@@ -1971,6 +1971,14 @@ async def _fake_comfy_upstream(allow_test_listener, state=None):
                         body_len = int(value.strip() or 0)
                 if body_len:
                     await reader.readexactly(body_len)
+                elif "chunked" in head.decode("latin-1").lower():
+                    while True:  # consume the chunked body, terminator included
+                        size_line = await reader.readuntil(b"\r\n")
+                        size = int(size_line.split(b";", 1)[0].strip() or b"0", 16)
+                        if size == 0:
+                            await reader.readuntil(b"\r\n")  # trailer terminator
+                            break
+                        await reader.readexactly(size + 2)
                 if path.startswith("/queue"):
                     body = json.dumps(
                         {"queue_running": state["running"], "queue_pending": state["pending"]}
@@ -2415,14 +2423,35 @@ def test_work_sniffer_tracks_the_whole_request_and_its_boundaries():
     sniff.feed(b"GET /queue HTTP/1.1\r\n\r\nPOST /api/prompt HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}")
     assert marks == [1]
 
-    # Deliberately not handled: a chunked body cannot be followed in a byte
-    # pipe. Marked best effort at the head, then classification stops.
+    # A chunked body is followed through its terminator: the request is in
+    # progress (so the release is held) until the last chunk, and only then is
+    # it work — a streamed submission is not marked at its head either.
     marks.clear()
     sniff = comfy_mod._WorkSniffer(lambda: marks.append(1))
-    sniff.feed(b"POST /prompt HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+    sniff.feed(b"POST /prompt HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")
+    assert sniff.decided is True
+    assert sniff.in_message is True and sniff.pending_body is True
+    assert marks == []  # nothing received yet but the head
+    sniff.feed(b"a\r\n")
+    assert sniff.in_message is True and marks == []
+    sniff.feed(b"0" * 10)  # chunk data, split so the framing arrives later
+    assert sniff.in_message is True and marks == []
+    sniff.feed(b"\r\nb\r\n")
+    assert sniff.in_message is True and marks == []  # second chunk still open
+    sniff.feed(b"12345678901\r\n0\r\n\r\n")
+    assert sniff.in_message is False
+    assert sniff.pending_body is False
+    assert marks == [1]  # the terminating chunk completed the submission
+
+    # A transfer coding other than chunked is framing the framer cannot follow:
+    # marked best effort at the head, then classification stops (never a hold it
+    # cannot justify).
+    marks.clear()
+    sniff = comfy_mod._WorkSniffer(lambda: marks.append(1))
+    sniff.feed(b"POST /prompt HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n")
     assert marks == [1]
     assert sniff.decided is True
-    assert sniff.pending_body is False  # no hold it cannot justify
+    assert sniff.in_message is False
 
     # A /ws upgrade ends the HTTP message stream: no more heads, no hold.
     marks.clear()
@@ -2582,6 +2611,67 @@ async def test_fragmented_submission_header_is_never_cut_off(
         await _wait_until(lambda: comfy_mod._idle_holds == 0)
 
         # Complete request + empty queue: the budget runs from the submission.
+        await asyncio.sleep(1.1)
+        assert await comfy_mod._idle_watcher_tick() == "stopped"
+        assert shell.calls == [("stop", "echo stop")]
+    finally:
+        writer.close()
+    upstream.close()
+
+
+def _chunk(data):
+    """One HTTP/1.1 chunked-body chunk."""
+    return f"{len(data):x}\r\n".encode() + data + b"\r\n"
+
+
+@pytest.mark.asyncio
+async def test_slow_chunked_submission_is_never_cut_off(
+    monkeypatch, proxy_listener, allow_test_listener
+):
+    """Review finding (round 4): a streamed (chunked) submission.
+
+    httpx sends ``Transfer-Encoding: chunked`` for a streamed body, so this is
+    not a theoretical client shape. The chunked framing is followed through its
+    terminating chunk: the release is held for the whole stream and the
+    submission counts as work when — and only when — it is complete.
+    """
+    _env(monkeypatch, CARETAKER_COMFY_IDLE_SECONDS="1")
+    upstream, up_port, _handle = await _fake_comfy_upstream(allow_test_listener)
+    _point_comfy_at(monkeypatch, up_port)
+    shell = _StopRecorder()
+    monkeypatch.setattr(comfy_mod, "_shell", shell)
+    port = await proxy_listener()
+
+    parts = [b'{"prompt"', b': {"1"', b': {}}}']
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        writer.write(
+            b"POST /prompt HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            b"Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"
+            + _chunk(parts[0])
+        )
+        await writer.drain()
+        await _wait_until(lambda: comfy_mod._idle_holds == 1)
+
+        comfy_mod._last_activity_monotonic = time.monotonic() - 2  # budget spent
+        for part in parts[1:]:
+            assert await comfy_mod._idle_watcher_tick() == "deferred"
+            assert shell.calls == []  # the chunked upload is not cut off
+            await asyncio.sleep(0.6)  # two chunks > the 1 s budget
+            writer.write(_chunk(part))
+            await writer.drain()
+            assert await comfy_mod._idle_watcher_tick() == "deferred"
+
+        # The terminating chunk completes the request; only now is it work.
+        await asyncio.sleep(0.6)
+        writer.write(b"0\r\n\r\n")
+        await writer.drain()
+        status, payload = await _read_response(reader)
+        assert status == 200
+        assert json.loads(payload)["prompt_id"] == "p1"
+        await _wait_until(lambda: comfy_mod._idle_holds == 0)
+        assert shell.calls == []
+
         await asyncio.sleep(1.1)
         assert await comfy_mod._idle_watcher_tick() == "stopped"
         assert shell.calls == [("stop", "echo stop")]

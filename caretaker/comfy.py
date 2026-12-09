@@ -331,70 +331,79 @@ class _WorkSniffer:
 
     This is the smallest HTTP *framer* that can answer one question: has this
     connection delivered a complete job submission? Request heads are parsed
-    (bounded by ``_REQUEST_HEAD_MAX``), message bodies are followed by
-    ``Content-Length``, and the connection is followed for as long as it lasts —
-    a client legitimately polls ``GET /queue`` and then submits ``POST /prompt``
-    on the *same* keep-alive socket, so classification never stops after the
-    first request.
+    (bounded by ``_REQUEST_HEAD_MAX``), bodies are followed in both legal
+    HTTP/1.1 framings — ``Content-Length`` and ``Transfer-Encoding: chunked`` —
+    and the connection is followed for as long as it lasts: a client
+    legitimately polls ``GET /queue`` and then submits ``POST /prompt`` on the
+    *same* keep-alive socket, so classification never stops after the first
+    request.
 
     A submission counts when it has been **fully received**, not when its head
     arrives: a large prompt graph can stream in for longer than the idle budget,
     and a head-only marker would let the watcher stop Comfy in the middle of the
-    upload. ``pending_body`` exposes that state so the proxy can keep the idle
-    release away for exactly as long as a body is still arriving.
+    upload. ``in_message`` exposes "partially received" so the proxy can keep
+    the idle release away for exactly as long as that lasts.
 
-    Framing it cannot follow ends classification instead of guessing. That is a
-    deliberate limit, not a gap it can close: a chunked body has no
-    ``Content-Length`` to follow in a raw byte pipe, and after a ``/ws`` upgrade
-    there are no further request heads at all. In both cases the request is
-    marked as work at its head (best effort) and the queue snapshot stays the
-    authority for whether work is running.
+    Only framing it cannot follow ends classification, and it says so instead of
+    guessing: a transfer coding other than ``chunked`` (nothing Comfy receives
+    uses one), a ``/ws`` upgrade (after which there are no further request
+    heads), non-HTTP bytes, or a head over the bound. In those cases the request
+    is marked as work best effort and the queue snapshot stays the authority.
 
     Nothing is reordered or delayed: every chunk is forwarded unchanged and only
-    the bytes needed to see a request line are retained. Classification can only
-    miss work, never invent it — a miss falls back to the queue snapshot."""
+    the bytes needed to read framing are retained. Classification can only miss
+    work, never invent it — a miss falls back to the queue snapshot."""
 
-    __slots__ = ("_body_left", "_decided", "_head", "_is_work", "_on_work", "_stopped")
+    __slots__ = (
+        "_body_left",
+        "_chunk_buf",
+        "_chunk_left",
+        "_chunk_state",
+        "_chunked",
+        "_decided",
+        "_head",
+        "_is_work",
+        "_on_work",
+        "_stopped",
+    )
 
     def __init__(self, on_work: Callable[[], None]) -> None:
         self._on_work = on_work
         self._head = b""
         self._body_left = 0
+        self._chunked = False
+        self._chunk_state = "size"  # "size" | "data" | "data_end" | "trailer"
+        self._chunk_left = 0
+        self._chunk_buf = b""
         self._is_work = False
         self._decided = False
         self._stopped = False
 
     @property
     def decided(self) -> bool:
-        """True once the first request line has been classified.
-
-        The proxy holds the idle release off until then: a request that is
-        accepted but not yet looked at must not have the backend stopped
-        underneath it."""
+        """True once the first request line has been classified."""
         return self._decided or self._stopped
 
     @property
     def pending_body(self) -> bool:
-        """True while a request body is still arriving.
-
-        The proxy keeps the idle release off for as long as this holds, so a
-        slow upload is never cut off by an idle stop."""
-        return not self._stopped and self._body_left > 0
+        """True while a request body is still arriving (either framing)."""
+        return not self._stopped and (self._body_left > 0 or self._chunked)
 
     @property
     def in_message(self) -> bool:
         """True while a request is only partially received.
 
-        That covers every state between "the connection was accepted" and "the
-        request is complete": nothing classified yet, a *fragmented head* being
-        assembled (a request line can arrive in several chunks), and a body
-        still uploading. Exactly one state is *not* a message in progress: a
-        completed request, which is where a keep-alive client waits between
-        requests. The proxy keys its idle deferral on this, so the release can
-        never land inside a request — and a poll that has just completed still
-        leaves the backend releasable."""
+        That is every state between "the connection was accepted" and "the
+        request is complete": nothing classified yet, a *head* still being
+        assembled across chunks, a ``Content-Length`` body still arriving, or a
+        chunked body that has not reached its terminator. Exactly one state is
+        *not* a message in progress — a completed request, which is where a
+        keep-alive client waits between requests — plus the framing the framer
+        has given up on. The proxy keys its idle deferral on this, so the
+        release can never land inside a request, and a poll that has just
+        completed still leaves the backend releasable."""
         return not self._stopped and (
-            not self._decided or bool(self._head) or self._body_left > 0
+            not self._decided or bool(self._head) or self._body_left > 0 or self._chunked
         )
 
     def feed(self, chunk: bytes) -> None:
@@ -405,14 +414,22 @@ class _WorkSniffer:
         pos = 0
         while True:
             if self._body_left:
-                # Skip body bytes: a body is never parsed, so nothing in it can
-                # be mistaken for a request line.
+                # A Content-Length body is skipped, never parsed: nothing in it
+                # can be mistaken for a request line.
                 skip = min(self._body_left, len(buffer) - pos)
                 self._body_left -= skip
                 pos += skip
                 if self._body_left:
                     return  # body still arriving
                 self._request_complete()
+                if pos >= len(buffer):
+                    return
+                continue
+            if self._chunked:
+                next_pos = self._advance_chunked(buffer, pos)
+                if next_pos is None:
+                    return  # chunked body still arriving
+                pos = next_pos
                 if pos >= len(buffer):
                     return
                 continue
@@ -429,13 +446,13 @@ class _WorkSniffer:
             if self._stopped:
                 return
             pos = end + 4
-            if not self._body_left:
+            if not self._body_left and not self._chunked:
                 self._request_complete()
             if pos >= len(buffer):
                 return
 
     def _classify(self, raw_head: bytes) -> None:
-        """Read one request head: is it a submission, how long is its body?"""
+        """Read one request head: is it a submission, how is its body framed?"""
         lines = raw_head.decode("latin-1").split("\r\n")
         headers: dict[str, str] = {}
         for line in lines[1:]:
@@ -443,11 +460,20 @@ class _WorkSniffer:
             if sep:
                 headers[name.strip().lower()] = value.strip()
         self._is_work = _is_submission(lines[0])
-        if "websocket" in headers.get("upgrade", "").lower() or headers.get(
-            "transfer-encoding", ""
-        ):
-            # A ws upgrade ends the HTTP message stream; a chunked body cannot
-            # be followed in a byte pipe. Mark what was seen and stop guessing.
+        if "websocket" in headers.get("upgrade", "").lower():
+            # A ws upgrade ends the HTTP message stream: no more request heads.
+            self._stopped = True
+            self._request_complete()
+            return
+        coding = headers.get("transfer-encoding", "").lower()
+        if coding:
+            if "chunked" in coding:
+                self._chunked = True
+                self._chunk_state = "size"
+                self._chunk_left = 0
+                self._chunk_buf = b""
+                return
+            # A transfer coding we cannot follow: mark what we saw, stop here.
             self._stopped = True
             self._request_complete()
             return
@@ -456,6 +482,62 @@ class _WorkSniffer:
         except ValueError:
             self._stopped = True
             self._request_complete()
+
+    def _advance_chunked(self, buffer: bytes, pos: int) -> int | None:
+        """Consume chunked framing from ``buffer[pos:]``.
+
+        Returns the position after the terminating chunk, or None when more
+        bytes are needed. Chunk *content* is never retained or parsed — only the
+        framing is — and an unparsable size line ends classification."""
+        while True:
+            if self._chunk_state in ("size", "trailer"):
+                end = buffer.find(b"\r\n", pos)
+                if end == -1:
+                    if len(self._chunk_buf) + len(buffer) - pos > _REQUEST_HEAD_MAX:
+                        self._stopped = True
+                        self._request_complete()
+                        return None
+                    self._chunk_buf += buffer[pos:]
+                    return None
+                line = self._chunk_buf + buffer[pos:end]
+                self._chunk_buf = b""
+                pos = end + 2
+                if self._chunk_state == "trailer":
+                    if line:
+                        continue  # a trailer field; the body ends at a blank line
+                    self._chunked = False
+                    self._chunk_state = "size"
+                    self._request_complete()
+                    return pos
+                try:
+                    size = int(line.split(b";", 1)[0].strip() or b"0", 16)
+                except ValueError:
+                    self._stopped = True
+                    self._request_complete()
+                    return None
+                if size <= 0:
+                    self._chunk_state = "trailer"
+                    continue
+                self._chunk_left = size
+                self._chunk_state = "data"
+                continue
+            if self._chunk_state == "data":
+                skip = min(self._chunk_left, len(buffer) - pos)
+                self._chunk_left -= skip
+                pos += skip
+                if self._chunk_left:
+                    return None
+                self._chunk_state = "data_end"
+                continue
+            # "data_end": the line break that closes a chunk. Consumed one byte
+            # at a time so a split CRLF (or every chunk fitting in its own TCP
+            # segment) needs no extra buffer.
+            if pos < len(buffer) and buffer[pos:pos + 1] in (b"\r", b"\n"):
+                pos += 1
+                continue
+            if pos >= len(buffer):
+                return None
+            self._chunk_state = "size"  # next chunk size starts here
 
     def _request_complete(self) -> None:
         """A request is fully received: now it is work, or it never was."""
