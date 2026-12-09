@@ -584,3 +584,66 @@ def test_api_ensure_refuses_when_the_owned_release_raises(
     assert "release path blew up" in body["message"]
     assert _llama_actions(events) == []
     assert mgr.current_model is None
+
+
+# --------- review finding: an owned child that is not ready still holds VRAM
+def test_api_ensure_releases_an_owned_engine_that_is_not_ready(
+    tmp_path: Path,
+    strata_engine,
+    injection_reset: None,
+) -> None:
+    """Readiness is not a footprint witness (review finding, PR-Piet).
+
+    An engine this process started can hold its packs on the device while
+    reporting not-ready — mid-load, or wedged. Classifying that as "absent"
+    because the readiness probe said no would put llama-server on top of it,
+    which is the very collision caretaker#54 is about. Ownership, not
+    readiness, decides: the child is released first either way.
+    """
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    engine = strata_engine(events, owned=True, up=False)  # ours, not answering
+    init(mgr)
+
+    resp = _post("/ensure", NAME)
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["fresh_load"] is True
+    assert engine.stop_calls == 1, "an owned child is released even while not ready"
+    assert "strata_stop" in events
+    assert events.index("strata_stop") < events.index("start")
+    assert mgr.current_model == NAME
+
+
+# --------- review finding: a rejected entry must not cost the host its engine
+@pytest.mark.parametrize("owned", [True, False], ids=["owned-engine", "foreign-engine"])
+def test_api_ensure_leaves_strata_alone_for_an_entry_it_cannot_launch(
+    owned: bool,
+    tmp_path: Path,
+    strata_engine,
+    injection_reset: None,
+) -> None:
+    """The launch spec is validated BEFORE the other engine is touched.
+
+    An entry this engine cannot launch (here: no GGUF ``path``) is refused by
+    ``_switch_model_locked``. If the arbitration got there first it would either
+    take a serving engine offline for a request that can never succeed, or mask
+    the configuration error with an engine conflict — so the refusal has to win.
+    """
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {"broken": {"context": 4096}})
+    _share_events(llama, events)
+    engine = strata_engine(events, owned=owned)
+    init(mgr)
+
+    resp = _post("/ensure", "broken")
+
+    assert resp.status_code == 409, resp.text
+    body = resp.json()
+    assert body["error"] == "model_entry_not_launchable", body
+    assert body["error"] != REFUSAL_CODE, "a configuration error is not a device conflict"
+    assert body["model"] == "broken"
+    assert engine.stop_calls == 0, "a doomed request must not take the engine offline"
+    assert engine.up is True
+    assert _llama_actions(events) == []

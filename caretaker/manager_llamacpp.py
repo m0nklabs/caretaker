@@ -286,6 +286,20 @@ STRATA_OWNED = "owned"
 STRATA_FOREIGN = "foreign"
 STRATA_UNKNOWN = "unknown"
 
+@dataclass(frozen=True)
+class _StrataProbe:
+    """What the exclusivity probe found, and the readiness answer behind it.
+
+    ``verdict`` is one of the ``STRATA_*`` values; ``serving`` is the raw
+    readiness witness (``None`` when it could not be read) and exists so the
+    unload log can say whether an engine was answering requests or merely
+    holding the device — the two look identical from the verdict alone.
+    """
+
+    verdict: str
+    serving: bool | None = None
+
+
 #: Refusal codes, deliberately NOT ``model_load_failed``: the repair differs.
 #: "llama-server refused this model" sends a person to the catalog and the args;
 #: "the other engine holds the GPU" sends them to that engine. A client that
@@ -2089,25 +2103,29 @@ class Caretaker:
             raise
 
     # ---------------------------------------------------- engine exclusivity
-    async def _probe_strata_engine(self, model_name: str) -> str:
+    async def _probe_strata_engine(self, model_name: str) -> _StrataProbe:
         """Return what the exclusivity probe can prove about the other engine.
 
-        ``STRATA_ABSENT`` when nothing serves, ``STRATA_OWNED`` when something
-        serves and the child handle is this process's, ``STRATA_FOREIGN`` when it
-        serves and this process disclaims it, and ``STRATA_UNKNOWN`` when the
-        answer cannot be established (an unreadable probe, or an ownership record
-        that is missing or not boolean).
+        ``STRATA_OWNED`` when the child handle is this process's, ``STRATA_FOREIGN``
+        when something serves and this process disclaims it, ``STRATA_ABSENT``
+        when nothing is proven to be on the device, and ``STRATA_UNKNOWN`` when
+        the answer cannot be established (an unreadable probe, or an ownership
+        record that is missing or not boolean).
+
+        **Ownership decides; readiness only corroborates.** A child this process
+        spawned can hold its packs on the device while reporting not-ready —
+        mid-load, or wedged — so a "not ready" answer must never be read as "the
+        GPU is free" for an engine we own. For an engine we do *not* own,
+        readiness is the only witness there is, and it can prove only *that*
+        something answers, never *whose* child it is: that evidence lives in the
+        surface's own handle record, whose absence is ``STRATA_UNKNOWN`` — not
+        "ours", because assuming ownership is how a process kills an engine it
+        never started.
 
         Read-only by construction: it never stops, starts or signals anything,
         and it takes no Strata lifecycle lock — which is exactly why it is safe
         to call from inside the llama lifecycle lock (see
         :meth:`_arbitrate_strata_engine` for where stopping is allowed).
-
-        The readiness answer alone can never prove ownership: a probe that says
-        "serving" says *that* something answers, never *whose* child it is. That
-        evidence lives in the surface's own handle record, and its absence is
-        ``STRATA_UNKNOWN`` — not "ours" — because assuming ownership is how a
-        process kills an engine it never started.
         """
         surface = _strata_surface()
         try:
@@ -2119,15 +2137,25 @@ class Caretaker:
                 exc,
                 model_name,
             )
-            return STRATA_UNKNOWN
-        if up is False:
-            return STRATA_ABSENT
+            return _StrataProbe(STRATA_UNKNOWN)
         ownership = _strata_engine_ownership(surface)
-        if up is True and ownership is True:
-            return STRATA_OWNED
-        if up is True and ownership is False:
-            return STRATA_FOREIGN
-        return STRATA_UNKNOWN
+        if up is None:
+            # The probe ran but could not answer, so nothing about the device is
+            # provable. Refuse instead of assuming the GPU is free.
+            return _StrataProbe(STRATA_UNKNOWN)
+        if ownership is True:
+            # Positively ours: release it whether or not it reports ready.
+            # Readiness is not a footprint witness — a child that is still
+            # loading, or wedged with its packs mapped, reports "not ready"
+            # while already holding the VRAM (issue #54's collision is exactly
+            # an engine on the device, not an engine answering requests).
+            return _StrataProbe(STRATA_OWNED, up)
+        if ownership is False:
+            return _StrataProbe(STRATA_FOREIGN if up else STRATA_ABSENT, up)
+        # Ownership unreadable and nothing serving: there is no engine to sign
+        # for and none observed, so the load proceeds. Something *serving* with
+        # an unreadable record is the fail-safe case and refuses.
+        return _StrataProbe(STRATA_UNKNOWN if up else STRATA_ABSENT, up)
 
     async def _arbitrate_strata_engine(self, model_name: str) -> None:
         """Clear the GPU for a llama load, or refuse — never silently overlap.
@@ -2145,9 +2173,12 @@ class Caretaker:
         other.
 
         A model this surface does not drive returns immediately: ``/ensure``
-        refuses a Strata entry in
-        :meth:`_switch_model_locked`, and that refusal must not cost the host
-        its running engine.
+        refuses a Strata entry in :meth:`_switch_model_locked`, and that refusal
+        must not cost the host its running engine. The same goes for an entry
+        the llama engine cannot launch: its launch spec is validated here, before
+        the other engine is touched, so a request that can never succeed never
+        takes a serving engine offline — nor hides the configuration error behind
+        an engine conflict.
         """
         # Resolve against the freshest catalog, exactly like the locked path
         # does: the engine is what decides whether this surface has any business
@@ -2163,16 +2194,26 @@ class Caretaker:
             # entry (it refuses with the surface that serves it): neither is a
             # device conflict, and neither may cost the host its engine.
             return
-
-        verdict = await self._probe_strata_engine(model_name)
-        if verdict == STRATA_ABSENT:
+        if self._launch_refusal(name) is not None:
+            # An entry this engine cannot launch as configured (e.g. no GGUF
+            # path) is refused by the locked path. Validating it here is what
+            # keeps that refusal from first taking the serving engine offline —
+            # the same order the Strata surface keeps for its own launch spec
+            # (``_preflight_launch`` before ``_unload_llama``), and it keeps a
+            # foreign engine from masking a configuration error as a conflict.
             return
-        if verdict == STRATA_OWNED:
-            await self._stop_owned_strata_engine(model_name)
-            return
-        raise _strata_engine_refusal(model_name, verdict)
 
-    async def _stop_owned_strata_engine(self, model_name: str) -> None:
+        probe = await self._probe_strata_engine(model_name)
+        if probe.verdict == STRATA_ABSENT:
+            return
+        if probe.verdict == STRATA_OWNED:
+            await self._stop_owned_strata_engine(model_name, serving=probe.serving)
+            return
+        raise _strata_engine_refusal(model_name, probe.verdict)
+
+    async def _stop_owned_strata_engine(
+        self, model_name: str, *, serving: bool | None = None
+    ) -> None:
         """Stop the Strata engine this caretaker started, and log the unload.
 
         Total by design: either the engine is gone when this returns, or the
@@ -2192,9 +2233,11 @@ class Caretaker:
             raise _strata_stop_refusal(model_name, repr(exc)) from exc
         report = released if isinstance(released, Mapping) else {}
         logger.info(
-            "🔀 Strata engine stopped to free the GPU for llama model '%s' "
-            "(engine model=%s profile=%s pid=%s) — the engines are peers, the device is not shared",
+            "🔀 Strata engine released to free the GPU for llama model '%s' "
+            "(serving=%s engine model=%s profile=%s pid=%s) — the engines are peers, "
+            "the device is not shared",
             model_name,
+            serving,
             report.get("model"),
             report.get("profile"),
             report.get("pid"),
@@ -2215,10 +2258,10 @@ class Caretaker:
         watchdog being the one that matters: a background recovery must not load
         llama next to a serving engine either.
         """
-        verdict = await self._probe_strata_engine(model_name)
-        if verdict == STRATA_ABSENT:
+        probe = await self._probe_strata_engine(model_name)
+        if probe.verdict == STRATA_ABSENT:
             return
-        raise _strata_engine_refusal(model_name, verdict)
+        raise _strata_engine_refusal(model_name, probe.verdict)
 
     # ------------------------------------------------------------- orchestrator
     async def switch_model(
