@@ -29,11 +29,13 @@ is the temporary directory each test owns.
 
 from __future__ import annotations
 
+import hashlib
 import json
 
 import pytest
 from caretaker.strata_profile import (
     FILENAME_MAX_BYTES,
+    LOOP_PROFILE_FIELD,
     MAX_MODEL_NAME_BYTES,
     PROFILE_FIELDS,
     PROFILE_SUFFIX,
@@ -487,6 +489,163 @@ def test_a_present_but_unusable_model_name_override_is_refused(tmp_path, value):
     with pytest.raises(StrataProfileError, match=r"strata\.model_name"):
         generate_profile(entry, MODEL_NAME, target_dir)
 
+    assert not target_dir.exists()
+
+
+# ---------------------------------------------------------------------------
+# The Loop switch: an optional path key, carried only when the entry names it
+# ---------------------------------------------------------------------------
+
+
+def _loop_file(tmp_path):
+    """A real Loop adapter file: the engine only reads a value that is a file."""
+    path = tmp_path / "Qwen4-35B-A3B-Loop.safetensors"
+    path.write_bytes(b"loop-adapter-placeholder\n")
+    return path
+
+
+def test_loop_file_is_passed_through_when_the_entry_names_one(tmp_path):
+    """``strata.qwen4_loop`` reaches the profile verbatim, and nothing else moves.
+
+    The engine reads this key as its one Loop switch and opens the value as a
+    file, so the profile carries the path the entry gave — not a resolved or
+    otherwise rewritten spelling of it.
+    """
+    loop_file = _loop_file(tmp_path)
+    entry = _entry()
+    entry["strata"][LOOP_PROFILE_FIELD] = str(loop_file)
+
+    path = generate_profile(entry, MODEL_NAME, tmp_path / "state")
+    profile = json.loads(path.read_text(encoding="utf-8"))
+
+    assert profile[LOOP_PROFILE_FIELD] == str(loop_file)
+    assert set(profile) == set(_expected_profile()) | {LOOP_PROFILE_FIELD}
+
+
+def test_a_profile_with_the_loop_key_is_still_byte_stable(tmp_path):
+    """The new key joins the sorted output without disturbing either generation."""
+    loop_file = _loop_file(tmp_path)
+    entry = _entry()
+    entry["strata"][LOOP_PROFILE_FIELD] = str(loop_file)
+
+    first = generate_profile(entry, MODEL_NAME, tmp_path / "a").read_bytes()
+    second = generate_profile(entry, MODEL_NAME, tmp_path / "b").read_bytes()
+
+    assert first == second
+    # Sorted keys are the contract: the parsed order is the written order.
+    assert list(json.loads(first)) == sorted(json.loads(first))
+    assert b"\r" not in first
+
+
+def test_an_entry_without_the_loop_key_generates_the_same_bytes_as_before(tmp_path):
+    """The absence path must not move: a host without a Loop file is unaffected.
+
+    Golden bytes taken from the generator at ``bbbb92f`` (before this key existed)
+    for this exact entry: 1861 bytes. A profile that started carrying a Loop key
+    would change both the length and the digest, so this test is the regression
+    guard for every existing catalog entry.
+    """
+    path = generate_profile(_entry(), MODEL_NAME, tmp_path)
+    raw = path.read_bytes()
+
+    assert LOOP_PROFILE_FIELD not in json.loads(raw)
+    assert len(raw) == 1861
+    assert (
+        hashlib.sha256(raw).hexdigest()
+        == "4dff691bbfb0db0e1a14bac519268ebe527e27deac87aa6d307670fb7129e3ea"
+    )
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "",
+        "   ",
+        None,
+        7,
+        ["/home/flip/models/strata/models/qwen4-35b-a3b/Qwen4-35B-A3B-Loop.safetensors"],
+    ],
+)
+def test_a_present_but_unusable_loop_value_is_refused(tmp_path, value):
+    """An unusable value is a typed error naming the field, never an omission."""
+    entry = _entry()
+    entry["strata"][LOOP_PROFILE_FIELD] = value
+    target_dir = tmp_path / "state"
+
+    with pytest.raises(StrataProfileError, match=r"'strata\.qwen4_loop'"):
+        generate_profile(entry, MODEL_NAME, target_dir)
+
+    assert not target_dir.exists()
+
+
+def test_a_loop_path_that_does_not_exist_is_refused(tmp_path):
+    """The engine would skip a missing file without a word, so refuse it here.
+
+    Its start guard is ``Path(loop).is_file()``: a value that fails it is ignored
+    and the run falls back to no Loop while the config still claims Loop is on.
+    """
+    missing = tmp_path / "Qwen4-35B-A3B-Loop.safetensors"
+    entry = _entry()
+    entry["strata"][LOOP_PROFILE_FIELD] = str(missing)
+    target_dir = tmp_path / "state"
+
+    with pytest.raises(StrataProfileError, match=r"'strata\.qwen4_loop'") as excinfo:
+        generate_profile(entry, MODEL_NAME, target_dir)
+
+    # The message must name the path, or the operator cannot tell which one failed.
+    assert str(missing) in str(excinfo.value)
+    assert "does not exist" in str(excinfo.value)
+    assert not target_dir.exists()
+
+
+def test_a_loop_path_that_is_a_directory_is_refused(tmp_path):
+    """A directory fails the engine's ``is_file`` guard just as silently."""
+    directory = tmp_path / "loop-belongs-here"
+    directory.mkdir()
+    entry = _entry()
+    entry["strata"][LOOP_PROFILE_FIELD] = str(directory)
+    target_dir = tmp_path / "state"
+
+    with pytest.raises(StrataProfileError, match=r"'strata\.qwen4_loop'") as excinfo:
+        generate_profile(entry, MODEL_NAME, target_dir)
+
+    assert "is a directory, not a file" in str(excinfo.value)
+    assert not target_dir.exists()
+
+
+def test_a_relative_loop_path_is_refused(tmp_path):
+    """Relative would be checked here and opened there: the engine's cwd differs."""
+    entry = _entry()
+    entry["strata"][LOOP_PROFILE_FIELD] = "Qwen4-35B-A3B-Loop.safetensors"
+    target_dir = tmp_path / "state"
+
+    with pytest.raises(StrataProfileError, match=r"'strata\.qwen4_loop'") as excinfo:
+        generate_profile(entry, MODEL_NAME, target_dir)
+
+    assert "absolute" in str(excinfo.value)
+    assert not target_dir.exists()
+
+
+def test_a_loop_path_that_cannot_be_inspected_is_a_typed_error(tmp_path, monkeypatch):
+    """An OS-level stat failure is this module's error, never a raw exception.
+
+    ``Path.is_file()`` swallows ``OSError`` on 3.14 but a ``ValueError`` (an
+    embedded NUL) escapes it on the 3.12 floor, so the guard is pinned here
+    rather than left to whichever interpreter happens to run the suite.
+    """
+    entry = _entry()
+    entry["strata"][LOOP_PROFILE_FIELD] = str(tmp_path / "Qwen4-35B-A3B-Loop.safetensors")
+    target_dir = tmp_path / "state"
+
+    def unreadable(self):
+        raise OSError("stale file handle")
+
+    monkeypatch.setattr("pathlib.Path.is_file", unreadable)
+
+    with pytest.raises(StrataProfileError, match=r"'strata\.qwen4_loop'") as excinfo:
+        generate_profile(entry, MODEL_NAME, target_dir)
+
+    assert "cannot be inspected" in str(excinfo.value)
     assert not target_dir.exists()
 
 
