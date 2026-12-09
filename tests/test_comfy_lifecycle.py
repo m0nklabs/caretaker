@@ -17,7 +17,7 @@ from caretaker import comfy as comfy_mod
 @pytest.fixture(autouse=True)
 def _fresh_state():
     comfy_mod._last_activity_monotonic = None
-    comfy_mod._clients_preparing = 0
+    comfy_mod._idle_holds = 0
     comfy_mod._proxy_server = None
     comfy_mod._enabled = False
     comfy_mod._slot_semaphore = None
@@ -1962,6 +1962,15 @@ async def _fake_comfy_upstream(allow_test_listener, state=None):
                 head = await reader.readuntil(b"\r\n\r\n")
                 parts = head.split(b"\r\n", 1)[0].decode("latin-1").split()
                 path = parts[1].split("?", 1)[0] if len(parts) > 1 else "/"
+                # Consume the declared body first: an upstream that answers a
+                # half-sent request would make a slow upload untestable.
+                body_len = 0
+                for line in head.decode("latin-1").split("\r\n")[1:]:
+                    name, _sep, value = line.partition(":")
+                    if name.strip().lower() == "content-length":
+                        body_len = int(value.strip() or 0)
+                if body_len:
+                    await reader.readexactly(body_len)
                 if path.startswith("/queue"):
                     body = json.dumps(
                         {"queue_running": state["running"], "queue_pending": state["pending"]}
@@ -2180,7 +2189,7 @@ async def test_a_request_inside_the_wake_pipeline_defers_the_stop(
     waiter_writer.write(b"GET /queue HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
     await waiter_writer.drain()
     await _wait_until(lambda: comfy_mod._slot_waiting == 1)
-    await _wait_until(lambda: comfy_mod._clients_preparing == 1)
+    await _wait_until(lambda: comfy_mod._idle_holds == 1)
 
     clock = time.monotonic() - 999
     comfy_mod._last_activity_monotonic = clock
@@ -2190,7 +2199,7 @@ async def test_a_request_inside_the_wake_pipeline_defers_the_stop(
 
     # The waiter's slot budget runs out; it is answered and the pipeline drains.
     assert (await _read_response(waiter_reader))[0] == 503
-    await _wait_until(lambda: comfy_mod._clients_preparing == 0)
+    await _wait_until(lambda: comfy_mod._idle_holds == 0)
     waiter_writer.close()
     holder_writer.close()
     upstream.close()
@@ -2339,7 +2348,7 @@ async def test_handoff_to_the_pump_keeps_deferring_until_the_request_is_read(
     reader, writer = await asyncio.open_connection("127.0.0.1", port)
     try:
         await _wait_until(lambda: comfy_mod._slot_active == 1)
-        assert comfy_mod._clients_preparing == 1
+        assert comfy_mod._idle_holds == 1
         assert await comfy_mod._idle_watcher_tick() == "deferred"
         assert comfy_mod._last_activity_monotonic == stale
         assert shell.calls == []
@@ -2348,7 +2357,170 @@ async def test_handoff_to_the_pump_keeps_deferring_until_the_request_is_read(
         # clock and drops the guard.
         assert (await _keepalive_request(reader, writer, "POST", "/prompt", b"{}"))[0] == 200
         assert comfy_mod._last_activity_monotonic > stale
-        await _wait_until(lambda: comfy_mod._clients_preparing == 0)
+        await _wait_until(lambda: comfy_mod._idle_holds == 0)
+    finally:
+        writer.close()
+    upstream.close()
+
+
+def test_work_sniffer_tracks_the_whole_request_and_its_boundaries():
+    """The framer's contract, including what it deliberately does not handle.
+
+    Body bytes are never parsed, a submission counts when its body is complete,
+    a poll never arms the deferral, and the two kinds of framing it cannot
+    follow (a chunked body, a ``/ws`` upgrade) end classification instead of
+    guessing — best effort at the head, and the queue snapshot stays the
+    authority.
+    """
+    marks = []
+    sniff = comfy_mod._WorkSniffer(lambda: marks.append(1))
+
+    # A poll is classified at once and never holds the release.
+    sniff.feed(b"GET /queue HTTP/1.1\r\nHost: x\r\n\r\n")
+    assert sniff.decided is True
+    assert sniff.pending_body is False
+    assert marks == []
+
+    # A submission counts when its BODY is complete, not when its head lands.
+    sniff.feed(b"POST /prompt HTTP/1.1\r\nContent-Length: 10\r\n\r\n12345")
+    assert sniff.pending_body is True
+    assert marks == []
+    sniff.feed(b"67890")
+    assert sniff.pending_body is False
+    assert marks == [1]
+
+    # A body that looks exactly like a submission is still a body: never parsed.
+    marks.clear()
+    body = b"POST /prompt HTTP/1.1\r\n\r\n"
+    sniff.feed(
+        b"POST /interrupt HTTP/1.1\r\nContent-Length: "
+        + str(len(body)).encode()
+        + b"\r\n\r\n"
+        + body
+    )
+    assert marks == []  # /interrupt is not work, and its body was skipped
+
+    # Two requests in one chunk (pipelining / keep-alive) are both classified.
+    marks.clear()
+    sniff.feed(b"GET /queue HTTP/1.1\r\n\r\nPOST /api/prompt HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}")
+    assert marks == [1]
+
+    # Deliberately not handled: a chunked body cannot be followed in a byte
+    # pipe. Marked best effort at the head, then classification stops.
+    marks.clear()
+    sniff = comfy_mod._WorkSniffer(lambda: marks.append(1))
+    sniff.feed(b"POST /prompt HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+    assert marks == [1]
+    assert sniff.decided is True
+    assert sniff.pending_body is False  # no hold it cannot justify
+
+    # A /ws upgrade ends the HTTP message stream: no more heads, no hold.
+    marks.clear()
+    sniff = comfy_mod._WorkSniffer(lambda: marks.append(1))
+    sniff.feed(b"GET /ws?sid=1 HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+    assert marks == []
+    assert sniff.decided is True
+    assert sniff.pending_body is False
+
+
+@pytest.mark.asyncio
+async def test_slow_submission_body_is_never_cut_off(
+    monkeypatch, proxy_listener, allow_test_listener
+):
+    """Review finding (round 2): a body that outlives the idle budget.
+
+    With a one-second budget, a ``POST /prompt`` whose body streams in for
+    longer than that must never be cut off by the idle release — the request is
+    work, and it counts when it is *fully received*. Once the upload completes
+    and the queue stays empty, the window is measured from the completed
+    submission, so the stop fires afterwards.
+    """
+    _env(monkeypatch, CARETAKER_COMFY_IDLE_SECONDS="1")
+    upstream, up_port, _handle = await _fake_comfy_upstream(allow_test_listener)
+    _point_comfy_at(monkeypatch, up_port)
+    shell = _StopRecorder()
+    monkeypatch.setattr(comfy_mod, "_shell", shell)
+    port = await proxy_listener()
+
+    # A plain poll on its own connection neither defers nor resets the clock.
+    comfy_mod._last_activity_monotonic = time.monotonic()
+    clock_before = comfy_mod._last_activity_monotonic
+    assert (await _poll_queue(port))[0] == 200
+    assert comfy_mod._idle_holds == 0, "a poll held the idle release"
+    assert comfy_mod._last_activity_monotonic == clock_before
+
+    # A submission whose body takes longer than the budget to arrive.
+    payload = b'{"prompt": {"1": {"class_type": "KSampler"}}}'
+    head = (
+        b"POST /prompt HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+        b"Content-Length: " + str(len(payload)).encode() + b"\r\n\r\n"
+    )
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        writer.write(head + payload[:8])
+        await writer.drain()
+        await _wait_until(lambda: comfy_mod._idle_holds == 1)
+
+        # The clock is already past its budget while the body is still arriving.
+        comfy_mod._last_activity_monotonic = time.monotonic() - 2
+        for chunk in (payload[8:16], payload[16:24]):
+            assert await comfy_mod._idle_watcher_tick() == "deferred"
+            assert shell.calls == []  # the upload is not cut off
+            await asyncio.sleep(0.5)  # three chunks > the 1 s budget
+            writer.write(chunk)
+            await writer.drain()
+            assert await comfy_mod._idle_watcher_tick() == "deferred"  # still incomplete
+
+        # The last chunk completes the submission: the deferral ends with it.
+        await asyncio.sleep(0.5)
+        writer.write(payload[24:])
+        await writer.drain()
+        assert (await _read_response(reader))[0] == 200  # the upstream saw it all
+        await _wait_until(lambda: comfy_mod._idle_holds == 0)
+        assert shell.calls == []
+
+        # Completed submission + empty queue: the budget runs from completion.
+        assert await comfy_mod._idle_watcher_tick() == "idle"  # just submitted
+        await asyncio.sleep(1.1)
+        assert await comfy_mod._idle_watcher_tick() == "stopped"
+        assert shell.calls == [("stop", "echo stop")]
+    finally:
+        writer.close()
+    upstream.close()
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_upload_holds_only_until_the_silence_budget(
+    monkeypatch, proxy_listener, allow_test_listener
+):
+    """A body that never completes (stalled client, or a Content-Length that
+    lies) defers the release, but only until the connection-silence budget
+    closes the pipe — bounded, never an unbounded pin."""
+    _env(monkeypatch, CARETAKER_COMFY_IDLE_SECONDS="1")
+    monkeypatch.setenv("CARETAKER_COMFY_CONN_IDLE_TIMEOUT", "1")
+    upstream, up_port, _handle = await _fake_comfy_upstream(allow_test_listener)
+    _point_comfy_at(monkeypatch, up_port)
+    shell = _StopRecorder()
+    monkeypatch.setattr(comfy_mod, "_shell", shell)
+    port = await proxy_listener()
+
+    _reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        # Claims 40 bytes, sends 2, then goes quiet mid-upload.
+        writer.write(
+            b"POST /prompt HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 40\r\n\r\n{}"
+        )
+        await writer.drain()
+        await _wait_until(lambda: comfy_mod._idle_holds == 1)
+
+        comfy_mod._last_activity_monotonic = time.monotonic() - 2
+        assert await comfy_mod._idle_watcher_tick() == "deferred"
+        assert shell.calls == []
+
+        # The silence budget closes the pipe and releases the hold.
+        await _wait_until(lambda: comfy_mod._idle_holds == 0, timeout=5)
+        assert await comfy_mod._idle_watcher_tick() == "stopped"
+        assert shell.calls == [("stop", "echo stop")]
     finally:
         writer.close()
     upstream.close()
