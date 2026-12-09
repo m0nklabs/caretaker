@@ -491,17 +491,25 @@ class _WorkSniffer:
         framing is — and an unparsable size line ends classification."""
         while True:
             if self._chunk_state in ("size", "trailer"):
-                end = buffer.find(b"\r\n", pos)
+                # Search the *combined* buffer: a chunk-size CRLF can be split
+                # across two reads (``b"2\\r"`` then ``b"\\n{}"``), and looking
+                # only at the new bytes would splice the saved prefix onto the
+                # chunk content and fail the size parse.
+                data = self._chunk_buf + buffer[pos:]
+                end = data.find(b"\r\n")
                 if end == -1:
-                    if len(self._chunk_buf) + len(buffer) - pos > _REQUEST_HEAD_MAX:
+                    if len(data) > _REQUEST_HEAD_MAX:
                         self._stopped = True
                         self._request_complete()
                         return None
-                    self._chunk_buf += buffer[pos:]
+                    self._chunk_buf = data
                     return None
-                line = self._chunk_buf + buffer[pos:end]
+                line = data[:end]
+                # How many of the *new* bytes that line consumed (it may have
+                # started in the previous read).
+                consumed = end + 2 - len(self._chunk_buf)
                 self._chunk_buf = b""
-                pos = end + 2
+                pos += max(0, consumed)
                 if self._chunk_state == "trailer":
                     if line:
                         continue  # a trailer field; the body ends at a blank line

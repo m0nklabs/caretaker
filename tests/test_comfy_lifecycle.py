@@ -2443,6 +2443,23 @@ def test_work_sniffer_tracks_the_whole_request_and_its_boundaries():
     assert sniff.pending_body is False
     assert marks == [1]  # the terminating chunk completed the submission
 
+    # Round-5 review: the chunk-size CRLF itself can be split by TCP. Searching
+    # only the new bytes spliced the saved prefix onto the chunk content and
+    # "failed" a perfectly valid size line, marking work early and dropping the
+    # hold mid-stream.
+    marks.clear()
+    sniff = comfy_mod._WorkSniffer(lambda: marks.append(1))
+    sniff.feed(b"POST /prompt HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")
+    sniff.feed(b"2\r")  # half of the size line's CRLF
+    assert sniff.in_message is True and marks == []
+    sniff.feed(b"\n{}")  # the rest of the CRLF, then the chunk data
+    assert sniff.in_message is True and marks == []
+    sniff.feed(b"\r\n0")  # chunk closed, last-chunk size
+    assert sniff.in_message is True and marks == []
+    sniff.feed(b"\r\n\r\n")  # terminator: only now is it work
+    assert sniff.in_message is False
+    assert marks == [1]
+
     # A transfer coding other than chunked is framing the framer cannot follow:
     # marked best effort at the head, then classification stops (never a hold it
     # cannot justify).
@@ -2658,7 +2675,13 @@ async def test_slow_chunked_submission_is_never_cut_off(
             assert await comfy_mod._idle_watcher_tick() == "deferred"
             assert shell.calls == []  # the chunked upload is not cut off
             await asyncio.sleep(0.6)  # two chunks > the 1 s budget
-            writer.write(_chunk(part))
+            # The size line's CRLF straddles two writes on purpose: TCP may
+            # split it, and the framer has to survive that.
+            size_line = f"{len(part):x}\r".encode()
+            writer.write(size_line)
+            await writer.drain()
+            await asyncio.sleep(0.02)
+            writer.write(b"\n" + part + b"\r\n")
             await writer.drain()
             assert await comfy_mod._idle_watcher_tick() == "deferred"
 
