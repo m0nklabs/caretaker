@@ -2260,3 +2260,95 @@ async def test_zero_budget_still_disables_the_stop_under_polling_traffic(
     assert await comfy_mod._idle_watcher_tick() == "off"
     assert shell.calls == []
     upstream.close()
+
+
+async def _keepalive_request(reader, writer, method, path, body=b""):
+    """One request/response exchange on an existing connection."""
+    head = f"{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+    if body:
+        head += f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n"
+    writer.write(head.encode() + b"\r\n" + body)
+    await writer.drain()
+    status, payload = await _read_response(reader)
+    return status, payload
+
+
+@pytest.mark.asyncio
+async def test_get_then_post_on_one_keepalive_connection_still_marks_work(
+    monkeypatch, proxy_listener, allow_test_listener
+):
+    """Review finding 1: a keep-alive client polls and then submits.
+
+    ``comfy-mcp`` (httpx) reuses the connection: a ``GET /queue`` must not
+    disable classification for the ``POST /prompt`` that follows on the same
+    socket, or the submission would not reset the clock and the very gap this
+    marker exists for would reopen.
+    """
+    _env(monkeypatch, CARETAKER_COMFY_IDLE_SECONDS="5")
+    upstream, up_port, _handle = await _fake_comfy_upstream(allow_test_listener)
+    _point_comfy_at(monkeypatch, up_port)
+    shell = _StopRecorder()
+    monkeypatch.setattr(comfy_mod, "_shell", shell)
+    port = await proxy_listener()
+
+    comfy_mod._last_activity_monotonic = time.monotonic() - 999
+    stale = comfy_mod._last_activity_monotonic
+
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        # The poll on this socket is traffic and must not move the clock.
+        assert (await _keepalive_request(reader, writer, "GET", "/queue"))[0] == 200
+        assert comfy_mod._last_activity_monotonic == stale, "a keep-alive poll moved the clock"
+
+        # The submission on the SAME socket is work and must move it.
+        status, body = await _keepalive_request(
+            reader, writer, "POST", "/prompt", b'{"prompt": {}}'
+        )
+        assert status == 200
+        assert json.loads(body)["prompt_id"] == "p1"
+        assert comfy_mod._last_activity_monotonic > stale, "a keep-alive submission was missed"
+        assert time.monotonic() - comfy_mod._last_activity_monotonic < 5
+    finally:
+        writer.close()
+    upstream.close()
+
+
+@pytest.mark.asyncio
+async def test_handoff_to_the_pump_keeps_deferring_until_the_request_is_read(
+    monkeypatch, proxy_listener, allow_test_listener
+):
+    """Review finding 2: the guard must survive the handoff to the pump.
+
+    A client whose request has not been read yet (its bytes may already be
+    buffered, or not sent at all) is exactly the gap between
+    ``_prepare_upstream`` returning and the pump's first classification. A stop
+    there would kill a submission Comfy never saw, so the tick defers — and the
+    deferral still does not move the clock.
+    """
+    _env(monkeypatch, CARETAKER_COMFY_IDLE_SECONDS="5")
+    upstream, up_port, _handle = await _fake_comfy_upstream(allow_test_listener)
+    _point_comfy_at(monkeypatch, up_port)
+    shell = _StopRecorder()
+    monkeypatch.setattr(comfy_mod, "_shell", shell)
+    port = await proxy_listener()
+
+    comfy_mod._last_activity_monotonic = time.monotonic() - 999
+    stale = comfy_mod._last_activity_monotonic
+
+    # Connected, upstream piped, and nothing classified yet.
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        await _wait_until(lambda: comfy_mod._slot_active == 1)
+        assert comfy_mod._clients_preparing == 1
+        assert await comfy_mod._idle_watcher_tick() == "deferred"
+        assert comfy_mod._last_activity_monotonic == stale
+        assert shell.calls == []
+
+        # The submission (on this socket) arrives, is classified, resets the
+        # clock and drops the guard.
+        assert (await _keepalive_request(reader, writer, "POST", "/prompt", b"{}"))[0] == 200
+        assert comfy_mod._last_activity_monotonic > stale
+        await _wait_until(lambda: comfy_mod._clients_preparing == 0)
+    finally:
+        writer.close()
+    upstream.close()

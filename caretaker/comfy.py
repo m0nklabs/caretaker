@@ -19,10 +19,11 @@ Two mechanisms live here:
    prefixed ``POST /api/prompt``). A proxied connection is *not* activity — a
    client polling ``GET /queue``, ``/system_stats`` or ``/object_info``, or
    holding a ``/ws`` progress socket, used to reset the clock on every connect
-   and kept Comfy alive forever. An accepted request that is still inside the
-   wake pipeline (probe, slot wait, VRAM gate, upstream connect) defers the
-   stop by one tick instead: it must not be cut off, but it does not move the
-   clock either. A job in ``queue_running`` is never stopped.
+   and kept Comfy alive forever. An accepted connection that has not yet had
+   its first request line classified — the wake probe, a slot wait, the VRAM
+   gate, the upstream connect, or a request still sitting unread on the socket
+   — defers the stop by one tick instead: it must not be cut off, but it does
+   not move the clock either. A job in ``queue_running`` is never stopped.
 
 2. **Wake proxy** — Comfy clients point at ``CARETAKER_COMFY_PROXY_PORT``
    (the public Comfy port); Comfy itself moves to the internal port. On an
@@ -114,11 +115,12 @@ _watcher_task: asyncio.Task | None = None
 _proxy_server: asyncio.AbstractServer | None = None
 _start_lock = asyncio.Lock()
 _enabled = False
-# Connections the proxy has accepted but not yet forwarded: the wake probe, a
-# slot wait, the VRAM gate and the upstream connect can hold a client's request
-# for seconds, and the idle watcher must not stop Comfy underneath a request it
-# has already taken. This is a *deferral*, never activity — it does not touch
-# the idle clock (an open connection is not work; see ``_WorkSniffer``).
+# Connections the proxy has accepted but whose first request line has not been
+# classified yet: the wake probe, a slot wait, the VRAM gate and the upstream
+# connect can hold a client's request for seconds, and the idle watcher must not
+# stop Comfy underneath a request it has already taken. This is a *deferral*,
+# never activity — it does not touch the idle clock (an open connection is not
+# work; see ``_WorkSniffer`` and ``_PreparingWindow``).
 _clients_preparing = 0
 # Connection-slot serialization (API/MCP clients wait on each other) + the
 # VRAM gate state surfaced through astatus().
@@ -322,40 +324,95 @@ def _is_submission(request_line: str) -> bool:
 
 
 class _WorkSniffer:
-    """Recognise work in the first client → upstream bytes of a connection.
+    """Recognise work in the client → upstream byte stream of a connection.
 
-    The proxy is a raw byte pipe and never parses a body: the request line
-    decides, and only until the first one is complete (bounded by
-    ``_REQUEST_HEAD_MAX``). Everything else — ``GET /queue``,
-    ``/system_stats``, ``/object_info``, the ``/ws`` upgrade — is a client
-    watching, not the GPU being asked to do something, and must not touch the
-    idle clock. A head it cannot parse costs nothing: the queue snapshot stays
-    the authority, so the classifier can only miss work, never invent it."""
+    This is the smallest HTTP *framer* that can answer one question: does this
+    connection carry a job submission? Request heads are parsed (bounded by
+    ``_REQUEST_HEAD_MAX``), message bodies are skipped by ``Content-Length``,
+    and the connection is followed for as long as it lasts — a client
+    legitimately polls ``GET /queue`` and then submits ``POST /prompt`` on the
+    *same* keep-alive socket, so classification never stops after the first
+    request. Framing it cannot follow ends classification instead of guessing:
+    a chunked body or a ``/ws`` upgrade (after which there are no more request
+    heads) leaves the queue snapshot in charge.
 
-    __slots__ = ("_done", "_head", "_on_work")
+    Nothing is reordered or delayed: every chunk is forwarded unchanged and
+    only the bytes needed to see a request line are retained. Classification
+    can only miss work, never invent it — a miss falls back to the queue
+    snapshot, which stays the authority."""
+
+    __slots__ = ("_body_left", "_decided", "_head", "_on_work", "_stopped")
 
     def __init__(self, on_work: Callable[[], None]) -> None:
         self._on_work = on_work
         self._head = b""
-        self._done = False
+        self._body_left = 0
+        self._decided = False
+        self._stopped = False
+
+    @property
+    def decided(self) -> bool:
+        """True once the first request line has been classified.
+
+        The proxy holds a connection's "preparing" window open until then: a
+        request that is accepted but not yet looked at must not have the
+        backend stopped underneath it."""
+        return self._decided or self._stopped
 
     def feed(self, chunk: bytes) -> None:
-        if self._done or not chunk:
+        if self._stopped or not chunk:
             return
-        self._head += chunk
-        end = self._head.find(b"\r\n")
-        if end == -1:
-            end = self._head.find(b"\n")
-            if end == -1:
-                if len(self._head) >= _REQUEST_HEAD_MAX:
-                    self._done = True  # unparsable head — leave it to /queue
-                    self._head = b""
+        # Discard body bytes from the head of the chunk first: a body is never
+        # parsed, so nothing in it can be mistaken for a request line.
+        if self._body_left:
+            skip = min(self._body_left, len(chunk))
+            self._body_left -= skip
+            if skip == len(chunk):
                 return
-        line = self._head[:end].decode("latin-1")
-        self._done = True
+            chunk = chunk[skip:]
+        data = self._head + chunk
         self._head = b""
-        if _is_submission(line):
+        pos = 0
+        while pos < len(data):
+            end = data.find(b"\r\n\r\n", pos)
+            if end == -1:
+                tail = data[pos:]
+                if len(tail) >= _REQUEST_HEAD_MAX:
+                    self._stopped = True  # not HTTP we can follow
+                else:
+                    self._head = tail
+                return
+            self._classify(data[pos:end])
+            self._decided = True
+            if self._stopped:
+                return
+            pos = end + 4
+            skip = min(self._body_left, len(data) - pos)
+            self._body_left -= skip
+            pos += skip
+
+    def _classify(self, raw_head: bytes) -> None:
+        """Read one request head: is it a submission, how long is its body?"""
+        lines = raw_head.decode("latin-1").split("\r\n")
+        headers: dict[str, str] = {}
+        for line in lines[1:]:
+            name, sep, value = line.partition(":")
+            if sep:
+                headers[name.strip().lower()] = value.strip()
+        if _is_submission(lines[0]):
             self._on_work()
+        if "websocket" in headers.get("upgrade", "").lower() or headers.get(
+            "transfer-encoding", ""
+        ):
+            # A ws upgrade ends the HTTP message stream; a chunked body is
+            # beyond what a byte pipe can frame. Stop classifying rather than
+            # guess where the next head starts.
+            self._stopped = True
+            return
+        try:
+            self._body_left = max(0, int(headers.get("content-length", "0") or 0))
+        except ValueError:
+            self._stopped = True
 
 
 async def astatus() -> dict[str, Any]:
@@ -442,10 +499,10 @@ async def _idle_watcher_tick() -> str:
         _last_activity_monotonic = time.monotonic()
         return "busy"
     if _clients_preparing > 0:
-        # A client is inside the wake pipeline (probe, slot wait, VRAM gate,
-        # upstream connect) and its request has not reached Comfy yet. Defer by
-        # one tick so the release cannot cut it off — but do NOT reset the
-        # clock: an accepted connection is not work either.
+        # A client is inside the wake pipeline, or its request line has not been
+        # classified yet, so its request has not reached Comfy. Defer by one
+        # tick so the release cannot cut it off — but do NOT reset the clock: an
+        # accepted connection is not work either.
         return "deferred"
     if _last_activity_monotonic is None:
         _last_activity_monotonic = time.monotonic()
@@ -474,11 +531,37 @@ async def _idle_watcher_loop() -> None:
 # ------------------------------------------------------------------ wake proxy
 
 
+class _PreparingWindow:
+    """One accepted connection's "not classified yet" window.
+
+    Open from accept until the client→upstream pump has seen the first request
+    line (or the pump ends). The idle watcher defers a stop while any window is
+    open: a request the proxy has accepted but not yet forwarded must not be cut
+    off. Closing is idempotent — the client pump, the upstream pump and the
+    handler's own exit all try — and it never touches the idle clock: an
+    accepted connection is a deferral, not work."""
+
+    __slots__ = ("_open",)
+
+    def __init__(self) -> None:
+        global _clients_preparing
+        _clients_preparing += 1
+        self._open = True
+
+    def close(self) -> None:
+        global _clients_preparing
+        if not self._open:
+            return
+        self._open = False
+        _clients_preparing -= 1
+
+
 async def _pipe(
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
     *,
     sniff: _WorkSniffer | None = None,
+    on_classified: Callable[[], None] | None = None,
 ) -> None:
     """Pump bytes one direction; give up after connection silence.
 
@@ -490,8 +573,20 @@ async def _pipe(
     ``sniff`` (client → upstream only) sees each chunk *before* it is
     forwarded: a submission is recorded as work before Comfy can act on it, and
     every chunk is still passed through unchanged — nothing is buffered, so the
-    proxy adds no latency."""
+    proxy adds no latency. ``on_classified`` fires once the first request line
+    has been classified (a pipe without a sniffer counts its first bytes), or
+    when the pump ends without ever getting there."""
     conn_idle = _env_int("CARETAKER_COMFY_CONN_IDLE_TIMEOUT", 300)
+    callback = on_classified
+    released = callback is None
+
+    def note_classified() -> None:
+        nonlocal released
+        if released or callback is None:
+            return
+        released = True
+        callback()
+
     try:
         while True:
             if conn_idle > 0:
@@ -502,6 +597,10 @@ async def _pipe(
                 break
             if sniff is not None:
                 sniff.feed(chunk)
+                if sniff.decided:
+                    note_classified()
+            else:
+                note_classified()
             writer.write(chunk)
             await writer.drain()
     except TimeoutError:
@@ -509,6 +608,7 @@ async def _pipe(
     except Exception:  # A broken pipe on either side is normal.
         logger.debug("Comfy proxy pipe closed after an error", exc_info=True)
     finally:
+        note_classified()  # never leave a window open behind a dead pipe
         try:
             writer.close()
         except Exception:
@@ -996,27 +1096,35 @@ async def _handle_client(
     A connection is not activity: this handler never touches the idle clock
     (that is what let a polling client keep Comfy alive forever). What the
     connection *carries* is recognised as it passes — ``_WorkSniffer`` — and
-    only a job submission resets the clock. While the connection is still in
-    the wake pipeline it is counted in ``_clients_preparing`` instead, so the
-    watcher defers a stop that would cut the request off, without treating the
-    connection as work."""
-    global _clients_preparing
-    _clients_preparing += 1
+    only a job submission resets the clock. Until the first request line has
+    been classified the connection holds a ``_PreparingWindow`` instead, so the
+    watcher defers a stop that would cut the request off — without treating the
+    connection as work. The window outlives the handoff to the pump on purpose:
+    a request already buffered on the socket is not classified until the pump
+    runs, and a stop in that gap would kill a submission Comfy never saw."""
+    window = _PreparingWindow()
     try:
         prepared = await _prepare_upstream(client_reader, client_writer)
+        if prepared is None:
+            return
+        upstream_reader, upstream_writer, sem = prepared
+        try:
+            to_upstream = asyncio.create_task(
+                _pipe(
+                    client_reader,
+                    upstream_writer,
+                    sniff=_WorkSniffer(mark_used),
+                    on_classified=window.close,
+                )
+            )
+            to_client = asyncio.create_task(
+                _pipe(upstream_reader, client_writer, on_classified=window.close)
+            )
+            await asyncio.gather(to_upstream, to_client, return_exceptions=True)
+        finally:
+            _release_slot(sem)
     finally:
-        _clients_preparing -= 1
-    if prepared is None:
-        return
-    upstream_reader, upstream_writer, sem = prepared
-    try:
-        to_upstream = asyncio.create_task(
-            _pipe(client_reader, upstream_writer, sniff=_WorkSniffer(mark_used))
-        )
-        to_client = asyncio.create_task(_pipe(upstream_reader, client_writer))
-        await asyncio.gather(to_upstream, to_client, return_exceptions=True)
-    finally:
-        _release_slot(sem)
+        window.close()
 
 
 async def _prepare_upstream(
