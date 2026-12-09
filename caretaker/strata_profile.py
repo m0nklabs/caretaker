@@ -18,14 +18,28 @@ Contract:
   ``strata.layer_split`` and the Strata keys named in :data:`PROFILE_FIELDS` are
   copied when the entry provides them; the module never synthesizes an argv, a
   model path, a data dir or an engine binary. An entry key that is not listed
-  never reaches the profile.
+  never reaches the profile, with one deliberate exception: the entry's
+  ``strata.model_name`` becomes the profile's ``model_name`` (see below).
+- **The engine's two start inputs are required.** ``strata.tokenizer`` and
+  ``strata.cwd`` are engine inputs, not entry-side launch options: the engine
+  refuses a run config with no tokenizer path, and needs the working directory
+  alongside it. A profile that cannot start must fail here, at generation,
+  rather than at ``strata serve``.
+- **Model name resolution.** The profile's ``model_name`` names the model in
+  Strata's own registry. The catalog key is the default; ``strata.model_name``
+  overrides it when the entry names one. The override exists because a name the
+  engine does not know is *not* reported as a name error — the server silently
+  falls back to ``pack/full``, which then dies on a missing ``native_experts``
+  file and surfaces as ``strata_wake_timeout``. Note that this profile field is
+  not the file name: ``<key>.profile.json`` still uses the catalog key.
 - **Fail closed.** Every required field is validated before the first filesystem
   write. A missing or blank value raises :class:`StrataProfileError` naming the
   field; no default is substituted and no half profile is left behind. The
   module checks presence and the entry's own string type; whether a GPU list or
   a layer split is acceptable to the engine remains Strata's verdict, so its
   value semantics are not duplicated here.
-- **A file-name-safe model name.** ``model_name`` is validated as one path
+- **A file-name-safe catalog key.** ``model_name`` — the parameter, i.e. the
+  catalog key that becomes ``<model>.profile.json`` — is validated as one path
   component in UTF-8 *bytes*, not characters: C0 control characters (including
   NUL) are refused, and the length is bounded so that both
   ``<model>.profile.json`` and the temporary name :func:`tempfile.mkstemp`
@@ -73,10 +87,29 @@ MAX_MODEL_NAME_BYTES = FILENAME_MAX_BYTES - _GENERATED_NAME_OVERHEAD_BYTES
 #: Strata run-config keys copied verbatim from the entry's ``strata`` block when
 #: the entry names them. The list is deliberately closed: anything else in the
 #: entry is entry-side launch material (or a typo) and never reaches the profile.
-PROFILE_FIELDS = ("arch", "args", "args_derived", "exe", "host", "log", "port")
+#: ``cwd`` and ``tokenizer`` are required as well — see
+#: :data:`_REQUIRED_ENGINE_FIELDS`, which is why a profile always carries them.
+PROFILE_FIELDS = (
+    "arch",
+    "args",
+    "args_derived",
+    "cwd",
+    "exe",
+    "host",
+    "log",
+    "port",
+    "tokenizer",
+)
 
 #: Required entry fields that become same-named profile keys.
 _PASSTHROUGH_FIELDS = ("gpu", "layer_split")
+
+#: Required ``strata`` fields that also reach the profile, because they are
+#: engine *inputs* rather than entry-side launch options. Without a tokenizer
+#: path the engine refuses the run config outright, and ``cwd`` is required
+#: alongside it, so an entry missing either one can only produce a profile that
+#: fails at start — which is exactly what this module must not do.
+_REQUIRED_ENGINE_FIELDS = ("cwd", "tokenizer")
 
 
 class StrataProfileError(ValueError):
@@ -165,6 +198,27 @@ def _require_present(
     return value
 
 
+def _optional_string(
+    block: Mapping[str, Any], key: str, field: str, model_name: str
+) -> str | None:
+    """Return ``block[key]`` when the entry names it, ``None`` when it is absent.
+
+    Presence is what selects the behaviour, so an entry that carries the key
+    with a ``None``, a blank or a non-string value is refused instead of read as
+    "absent": falling back to the default is precisely the silent substitution
+    an explicit override exists to prevent.
+    """
+    if key not in block:
+        return None
+    value = block[key]
+    if not isinstance(value, str) or not value.strip():
+        raise StrataProfileError(
+            f"model entry {model_name!r} (kind: strata): optional field {field!r} "
+            f"must be a non-empty string when present, got {value!r}"
+        )
+    return value
+
+
 def _profile_from_entry(entry: Mapping[str, Any], model_name: str) -> dict[str, Any]:
     """Validate the entry and build the profile dict; no filesystem access."""
     kind = entry.get("kind")
@@ -181,8 +235,18 @@ def _profile_from_entry(entry: Mapping[str, Any], model_name: str) -> dict[str, 
     # data_dir: requiring them keeps the entry complete without guessing paths.
     _require_string(strata, "model", "strata.model", model_name)
     _require_string(strata, "data_dir", "strata.data_dir", model_name)
+    # Engine inputs a profile needs before it can start at all. Validated like
+    # the two identity fields above, then copied by the PROFILE_FIELDS loop.
+    for field in _REQUIRED_ENGINE_FIELDS:
+        _require_string(strata, field, f"strata.{field}", model_name)
 
+    # The catalog key names the model by default; an entry-side override wins,
+    # because the engine resolves its *registered* name and reports a mismatch
+    # nowhere — it falls back to pack/full and the start times out instead.
     profile: dict[str, Any] = {"model_name": model_name}
+    override = _optional_string(strata, "model_name", "strata.model_name", model_name)
+    if override is not None:
+        profile["model_name"] = override
     for field in _PASSTHROUGH_FIELDS:
         profile[field] = _require_present(strata, field, f"strata.{field}", model_name)
     for field in PROFILE_FIELDS:

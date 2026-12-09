@@ -40,6 +40,13 @@ import pytest
 from caretaker import server, strata
 from fastapi.testclient import TestClient
 
+#: The engine inputs a startable Strata entry must carry, imported from the file
+#: that owns the engine's shape rather than copied: fixtures built from the
+#: generator's own allowlist is how a profile the engine refuses stayed green
+#: (they were missing ``tokenizer`` and ``cwd``). This module's other paths stay
+#: its own ``/srv`` placeholders; these two are the engine's real ones.
+from test_strata_profile import STRATA_ENGINE_INPUTS
+
 AUTH = {"Authorization": "Bearer test-secret"}
 
 #: One well-formed Strata entry, in the two catalog forms that mean "this model
@@ -51,9 +58,17 @@ ENGINES_FORM = "engines"
 
 
 def _strata_block() -> dict:
+    """A minimal but *startable* Strata entry, with the engine inputs it needs.
+
+    The entry stays minimal on purpose — these tests are about which model the
+    surface resolves, not about the run config's contents — but every entry it
+    builds must still be one the generator accepts, so the engine inputs come
+    from :data:`test_strata_profile.STRATA_ENGINE_INPUTS`.
+    """
     return {
         "model": "Qwen4-35B-A3B-UD-Q4_K_XL",
         "data_dir": "/srv/strata/qwen4",
+        **STRATA_ENGINE_INPUTS,
         "gpu": [0],
         "layer_split": 1.0,
     }
