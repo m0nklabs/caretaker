@@ -42,6 +42,7 @@ from .manager_llamacpp import (
     LlamaLaunchConfigError,
     ModelLoadError,
     ModelMismatchError,
+    StrataEngineConflictError,
     UnsupportedModelEngineError,
 )
 from .stt import ensure_stt as _stt_ensure
@@ -283,6 +284,29 @@ def _entry_not_launchable(exc: LlamaLaunchConfigError) -> JSONResponse:
     )
 
 
+def _engine_holds_the_gpu(exc: StrataEngineConflictError) -> JSONResponse:
+    """Typed refusal for a llama load while the other engine holds the GPU.
+
+    ``409`` for the same reason as the two refusals above: the model exists, the
+    body is well formed and the surface is right — what conflicts is the device.
+    ``error`` is the manager's own code (``strata_engine_running`` or
+    ``strata_engine_stop_failed``), never ``model_load_failed``: the repair is to
+    free the other engine, not to fix the model. ``ownership`` says whose engine
+    it is and ``action`` what the caller can do about it.
+    """
+    return JSONResponse(
+        status_code=status.HTTP_409_CONFLICT,
+        content={
+            "error": exc.code,
+            "message": str(exc),
+            "model": exc.model,
+            "engine": exc.engine,
+            "ownership": exc.ownership,
+            "action": exc.action,
+        },
+    )
+
+
 @app.get("/comfy/status", dependencies=[Depends(require_caretaker_key)])
 async def comfy_status() -> dict:
     """Comfy lifecycle status (idle budget, queue, proxy, commands)."""
@@ -461,6 +485,8 @@ async def ensure(request: Request) -> dict:
         return _engine_not_served(exc)
     except LlamaLaunchConfigError as exc:
         return _entry_not_launchable(exc)
+    except StrataEngineConflictError as exc:
+        return _engine_holds_the_gpu(exc)
     except VramLimitExceededError as exc:
         # A model that alone exceeds the VRAM budget can never fit: the
         # gateway must not retry blindly, so surface the persistent
