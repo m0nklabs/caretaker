@@ -1,0 +1,586 @@
+"""Engine exclusivity is symmetric: llama ``/ensure`` must clear the other engine.
+
+Regression for caretaker#54. Measured on this host, 2026-12-09 01:50Z, with a
+Strata engine serving ``qwen4`` holding both GPUs (9045 + 15169 MiB):
+
+    POST /ensure {"model":"llama-3.2-3b"}  ->  503
+      {"error":"model_load_failed",
+       "message":"… failed to fit params to free device memory: n_gpu_layers
+                  already set by user to 99, abort"}
+
+    POST /strata/release {}                ->  200, VRAM 407 MiB
+    POST /ensure {"model":"llama-3.2-3b"}  ->  200 {"ok":true,"fresh_load":true}
+
+The Strata surface already stops ``llama-server`` before it starts
+(``strata._unload_llama``); the llama surface did not do the reverse, so the
+same request produced a backend-internal parameter-fitting error instead of
+either the swap caretaker owns or a typed refusal naming the running engine.
+
+Three behaviours are pinned here:
+
+- **Owned engine → swap.** An engine this process started is stopped *before*
+  the llama load, and the swap is logged.
+- **Foreign engine → typed refusal.** An engine this process did not start is
+  never touched, and the refusal names the engine, the model and the action the
+  caller must take. The code is distinct from ``model_load_failed``.
+- **Unknown ownership → refusal.** Ownership that cannot be established is
+  treated as foreign: never stop what this process cannot sign for.
+
+The fakes have no GPU to exhaust, so the pre-fix failure mode here is the llama
+load *starting while the other engine still holds the device* — the same order
+that produces the 503 above in production. ``test_phase_a.FakeServerProcess``
+records the events; :class:`_FakeStrataEngine` records the other engine's and
+shares one ordered list, so "who started first" is asserted directly.
+
+Everything is hermetic: no engine is started, no socket is opened and no VRAM is
+measured (the autouse ``io_guard`` fixture in ``conftest.py`` fails closed on
+any real I/O).
+"""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from typing import Any
+
+import pytest
+from caretaker import strata
+from caretaker.manager_llamacpp import Caretaker
+from caretaker.server import app, init
+from fastapi.testclient import TestClient
+
+from test_phase_a import (
+    SLOTS,
+    FakeServerProcess,
+    _make_manager,
+)
+
+#: The engine inputs a startable Strata entry must carry (owned by
+#: ``test_strata_profile``): the mirror-direction pin drives a real ensure, so
+#: its catalog entry has to be one the profile generator accepts.
+from test_strata_profile import STRATA_ENGINE_INPUTS
+
+AUTH_HEADER = {"Authorization": "Bearer test-secret"}
+NAME = "llama-3.2-3b"
+LLAMA_PATH = "/home/flip/models/llama-3.2-3b-Q4_K_M.gguf"
+STRATA_DATA_DIR = "/srv/strata/models/qwen4"
+STRATA_MODEL = "qwen4-35b-a3b"
+
+#: The refusal code this lane pins, spelled out rather than imported: the body is
+#: the client contract, and the requirement is that it is NOT ``model_load_failed``.
+REFUSAL_CODE = "strata_engine_running"
+STOP_FAILED_CODE = "strata_engine_stop_failed"
+
+FLAT_LLAMA: dict[str, Any] = {"path": LLAMA_PATH, "context": 4096}
+FLAT_STRATA: dict[str, Any] = {
+    "kind": "strata",
+    "engine": "strata",
+    "strata": {
+        "model": "Qwen4-35B-A3B-UD-Q4_K_XL",
+        "data_dir": STRATA_DATA_DIR,
+        **STRATA_ENGINE_INPUTS,
+        "gpu": [0],
+        "layer_split": 1.0,
+    },
+}
+
+
+# ------------------------------------------------------------------ the doubles
+class _FakeStrataEngine:
+    """Stand-in for ``StrataServerProcess``: the second engine on the same GPU.
+
+    ``up`` is the readiness truth the surface's probe reports. ``stop()`` is a
+    real stop only for an engine this process holds a handle on; an adopted or
+    foreign engine keeps serving (``stop_works=False``), which is exactly the
+    state ``strata._stop_locked`` refuses to report as released.
+    """
+
+    def __init__(
+        self,
+        events: list[str],
+        *,
+        up: bool = True,
+        stop_works: bool = True,
+    ) -> None:
+        self.events = events
+        self.up = up
+        self.stop_works = stop_works
+        self.stop_calls = 0
+        self.probes = 0
+        self.starts = 0
+        self.pid = 4242
+
+    async def health_ok(self, url: str | None = None) -> bool:
+        self.probes += 1
+        return self.up
+
+    async def start(self) -> None:
+        self.events.append("strata_start")
+        self.starts += 1
+        self.up = True
+
+    async def stop(self) -> None:
+        self.events.append("strata_stop")
+        self.stop_calls += 1
+        if self.stop_works:
+            self.up = False
+
+
+class _StrataManagerStub:
+    """Manager double for the Strata surface: ``unload()`` plus a catalog."""
+
+    def __init__(self, events: list[str], models: dict[str, Any]) -> None:
+        self.events = events
+        self.models = models
+        self.unloads = 0
+
+    async def unload(self) -> None:
+        self.events.append("unload")
+        self.unloads += 1
+
+
+# ------------------------------------------------------------------- fixtures
+@pytest.fixture(autouse=True)
+def _isolated_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Keep deployment-file writes and env-dependent paths in the tmp dir."""
+    monkeypatch.setenv("CARETAKER_LLAMA_SLOTS_DIR", SLOTS)
+    monkeypatch.setenv("CARETAKER_SERVER_URL", "http://127.0.0.1:11440")
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    import caretaker.manager_llamacpp as manager_mod
+
+    monkeypatch.setattr(manager_mod, "CURRENT_MODEL_ARGS_FILE", tmp_path / "current_model.args")
+    monkeypatch.setattr(manager_mod, "CURRENT_MODEL_ENV_FILE", tmp_path / "current_model.env")
+    monkeypatch.setattr(manager_mod, "CURRENT_MODEL_SIG_FILE", tmp_path / "current_model.sig")
+
+
+@pytest.fixture(autouse=True)
+def _strata_surface_reset(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A clean Strata surface per test: no adapter, no ownership, no idle timer.
+
+    The lifecycle lock is replaced: it binds to the first loop that contends on
+    it, and pytest-asyncio hands every test a fresh one.
+    """
+    monkeypatch.setattr(strata, "_process", None)
+    monkeypatch.setattr(strata, "_process_profile", None, raising=False)
+    monkeypatch.setattr(strata, "_resolved_target", None, raising=False)
+    monkeypatch.setattr(strata, "_owns_engine", False, raising=False)
+    monkeypatch.setattr(strata, "_last_use_monotonic", None)
+    monkeypatch.setattr(strata, "_watcher_task", None, raising=False)
+    monkeypatch.setattr(strata, "_lifecycle_lock", asyncio.Lock())
+    monkeypatch.delenv("CARETAKER_STRATA_PROFILE", raising=False)
+
+
+@pytest.fixture
+def strata_engine(monkeypatch: pytest.MonkeyPatch):
+    """Install the second engine and return it.
+
+    ``owned`` is what the surface records about the child handle it holds:
+    ``True`` (this process started it), ``False`` (started outside caretaker)
+    and ``"missing"`` (the evidence cannot be read at all).
+    """
+
+    def install(
+        events: list[str],
+        *,
+        up: bool = True,
+        owned: bool | str = True,
+        stop_works: bool = True,
+    ) -> _FakeStrataEngine:
+        engine = _FakeStrataEngine(events, up=up, stop_works=stop_works)
+        monkeypatch.setattr(strata, "_process", engine)
+        if owned == "missing":
+            # Ownership cannot be established: the record is absent, which is
+            # what a future surface rename looks like from here.
+            monkeypatch.delattr(strata, "_owns_engine", raising=False)
+        else:
+            monkeypatch.setattr(strata, "_owns_engine", owned)
+        return engine
+
+    return install
+
+
+@pytest.fixture
+def injection_reset(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Configure the control key and reset the server singleton after each test."""
+    monkeypatch.setenv("CARETAKER_KEY", "test-secret")
+    yield
+    init(None)
+
+
+def _manager(
+    tmp_path: Path,
+    models: dict[str, Any],
+    *,
+    process: FakeServerProcess | None = None,
+) -> tuple[Caretaker, FakeServerProcess]:
+    """A fake-backed manager whose first switch is a real (fresh) load."""
+    proc = process or FakeServerProcess()
+    mgr = _make_manager(tmp_path, process=proc, models=models, health_polls=3, health_interval=0.0)
+    mgr.current_model = None
+    return mgr, proc
+
+
+def _share_events(llama: FakeServerProcess, events: list[str]) -> None:
+    """Record the llama backend's start/stop in the same ordered list."""
+    llama.events = events
+
+
+def _llama_actions(events: list[str]) -> list[str]:
+    """The llama backend's own start/stop entries from the shared ordered list."""
+    return [event for event in events if event in {"start", "stop"}]
+
+
+def _post(path: str, model: str | None = None) -> Any:
+    """Drive one route.
+
+    No context manager: the startup/shutdown hooks belong to their own lanes
+    (Comfy's poller and the llama watchdog would open real sockets here).
+    """
+    body = {} if model is None else {"model": model}
+    return TestClient(app).post(path, json=body, headers=AUTH_HEADER)
+
+
+# ------------------------------------------- owned engine: swap, then the load
+def test_api_ensure_stops_an_owned_strata_engine_before_loading_llama(
+    tmp_path: Path,
+    strata_engine,
+    injection_reset: None,
+) -> None:
+    """RED on 7c26549: llama-server started while the engine still held the GPU.
+
+    The engine this caretaker started is stopped first, logged, and only then
+    does the llama load run — the mirror of ``STOP_LLAMA`` in the other
+    direction. ``up_at_llama_start`` is the production-order assertion: on the
+    unfixed head it is ``[True]``, which is the 503 in the issue's trace.
+    """
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    engine = strata_engine(events, owned=True)
+    up_at_llama_start: list[bool] = []
+    real_start = llama.start
+
+    async def _recording_start() -> None:
+        up_at_llama_start.append(engine.up)
+        await real_start()
+
+    llama.start = _recording_start  # type: ignore[method-assign]
+    init(mgr)
+
+    resp = _post("/ensure", NAME)
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["ok"] is True
+    assert resp.json()["fresh_load"] is True
+    # The swap happened, and it happened first.
+    assert engine.stop_calls == 1
+    assert "strata_stop" in events
+    assert events.index("strata_stop") < events.index("start")
+    # The engine was gone by the time llama-server started: no overlap.
+    assert up_at_llama_start == [False]
+    # Ownership was surrendered by the stop, so nothing drains a dead handle.
+    assert strata._owns_engine is False
+    assert mgr.current_model == NAME
+
+
+def test_owned_swap_is_logged(
+    tmp_path: Path,
+    strata_engine,
+    injection_reset: None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The unload is reported, not silent: an operator must be able to read it."""
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    strata_engine(events, owned=True)
+    init(mgr)
+
+    with caplog.at_level("INFO", logger="caretaker.manager"):
+        resp = _post("/ensure", NAME)
+
+    assert resp.status_code == 200, resp.text
+    assert any(
+        "strata" in record.getMessage().lower()
+        and "llama" in record.getMessage().lower()
+        for record in caplog.records
+    ), [r.getMessage() for r in caplog.records]
+
+
+# ------------------------------------- foreign engine: typed refusal, untouched
+def test_api_ensure_refuses_a_foreign_strata_engine_with_a_typed_error(
+    tmp_path: Path,
+    strata_engine,
+    injection_reset: None,
+) -> None:
+    """An externally started engine is never killed, and no llama action runs."""
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    engine = strata_engine(events, owned=False)
+    init(mgr)
+
+    resp = _post("/ensure", NAME)
+
+    assert resp.status_code == 409, resp.text
+    body = resp.json()
+    assert body["error"] == REFUSAL_CODE
+    # Distinguishable from a load that llama-server itself refused.
+    assert body["error"] != "model_load_failed"
+    assert body["engine"] == "strata"
+    assert body["model"] == NAME
+    assert "strata" in body["message"].lower()
+    assert body["action"]
+    # The foreign engine is untouched and still serving.
+    assert engine.stop_calls == 0
+    assert engine.up is True
+    # Nothing of the llama lifecycle ran: no stop, no args write, no start.
+    assert _llama_actions(events) == []
+    assert llama.stop_calls == 0
+    assert mgr.current_model is None
+
+
+# ------------------------------- unreadable ownership: refused, never assumed
+def test_api_ensure_refuses_when_strata_ownership_cannot_be_determined(
+    tmp_path: Path,
+    strata_engine,
+    injection_reset: None,
+) -> None:
+    """Fail-safe direction: no ownership evidence means "not mine", so refuse.
+
+    The alternative — assuming ownership when the record is unreadable — would
+    kill a process this caretaker never started, which is the one outcome the
+    issue forbids outright.
+    """
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    engine = strata_engine(events, owned="missing")
+    init(mgr)
+
+    resp = _post("/ensure", NAME)
+
+    assert resp.status_code == 409, resp.text
+    body = resp.json()
+    assert body["error"] == REFUSAL_CODE
+    assert body["ownership"] == "unknown"
+    assert engine.stop_calls == 0
+    assert _llama_actions(events) == []
+    assert mgr.current_model is None
+
+
+# --------------------------------------- a stop that did not free the GPU
+def test_api_ensure_refuses_when_the_owned_stop_leaves_the_engine_up(
+    tmp_path: Path,
+    strata_engine,
+    injection_reset: None,
+) -> None:
+    """A stop that did not take must not be followed by a doomed llama load."""
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    engine = strata_engine(events, owned=True, stop_works=False)
+    init(mgr)
+
+    resp = _post("/ensure", NAME)
+
+    assert resp.status_code == 409, resp.text
+    body = resp.json()
+    assert body["error"] == STOP_FAILED_CODE
+    assert body["error"] != "model_load_failed"
+    assert engine.stop_calls == 1
+    assert engine.up is True
+    # The doomed load was refused before it touched the llama engine.
+    assert _llama_actions(events) == []
+    assert llama.stop_calls == 0
+    assert mgr.current_model is None
+
+
+# ------------------------------------- the mirror direction stays green
+def test_api_strata_ensure_still_unloads_llama_first(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    injection_reset: None,
+) -> None:
+    """``POST /strata/ensure`` still stops llama-server first and reports ok.
+
+    The llama side gained an arbitration step; this pin proves the other
+    direction's ``STOP_LLAMA`` rule is untouched and still drives the *real*
+    manager's unload before the engine spawns.
+    """
+    events: list[str] = []
+    engine = _FakeStrataEngine(events, up=False)
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: engine)
+    mgr = _StrataManagerStub(events, {STRATA_MODEL: FLAT_STRATA})
+    init(mgr)
+
+    resp = _post("/strata/ensure", STRATA_MODEL)
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["ok"] is True
+    assert mgr.unloads == 1
+    assert "unload" in events
+    assert events.index("unload") < events.index("strata_start")
+    assert engine.starts == 1
+
+
+# ------------------------------- the probe itself cannot answer: still refuse
+def test_api_ensure_refuses_when_the_strata_probe_cannot_answer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    injection_reset: None,
+) -> None:
+    """An unreadable probe is "unknown", and unknown never means "free".
+
+    The surface is left with neither a handle nor its accessor, which is what a
+    future refactor looks like from here: the readiness question cannot be put
+    at all, so the GPU cannot be proven free.
+    """
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    monkeypatch.setattr(strata, "_process", None)
+    monkeypatch.delattr(strata, "_process_or_new", raising=False)
+    init(mgr)
+
+    resp = _post("/ensure", NAME)
+
+    assert resp.status_code == 409, resp.text
+    body = resp.json()
+    assert body["error"] == REFUSAL_CODE
+    assert body["ownership"] == "unknown"
+    assert _llama_actions(events) == []
+    assert mgr.current_model is None
+
+
+# ------------------------ a device conflict never outranks "no such model"
+def test_api_ensure_keeps_the_unknown_model_404_when_an_engine_is_up(
+    tmp_path: Path,
+    strata_engine,
+    injection_reset: None,
+) -> None:
+    """The arbitration must not turn a typo into "the GPU is busy".
+
+    ``404 model_not_found`` is the precise answer for an id the catalog does not
+    carry; refusing it with a device conflict would send the caller to free an
+    engine over a misspelled model. The engine must not even be probed.
+    """
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    engine = strata_engine(events, owned=False)
+    init(mgr)
+
+    resp = _post("/ensure", "no-such-model")
+
+    assert resp.status_code == 404, resp.text
+    assert resp.json()["error"] == "model_not_found"
+    assert engine.stop_calls == 0
+    assert engine.probes == 0, "an unknown model is answered without touching the GPU"
+    assert _llama_actions(events) == []
+
+
+# ------------------- under the lock: refuse, never stop (no lock inversion)
+def test_api_ensure_refuses_an_owned_engine_that_appeared_after_the_swap(
+    tmp_path: Path,
+    strata_engine,
+    monkeypatch: pytest.MonkeyPatch,
+    injection_reset: None,
+) -> None:
+    """The second gate: an engine that comes up mid-flight is refused, not killed.
+
+    ``switch_model`` arbitrates before the lifecycle lock; a concurrent
+    ``/strata/ensure`` can still put the engine back on the GPU before the load
+    runs. The under-lock gate cannot stop it — taking the Strata lifecycle lock
+    while holding this one is the inversion that deadlocks the two surfaces — so
+    it refuses with the retry action instead. ``stop_calls == 0`` is that
+    property, and the action tells the caller a retry will swap it (this
+    caretaker owns it).
+    """
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    engine = strata_engine(events, owned=True)
+
+    async def _skip_arbitration(self: Caretaker, model_name: str) -> None:
+        """The pre-lock swap already ran and found nothing: simulate that window."""
+
+    monkeypatch.setattr(Caretaker, "_arbitrate_strata_engine", _skip_arbitration)
+    init(mgr)
+
+    resp = _post("/ensure", NAME)
+
+    assert resp.status_code == 409, resp.text
+    body = resp.json()
+    assert body["error"] == REFUSAL_CODE
+    assert body["ownership"] == "owned"
+    assert "retry" in body["action"].lower()
+    assert engine.stop_calls == 0, "the locked gate must never stop the other engine"
+    assert engine.up is True
+    assert _llama_actions(events) == []
+    assert mgr.current_model is None
+
+
+# --------------------- the watchdog is a caller too: it backs off, no traceback
+async def test_watchdog_restart_defers_while_a_foreign_engine_holds_the_gpu(
+    tmp_path: Path,
+    strata_engine,
+) -> None:
+    """A background recovery must not restart llama onto an occupied device.
+
+    The watchdog reaches ``_switch_model_locked`` directly, so the under-lock
+    gate is what protects it. The refusal is a host-state answer, not a crash:
+    the tick backs off exactly like a failed load, keeps the retry target and
+    never raises into the loop.
+    """
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    await mgr.switch_model(NAME)  # a healthy backend first: the crash comes later
+    assert mgr.current_model == NAME
+    engine = strata_engine(events, owned=False)  # then an external engine takes the GPU
+    llama._health_ok = False  # the backend dies *after* the load
+    mgr._watchdog_backoff = 1.0
+    starts_before = events.count("start")
+
+    restarted = await mgr._watchdog_tick()
+
+    assert restarted is False, "no restart while the other engine holds the GPU"
+    assert events.count("start") == starts_before
+    assert engine.stop_calls == 0, "a foreign engine is never killed by the watchdog"
+    assert mgr._watchdog_backoff == 2.0, "the tick backs off like a failed load"
+    assert mgr._watchdog_retry_model == NAME, "the retry target survives for the next tick"
+
+
+def test_api_ensure_refuses_when_the_owned_release_raises(
+    tmp_path: Path,
+    strata_engine,
+    monkeypatch: pytest.MonkeyPatch,
+    injection_reset: None,
+) -> None:
+    """An unexpected release failure is still a refusal, not a doomed load.
+
+    The surface's own typed error is the common case; anything else (a bug, a
+    surface change) must land in the same place: the engine may still hold the
+    GPU, so the load does not run and the caller gets the stop-failed code.
+    """
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    strata_engine(events, owned=True)
+
+    async def _explode() -> dict:
+        raise RuntimeError("release path blew up")
+
+    monkeypatch.setattr(strata, "release_strata", _explode)
+    init(mgr)
+
+    resp = _post("/ensure", NAME)
+
+    assert resp.status_code == 409, resp.text
+    body = resp.json()
+    assert body["error"] == STOP_FAILED_CODE
+    assert "release path blew up" in body["message"]
+    assert _llama_actions(events) == []
+    assert mgr.current_model is None

@@ -98,6 +98,52 @@ def isolated_api_lifespan(monkeypatch):
     monkeypatch.setenv("CARETAKER_WATCHDOG_ENABLED", "0")
 
 
+@pytest.fixture(autouse=True)
+def no_second_engine(monkeypatch):
+    """Unit tests own no Strata engine, and the llama path now asks.
+
+    Engine exclusivity (caretaker#54) makes every llama load probe the Strata
+    surface first. Without a standing double that probe would reach the network
+    — and the autouse ``io_guard`` fixture fails closed on real I/O, which would
+    turn a hermetic lifecycle test into an Unmocked-socket error. The double is
+    one engine that is never up: the common case, and the one every test that
+    does not care about a second engine wants.
+
+    A test that *does* care installs its own double (``strata._process``,
+    ``strata._owns_engine``, ``strata._process_factory``), which overrides this
+    one for the duration of that test.
+    """
+    from caretaker import strata
+    from caretaker.manager_strata import StrataServerProcess
+
+    class _NeverReadyEngine(StrataServerProcess):
+        """The real adapter's launch spec, with no engine behind it.
+
+        Subclassed rather than replaced so ``build_argv`` stays the production
+        pre-flight: a test that pins "the launch spec is refused before anything
+        is unloaded" still exercises the real validation. Only the parts that
+        would reach the host are neutered — readiness always says no, stopping
+        has nothing to stop, and spawning fails loudly instead of leaving the
+        sandbox.
+        """
+
+        async def health_ok(self, url: str | None = None) -> bool:
+            return False
+
+        async def start(self) -> None:
+            raise AssertionError(
+                "a unit test must not spawn the Strata engine; install a process "
+                "double (see tests/test_strata_surface.py)"
+            )
+
+        async def stop(self) -> None:
+            return None
+
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: _NeverReadyEngine())
+    monkeypatch.setattr(strata, "_process", None)
+    monkeypatch.setattr(strata, "_owns_engine", False)
+
+
 @pytest.fixture
 def allow_test_listener(io_guard):
     """Register a test-created listener until fixture teardown; never whitelist ports."""

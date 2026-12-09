@@ -276,6 +276,168 @@ class LlamaLaunchConfigError(ValueError):
         super().__init__(message)
 
 
+#: Engine exclusivity (caretaker#54) — the llama surface's half of the rule the
+#: Strata surface already implements as ``STOP_LLAMA``. Two engines cannot share
+#: this GPU (measured: a llama load next to a Strata engine holding 9045 + 15169
+#: MiB dies inside llama.cpp with ``failed to fit params to free device memory``),
+#: so a llama load either swaps the Strata engine out or refuses.
+STRATA_ABSENT = "absent"
+STRATA_OWNED = "owned"
+STRATA_FOREIGN = "foreign"
+STRATA_UNKNOWN = "unknown"
+
+#: Refusal codes, deliberately NOT ``model_load_failed``: the repair differs.
+#: "llama-server refused this model" sends a person to the catalog and the args;
+#: "the other engine holds the GPU" sends them to that engine. A client that
+#: cannot tell the two apart retries a condition no retry can fix.
+CODE_STRATA_ENGINE_RUNNING = "strata_engine_running"
+CODE_STRATA_ENGINE_STOP_FAILED = "strata_engine_stop_failed"
+
+
+class StrataEngineConflictError(ValueError):
+    """A llama load cannot proceed while the other engine holds the GPU.
+
+    A ``ValueError`` like the two entry refusals above, so ``POST /ensure`` maps
+    it ahead of the generic ``model_not_found`` handler — and pointedly **not** a
+    :class:`ModelLoadError`, whose ``model_load_failed`` code would blame the
+    model for a host that is busy.
+
+    ``code`` is the machine-readable reason, ``engine`` the engine in the way,
+    and ``ownership`` the evidence behind the refusal: ``"foreign"`` (provably
+    not this process's child), ``"unknown"`` (no readable ownership record — the
+    fail-safe direction refuses rather than guess) or ``"owned"`` (ours, but the
+    request arrived after the swap window closed). ``action`` is what the caller
+    must do; it is part of the body because a refusal that does not say how to
+    unblock is only half an answer.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        model: str | None = None,
+        code: str = CODE_STRATA_ENGINE_RUNNING,
+        ownership: str = STRATA_FOREIGN,
+        action: str,
+    ) -> None:
+        super().__init__(message)
+        self.model = model
+        self.engine = "strata"
+        self.code = code
+        self.ownership = ownership
+        self.action = action
+
+
+def _strata_surface():
+    """Return the Strata lifecycle surface, imported on use.
+
+    ``caretaker.strata`` imports :func:`parse_model_id` from this module, so a
+    module-level import here would be circular. Resolving it at call time also
+    keeps the dependency one-directional: the llama engine asks the Strata
+    surface a question, never the other way round.
+    """
+    from . import strata
+
+    return strata
+
+
+def _strata_engine_ownership(surface) -> bool | None:
+    """Return whether the engine's child handle belongs to this process.
+
+    ``True`` only on positive evidence: the surface's own ownership record *and*
+    the adapter object the handle lives on. ``False`` when the surface disclaims
+    the engine. ``None`` when the record cannot be read — an absent or
+    non-boolean record is "unknown", never "mine": the fail-safe direction in
+    :meth:`Caretaker._probe_strata_engine` turns that into a refusal instead of
+    a kill.
+    """
+    owns = getattr(surface, "_owns_engine", None)
+    if owns is False:
+        return False
+    if owns is True and getattr(surface, "_process", None) is not None:
+        return True
+    return None
+
+
+async def _strata_engine_ready(surface) -> bool | None:
+    """Probe the Strata adapter for readiness; ``None`` when it cannot answer.
+
+    Uses the adapter the surface itself drives rather than ``status_strata()``:
+    the status report also resolves the model catalog through the injected
+    manager, and an exclusivity probe has no business reading a catalog — let
+    alone building a manager on a host that never configured one. The surface's
+    own accessor builds only the *adapter object* (no process, no socket), so a
+    probe can never start an engine; readiness stays the adapter's answer.
+    """
+    adapter = getattr(surface, "_process", None)
+    if adapter is None:
+        builder = getattr(surface, "_process_or_new", None)
+        adapter = builder() if builder is not None else None
+    if adapter is None:
+        raise RuntimeError("the Strata surface exposes no adapter to probe")
+    ready = await adapter.health_ok()
+    return ready if isinstance(ready, bool) else None
+
+
+def _strata_engine_refusal(model_name: str, verdict: str) -> StrataEngineConflictError:
+    """Build the typed refusal for a serving engine this load may not clear.
+
+    ``verdict`` decides both the code and what the caller can do about it: a
+    foreign or unreadable engine needs a human (this process will not kill what
+    it cannot sign for), while an engine that reappeared inside the swap window
+    only needs a retry.
+    """
+    if verdict == STRATA_OWNED:
+        return StrataEngineConflictError(
+            f"model {model_name!r} was not loaded: the Strata engine this caretaker "
+            "started began serving between the engine swap and this load, so the GPU "
+            "is not free — refusing rather than putting two engines on it",
+            model=model_name,
+            ownership=STRATA_OWNED,
+            action=(
+                "retry the request: the next call stops that engine before it loads, "
+                "because this caretaker owns it"
+            ),
+        )
+    if verdict == STRATA_FOREIGN:
+        return StrataEngineConflictError(
+            f"model {model_name!r} was not loaded: a Strata engine is serving and this "
+            "caretaker did not start it, so it will not stop it — an engine whose child "
+            "handle this process cannot sign for is never killed",
+            model=model_name,
+            ownership=STRATA_FOREIGN,
+            action=(
+                "stop the externally started Strata engine where it was launched, then "
+                "retry; caretaker only takes ownership of engines it starts itself "
+                "(POST /strata/ensure)"
+            ),
+        )
+    return StrataEngineConflictError(
+        f"model {model_name!r} was not loaded: whether a Strata engine is serving could "
+        "not be established (an unreadable readiness probe, or an ownership record this "
+        "process cannot read), so the GPU cannot be proven free and an engine that may "
+        "not be ours is never stopped",
+        model=model_name,
+        ownership=STRATA_UNKNOWN,
+        action=(
+            "check GET /strata/status, stop any Strata engine where it was launched, "
+            "then retry"
+        ),
+    )
+
+
+def _strata_stop_refusal(model_name: str, detail: str) -> StrataEngineConflictError:
+    """Build the refusal for an owned engine that did not actually go away."""
+    return StrataEngineConflictError(
+        f"model {model_name!r} was not loaded: the Strata engine this caretaker started "
+        f"did not stop ({detail}), so the GPU is still held and two engines cannot share it",
+        model=model_name,
+        code=CODE_STRATA_ENGINE_STOP_FAILED,
+        ownership=STRATA_OWNED,
+        action="release the engine (POST /strata/release, or GET /strata/status first) and retry",
+    )
+
+
 class ServerProcess(ABC):
     """Abstracts how caretaker starts/stops a llama-server backend.
 
@@ -1926,6 +2088,138 @@ class Caretaker:
             self.current_vision_enabled = False
             raise
 
+    # ---------------------------------------------------- engine exclusivity
+    async def _probe_strata_engine(self, model_name: str) -> str:
+        """Return what the exclusivity probe can prove about the other engine.
+
+        ``STRATA_ABSENT`` when nothing serves, ``STRATA_OWNED`` when something
+        serves and the child handle is this process's, ``STRATA_FOREIGN`` when it
+        serves and this process disclaims it, and ``STRATA_UNKNOWN`` when the
+        answer cannot be established (an unreadable probe, or an ownership record
+        that is missing or not boolean).
+
+        Read-only by construction: it never stops, starts or signals anything,
+        and it takes no Strata lifecycle lock — which is exactly why it is safe
+        to call from inside the llama lifecycle lock (see
+        :meth:`_arbitrate_strata_engine` for where stopping is allowed).
+
+        The readiness answer alone can never prove ownership: a probe that says
+        "serving" says *that* something answers, never *whose* child it is. That
+        evidence lives in the surface's own handle record, and its absence is
+        ``STRATA_UNKNOWN`` — not "ours" — because assuming ownership is how a
+        process kills an engine it never started.
+        """
+        surface = _strata_surface()
+        try:
+            up = await _strata_engine_ready(surface)
+        except Exception as exc:  # noqa: BLE001 — an unreadable probe refuses
+            logger.warning(
+                "Engine exclusivity: the Strata readiness probe failed (%r) — refusing "
+                "to load llama model '%s' while a second engine cannot be ruled out",
+                exc,
+                model_name,
+            )
+            return STRATA_UNKNOWN
+        if up is False:
+            return STRATA_ABSENT
+        ownership = _strata_engine_ownership(surface)
+        if up is True and ownership is True:
+            return STRATA_OWNED
+        if up is True and ownership is False:
+            return STRATA_FOREIGN
+        return STRATA_UNKNOWN
+
+    async def _arbitrate_strata_engine(self, model_name: str) -> None:
+        """Clear the GPU for a llama load, or refuse — never silently overlap.
+
+        The mirror of the Strata surface's ``STOP_LLAMA``: for an engine *this
+        process started* the swap is caretaker's job, so it is stopped (and the
+        unload logged) before the llama load runs. For an engine it did not
+        start — or cannot prove it started — nothing is touched and the request
+        is refused with :class:`StrataEngineConflictError`.
+
+        Runs before the lifecycle lock, which is the only place the Strata
+        lifecycle lock may be taken from here: ``ensure_strata`` holds its
+        surface lock and then calls ``manager.unload()``, so the reverse order
+        (this lock, then that one) would deadlock the two surfaces against each
+        other.
+
+        A model this surface does not drive returns immediately: ``/ensure``
+        refuses a Strata entry in
+        :meth:`_switch_model_locked`, and that refusal must not cost the host
+        its running engine.
+        """
+        # Resolve against the freshest catalog, exactly like the locked path
+        # does: the engine is what decides whether this surface has any business
+        # with the GPU. A resolution error is the locked path's to raise — this
+        # step must not invent a different one.
+        self._maybe_reload_config()
+        try:
+            name, engine = self.resolve_model_target(model_name)
+        except Exception:  # noqa: BLE001 — see above: the locked path owns the error
+            return
+        if name not in self.models or engine != DEFAULT_MODEL_ENGINE:
+            # Unknown model (the locked path answers 404) or another engine's
+            # entry (it refuses with the surface that serves it): neither is a
+            # device conflict, and neither may cost the host its engine.
+            return
+
+        verdict = await self._probe_strata_engine(model_name)
+        if verdict == STRATA_ABSENT:
+            return
+        if verdict == STRATA_OWNED:
+            await self._stop_owned_strata_engine(model_name)
+            return
+        raise _strata_engine_refusal(model_name, verdict)
+
+    async def _stop_owned_strata_engine(self, model_name: str) -> None:
+        """Stop the Strata engine this caretaker started, and log the unload.
+
+        Total by design: either the engine is gone when this returns, or the
+        caller gets a typed refusal. A release that fails — including the
+        surface's own "still serving after the stop" verdict for a handle it
+        cannot sign for — leaves the GPU occupied, and loading next to it is the
+        exact failure this issue is about.
+        """
+        surface = _strata_surface()
+        try:
+            released = await surface.release_strata()
+        except surface.StrataLifecycleError as exc:
+            raise _strata_stop_refusal(model_name, f"{exc.code}: {exc}") from exc
+        except Exception as exc:
+            # Any other failure means the engine may still be holding the GPU:
+            # "we tried" is not "it is gone", so the load refuses.
+            raise _strata_stop_refusal(model_name, repr(exc)) from exc
+        report = released if isinstance(released, Mapping) else {}
+        logger.info(
+            "🔀 Strata engine stopped to free the GPU for llama model '%s' "
+            "(engine model=%s profile=%s pid=%s) — the engines are peers, the device is not shared",
+            model_name,
+            report.get("model"),
+            report.get("profile"),
+            report.get("pid"),
+        )
+
+    async def _refuse_strata_overlap(self, model_name: str) -> None:
+        """Refuse a llama load if the other engine is serving *right now*.
+
+        The under-lock counterpart of :meth:`_arbitrate_strata_engine`: the
+        arbitration ran before this lock, so a concurrent ``/strata/ensure`` (or
+        a catalog rewrite) can have put the engine back on the GPU in between.
+        This step only refuses — stopping here would take the Strata lifecycle
+        lock while holding this one, the deadlock the arbitration documents — and
+        an engine that reappeared this way is either ours (retry swaps it) or
+        foreign (a human has to free it).
+
+        It also runs for callers that bypass the arbitration entirely, the
+        watchdog being the one that matters: a background recovery must not load
+        llama next to a serving engine either.
+        """
+        verdict = await self._probe_strata_engine(model_name)
+        if verdict == STRATA_ABSENT:
+            return
+        raise _strata_engine_refusal(model_name, verdict)
+
     # ------------------------------------------------------------- orchestrator
     async def switch_model(
         self,
@@ -1958,8 +2252,17 @@ class Caretaker:
         /ensure confirmed a model while llama-server still served the previous
         one). An entry this engine does not own refuses BEFORE any lifecycle
         action: :class:`UnsupportedModelEngineError` for another engine's entry
-        and :class:`LlamaLaunchConfigError` for a non-flat llama entry.
+        and :class:`LlamaLaunchConfigError` for a non-flat llama entry. An entry
+        this engine *does* own still cannot load while another engine holds the
+        GPU: an engine this process started is stopped first, and one it did not
+        (or cannot prove it did) refuses with :class:`StrataEngineConflictError`
+        instead of failing deeper inside llama.cpp (caretaker#54).
         """
+        # Engine exclusivity runs BEFORE the lifecycle lock, deliberately: the
+        # Strata surface serializes its own ensure on a surface lock and then
+        # calls ``manager.unload()``, which takes this one. Stopping it while
+        # holding this lock would close that cycle into a deadlock.
+        await self._arbitrate_strata_engine(model_name)
         async with self._lifecycle_lock:
             # Config hot-reload first: this switch must resolve aliases and
             # validate against the freshest models.local.settings.yaml, not a
@@ -1997,6 +2300,13 @@ class Caretaker:
         refusal = self._launch_refusal(model_name)
         if refusal is not None:
             raise refusal
+        # Engine exclusivity, re-checked under the lock (caretaker#54): the swap
+        # in ``switch_model`` ran before this lock, so a concurrent
+        # ``/strata/ensure`` can have put the other engine back on the GPU since
+        # — and internal callers (the watchdog) reach this method without the
+        # arbitration at all. Refuse rather than load two engines onto one
+        # device; never report a no-op success over a foreign engine either.
+        await self._refuse_strata_overlap(model_name)
 
         desired_vision = self._resolve_runtime_vision_flag(model_name, enable_vision)
         drifted = self._config_drifted(model_name, enable_vision=desired_vision, context_hint=context_hint)
@@ -2721,6 +3031,23 @@ class Caretaker:
                     self._watchdog_backoff * 2, self._watchdog_max_backoff
                 )
                 raise
+            except StrataEngineConflictError as exc:
+                # The other engine holds the GPU (caretaker#54). Back off like a
+                # failed load instead of raising: the refusal is a host-state
+                # answer, not a crash, and the tick must not turn a busy GPU into
+                # a traceback per interval. The retry target is kept, so the next
+                # tick (after a swap or after the engine is freed) recovers.
+                logger.warning(
+                    "Watchdog: cannot restart '%s' while the Strata engine holds the "
+                    "GPU (%s) — %s",
+                    model,
+                    exc.code,
+                    exc.action,
+                )
+                self._watchdog_backoff = min(
+                    self._watchdog_backoff * 2, self._watchdog_max_backoff
+                )
+                return False
             self._watchdog_backoff = self._watchdog_initial_backoff
             self._watchdog_retry_model = None
             return True
