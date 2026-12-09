@@ -4,6 +4,8 @@ the next request)."""
 
 import asyncio
 import contextlib
+import json
+import logging
 import socket
 import time
 
@@ -15,6 +17,7 @@ from caretaker import comfy as comfy_mod
 @pytest.fixture(autouse=True)
 def _fresh_state():
     comfy_mod._last_activity_monotonic = None
+    comfy_mod._idle_holds = 0
     comfy_mod._proxy_server = None
     comfy_mod._enabled = False
     comfy_mod._slot_semaphore = None
@@ -240,11 +243,11 @@ async def test_unbindable_port_degrades_instead_of_boot_failure(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_silent_connection_times_out_and_releases(monkeypatch, allow_test_listener):
-    """An abandoned connection (no bytes, no FIN) must not pin the idle
-    release forever — the pipe closes after the silence budget."""
+    """An abandoned connection (no bytes, no FIN) must not pin its connection
+    slot forever — the pipe closes after the silence budget."""
     _env(monkeypatch)
     monkeypatch.setenv("CARETAKER_COMFY_CONN_IDLE_TIMEOUT", "1")
-    comfy_mod._active_connections = 1
+
     async def black_hole(reader, writer):
         await asyncio.sleep(60)  # holds the connection open, never sends
 
@@ -265,29 +268,6 @@ async def test_silent_connection_times_out_and_releases(monkeypatch, allow_test_
     client_writer.close()
     server.close()
     upstream_writer.close()
-    comfy_mod._active_connections = 0
-
-
-@pytest.mark.asyncio
-async def test_open_connection_blocks_idle_stop(monkeypatch):
-    """A client holding an open proxied session (web UI / websocket) counts as
-    activity — the backend must not be stopped underneath it."""
-    _env(monkeypatch, CARETAKER_COMFY_IDLE_SECONDS="5")
-    async def snap():
-        return {"queue_running": [], "queue_pending": []}  # queue empty
-
-    monkeypatch.setattr(comfy_mod, "_queue_snapshot", snap)
-    stops = []
-
-    async def ok_stop():
-        stops.append(1)
-        return True
-
-    monkeypatch.setattr(comfy_mod, "stop_comfy", ok_stop)
-    comfy_mod._last_activity_monotonic = time.monotonic() - 999
-    comfy_mod._active_connections = 1  # a client is connected
-    assert await comfy_mod._idle_watcher_tick() == "busy"
-    assert stops == []
 
 
 def test_malformed_env_falls_back_to_defaults(monkeypatch):
@@ -1619,7 +1599,7 @@ async def test_evict_prewake_release_failure_reports_and_never_starts(monkeypatc
     monkeypatch.setattr(comfy_mod, "start_comfy", fake_start)
 
     writer = _FakeWriter()
-    await comfy_mod._handle_client_inner(_EofReader(), writer)
+    assert await comfy_mod._prepare_upstream(_EofReader(), writer) is None
 
     body = writer.body()
     assert b"503 Service Unavailable" in body
@@ -1666,7 +1646,7 @@ async def test_wait_policy_never_releases_strata(monkeypatch):
     monkeypatch.setattr(comfy_mod, "start_comfy", fake_start)
 
     writer = _FakeWriter()
-    await comfy_mod._handle_client_inner(_EofReader(), writer)
+    assert await comfy_mod._prepare_upstream(_EofReader(), writer) is None
 
     assert b"503 Service Unavailable" in writer.body()
     assert events == ["comfy_start"]  # the historical start-then-gate order
@@ -1946,3 +1926,778 @@ async def test_evict_concurrent_wake_rechecks_readiness_inside_the_gate(
     assert releases == [1]  # B did not release another engine on stale knowledge
     assert state["nudged"] is True  # B reclaimed comfy's cache instead
     assert comfy_mod._evict_count == 1
+
+
+# --- the idle clock counts work, not traffic (operator finding, 2026-12-09) ---
+#
+# With the wake proxy enabled, every proxied connection used to reset the idle
+# clock — including a client that only polls ``GET /queue`` — so Comfy was never
+# stopped while ``comfy-mcp`` polled the public port. The documented contract
+# (module docstring, mechanism 1) says the queue snapshot is the authority and
+# only work resets the timer. These pins use the operator's real shape: a fake
+# upstream whose ``/queue`` always reports empty, a client polling the public
+# port, and the watcher's own clock.
+#
+# This inverts the earlier pin ``test_open_connection_blocks_idle_stop`` ("a
+# client is connected -> busy"), which is exactly the behaviour that kept Comfy
+# alive forever. An open connection is now covered by two narrower things: a
+# running job in the queue, and the one-tick deferral for a request that is
+# still inside the wake pipeline.
+
+
+async def _fake_comfy_upstream(allow_test_listener, state=None):
+    """A real HTTP upstream standing in for Comfy.
+
+    ``state`` is read on every request, so a pin can move a job into
+    ``queue_running`` between two ticks exactly as Comfy would. Polls and
+    submissions both answer 200, so a proxied client can really poll and really
+    submit. Returns ``(server, port, handler)`` — ``handler`` lets a pin bring
+    the backend "back" on the same port, like the real start command does.
+    """
+    state = {"running": [], "pending": []} if state is None else state
+
+    async def handle(reader, writer):
+        try:
+            while True:
+                head = await reader.readuntil(b"\r\n\r\n")
+                parts = head.split(b"\r\n", 1)[0].decode("latin-1").split()
+                path = parts[1].split("?", 1)[0] if len(parts) > 1 else "/"
+                # Consume the declared body first: an upstream that answers a
+                # half-sent request would make a slow upload untestable.
+                body_len = 0
+                for line in head.decode("latin-1").split("\r\n")[1:]:
+                    name, _sep, value = line.partition(":")
+                    if name.strip().lower() == "content-length":
+                        body_len = int(value.strip() or 0)
+                if body_len:
+                    await reader.readexactly(body_len)
+                elif "chunked" in head.decode("latin-1").lower():
+                    while True:  # consume the chunked body, terminator included
+                        size_line = await reader.readuntil(b"\r\n")
+                        size = int(size_line.split(b";", 1)[0].strip() or b"0", 16)
+                        if size == 0:
+                            await reader.readuntil(b"\r\n")  # trailer terminator
+                            break
+                        await reader.readexactly(size + 2)
+                if path.startswith("/queue"):
+                    body = json.dumps(
+                        {"queue_running": state["running"], "queue_pending": state["pending"]}
+                    )
+                else:
+                    body = json.dumps({"prompt_id": "p1", "number": 1})
+                payload = body.encode()
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                    + str(len(payload)).encode()
+                    + b"\r\n\r\n"
+                    + payload
+                )
+                await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError, OSError):
+            pass
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    allow_test_listener(server)
+    return server, server.sockets[0].getsockname()[1], handle
+
+
+def _point_comfy_at(monkeypatch, port):
+    """Both the probe URL and the forward target are the fake upstream."""
+    url = f"http://127.0.0.1:{port}"
+    monkeypatch.setenv("CARETAKER_COMFY_URL", url)
+    monkeypatch.setenv("CARETAKER_COMFY_INTERNAL_URL", url)
+
+
+async def _read_response(reader):
+    head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=10)
+    text = head.decode("latin-1")
+    length = 0
+    for line in text.split("\r\n"):
+        if line.lower().startswith("content-length:"):
+            length = int(line.split(":", 1)[1])
+    body = await asyncio.wait_for(reader.readexactly(length), timeout=10) if length else b""
+    return int(text.split()[1]), body
+
+
+async def _poll_queue(port, *, path="/queue"):
+    """One read-only poll through the public (proxied) port."""
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        writer.write(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".encode())
+        await writer.drain()
+        return await _read_response(reader)
+    finally:
+        writer.close()
+
+
+async def _submit_prompt(port, *, path="/prompt"):
+    """One job submission through the public (proxied) port."""
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    body = b'{"prompt": {}}'
+    try:
+        writer.write(
+            f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+            f"Content-Length: {len(body)}\r\n\r\n".encode()
+            + body
+        )
+        await writer.drain()
+        return await _read_response(reader)
+    finally:
+        writer.close()
+
+
+async def _wait_until(predicate, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("condition not reached in time")
+
+
+class _StopRecorder:
+    """Stand-in for the shell seam that runs the configured start/stop commands
+    (the unit-test I/O sandbox forbids spawning one)."""
+
+    def __init__(self):
+        self.calls = []
+        self.on_start = None
+
+    async def __call__(self, command, *, label):
+        self.calls.append((label, command))
+        if label == "start" and self.on_start is not None:
+            await self.on_start()
+        return True
+
+    def labels(self):
+        return [label for label, _command in self.calls]
+
+
+@pytest.mark.asyncio
+async def test_polling_client_never_resets_the_idle_clock(
+    monkeypatch, caplog, proxy_listener, allow_test_listener
+):
+    """Red→green for the operator's aikvm3 measurement.
+
+    ``/queue`` is always empty and a client polls the public port. Poll traffic
+    must not move the clock, and a poll connection that is still open must not
+    keep the watcher from firing — so the configured stop command runs exactly
+    once, at the window.
+    """
+    _env(monkeypatch, CARETAKER_COMFY_IDLE_SECONDS="5")
+    upstream, up_port, _handle = await _fake_comfy_upstream(allow_test_listener)
+    _point_comfy_at(monkeypatch, up_port)
+    shell = _StopRecorder()
+    monkeypatch.setattr(comfy_mod, "_shell", shell)
+    port = await proxy_listener()
+
+    # Five poll round-trips, each its own short connection.
+    comfy_mod._last_activity_monotonic = time.monotonic()
+    clock_before = comfy_mod._last_activity_monotonic
+    for _ in range(5):
+        status, body = await _poll_queue(port)
+        assert status == 200
+        assert json.loads(body)["queue_running"] == []
+    assert comfy_mod._last_activity_monotonic == clock_before, "a poll reset the idle clock"
+    assert shell.calls == []
+
+    # A client that keeps its poll connection open is not activity either: with
+    # the budget expired the stop fires — once.
+    held_reader, held_writer = await asyncio.open_connection("127.0.0.1", port)
+    held_writer.write(b"GET /queue HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+    await held_writer.drain()
+    assert (await _read_response(held_reader))[0] == 200
+    caplog.set_level(logging.INFO, logger="caretaker.comfy")
+    comfy_mod._last_activity_monotonic = time.monotonic() - 6  # past the 5 s budget
+    assert await comfy_mod._idle_watcher_tick() == "stopped"
+    assert shell.calls == [("stop", "echo stop")]  # exactly one stop, one command
+    # The operator can see why it went down — one decision line per stop.
+    assert caplog.text.count("Comfy stopped after") == 1
+    assert "Comfy stopped after 6 s idle" in caplog.text
+
+    held_writer.close()
+    upstream.close()
+
+
+@pytest.mark.asyncio
+async def test_job_submission_resets_the_clock_and_never_stops_a_running_job(
+    monkeypatch, proxy_listener, allow_test_listener
+):
+    """Work resets the timer: a recognised submission, and the job it queued.
+
+    The queue snapshot stays the authority — a run in ``queue_running`` is never
+    stopped, whatever the clock says.
+    """
+    _env(monkeypatch, CARETAKER_COMFY_IDLE_SECONDS="5")
+    state = {"running": [], "pending": []}
+    upstream, up_port, _handle = await _fake_comfy_upstream(allow_test_listener, state)
+    _point_comfy_at(monkeypatch, up_port)
+    shell = _StopRecorder()
+    monkeypatch.setattr(comfy_mod, "_shell", shell)
+    port = await proxy_listener()
+
+    stale = time.monotonic() - 999
+    # POST /prompt is a submission: it resets the clock ...
+    comfy_mod._last_activity_monotonic = stale
+    assert (await _submit_prompt(port))[0] == 200
+    assert comfy_mod._last_activity_monotonic > stale
+    assert time.monotonic() - comfy_mod._last_activity_monotonic < 5
+
+    # ... so is the prefixed /api/prompt surface ...
+    comfy_mod._last_activity_monotonic = stale
+    assert (await _submit_prompt(port, path="/api/prompt"))[0] == 200
+    assert comfy_mod._last_activity_monotonic > stale
+
+    # ... and the job it queued is what keeps the backend alive: an expired
+    # clock must never stop a run in progress.
+    state["running"] = [["p1", 1, 0, {}, {}, []]]
+    expired = time.monotonic() - 999
+    comfy_mod._last_activity_monotonic = expired
+    assert await comfy_mod._idle_watcher_tick() == "busy"
+    assert shell.calls == []  # never stopped mid-job
+    assert comfy_mod._last_activity_monotonic > expired
+    upstream.close()
+
+
+@pytest.mark.asyncio
+async def test_a_request_inside_the_wake_pipeline_defers_the_stop(
+    monkeypatch, proxy_listener, allow_test_listener
+):
+    """A client whose request the proxy has accepted but not yet forwarded must
+    not have Comfy stopped underneath it.
+
+    This is the narrow replacement for "an open connection is activity": the
+    tick defers while a request waits in the pipeline (probe, slot, gate,
+    upstream connect) — and, unlike work, a deferral does not move the clock.
+    """
+    _env(
+        monkeypatch,
+        CARETAKER_COMFY_IDLE_SECONDS="5",
+        CARETAKER_COMFY_MAX_CONCURRENT="1",
+        CARETAKER_COMFY_SLOT_WAIT_TIMEOUT="2",
+    )
+    upstream, up_port, _handle = await _fake_comfy_upstream(allow_test_listener)
+    _point_comfy_at(monkeypatch, up_port)
+    shell = _StopRecorder()
+    monkeypatch.setattr(comfy_mod, "_shell", shell)
+    port = await proxy_listener()
+
+    # The first client takes the single slot and keeps it (it is being served).
+    holder_reader, holder_writer = await asyncio.open_connection("127.0.0.1", port)
+    holder_writer.write(b"GET /queue HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+    await holder_writer.drain()
+    assert (await _read_response(holder_reader))[0] == 200
+    assert comfy_mod._slot_active == 1
+
+    # The second client is accepted and waits for the slot: its request has not
+    # reached Comfy yet, so the idle release must not cut it off.
+    waiter_reader, waiter_writer = await asyncio.open_connection("127.0.0.1", port)
+    waiter_writer.write(b"GET /queue HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+    await waiter_writer.drain()
+    await _wait_until(lambda: comfy_mod._slot_waiting == 1)
+    await _wait_until(lambda: comfy_mod._idle_holds == 1)
+
+    clock = time.monotonic() - 999
+    comfy_mod._last_activity_monotonic = clock
+    assert await comfy_mod._idle_watcher_tick() == "deferred"
+    assert comfy_mod._last_activity_monotonic == clock, "a deferral moved the idle clock"
+    assert shell.calls == []
+
+    # The waiter's slot budget runs out; it is answered and the pipeline drains.
+    assert (await _read_response(waiter_reader))[0] == 503
+    await _wait_until(lambda: comfy_mod._idle_holds == 0)
+    waiter_writer.close()
+    holder_writer.close()
+    upstream.close()
+
+
+@pytest.mark.asyncio
+async def test_idle_stop_is_followed_by_a_wake_on_the_next_connection(
+    monkeypatch, proxy_listener, allow_test_listener
+):
+    """The wake path survives the new clock: an idle-stopped Comfy is started
+    again by the next client connection, immediately after the stop."""
+    _env(monkeypatch, CARETAKER_COMFY_IDLE_SECONDS="5")
+    state = {"running": [], "pending": [], "up": True}
+    upstream, up_port, _handle = await _fake_comfy_upstream(allow_test_listener, state)
+    _point_comfy_at(monkeypatch, up_port)
+    shell = _StopRecorder()
+    monkeypatch.setattr(comfy_mod, "_shell", shell)
+
+    # "Down" is the fake's own readiness flag, not a closed port: a probe of a
+    # closed listener is real I/O the unit sandbox rejects, and the wake path is
+    # what this pin is about.
+    probe = comfy_mod._queue_snapshot
+
+    async def snapshot(timeout_s=5.0):
+        if not state["up"]:
+            return None
+        return await probe(timeout_s=timeout_s)
+
+    monkeypatch.setattr(comfy_mod, "_queue_snapshot", snapshot)
+    port = await proxy_listener()
+
+    # The watcher stops an idle Comfy (the stop command is configured).
+    comfy_mod._last_activity_monotonic = time.monotonic() - 6
+    assert await comfy_mod._idle_watcher_tick() == "stopped"
+    assert shell.calls == [("stop", "echo stop")]
+
+    # The stop command "ran": Comfy is down until the start command runs.
+    state["up"] = False
+
+    async def restart_upstream():
+        state["up"] = True
+
+    shell.on_start = restart_upstream
+
+    status, body = await _poll_queue(port)
+    assert status == 200  # the client was served after the wake
+    assert json.loads(body)["queue_running"] == []
+    assert shell.calls == [("stop", "echo stop"), ("start", "echo start")]
+    upstream.close()
+
+
+@pytest.mark.asyncio
+async def test_zero_budget_still_disables_the_stop_under_polling_traffic(
+    monkeypatch, proxy_listener, allow_test_listener
+):
+    """``IDLE_SECONDS=0`` stays the documented "never stop" switch, whatever
+    traffic the public port carries."""
+    _env(monkeypatch, CARETAKER_COMFY_IDLE_SECONDS="0")
+    upstream, up_port, _handle = await _fake_comfy_upstream(allow_test_listener)
+    _point_comfy_at(monkeypatch, up_port)
+    shell = _StopRecorder()
+    monkeypatch.setattr(comfy_mod, "_shell", shell)
+    port = await proxy_listener()
+
+    comfy_mod._last_activity_monotonic = time.monotonic() - 999
+    assert (await _poll_queue(port))[0] == 200
+    assert await comfy_mod._idle_watcher_tick() == "off"
+    assert shell.calls == []
+    upstream.close()
+
+
+async def _keepalive_request(reader, writer, method, path, body=b""):
+    """One request/response exchange on an existing connection."""
+    head = f"{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+    if body:
+        head += f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n"
+    writer.write(head.encode() + b"\r\n" + body)
+    await writer.drain()
+    status, payload = await _read_response(reader)
+    return status, payload
+
+
+@pytest.mark.asyncio
+async def test_get_then_post_on_one_keepalive_connection_still_marks_work(
+    monkeypatch, proxy_listener, allow_test_listener
+):
+    """Review finding 1: a keep-alive client polls and then submits.
+
+    ``comfy-mcp`` (httpx) reuses the connection: a ``GET /queue`` must not
+    disable classification for the ``POST /prompt`` that follows on the same
+    socket, or the submission would not reset the clock and the very gap this
+    marker exists for would reopen.
+    """
+    _env(monkeypatch, CARETAKER_COMFY_IDLE_SECONDS="5")
+    upstream, up_port, _handle = await _fake_comfy_upstream(allow_test_listener)
+    _point_comfy_at(monkeypatch, up_port)
+    shell = _StopRecorder()
+    monkeypatch.setattr(comfy_mod, "_shell", shell)
+    port = await proxy_listener()
+
+    comfy_mod._last_activity_monotonic = time.monotonic() - 999
+    stale = comfy_mod._last_activity_monotonic
+
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        # The poll on this socket is traffic and must not move the clock.
+        assert (await _keepalive_request(reader, writer, "GET", "/queue"))[0] == 200
+        assert comfy_mod._last_activity_monotonic == stale, "a keep-alive poll moved the clock"
+
+        # The submission on the SAME socket is work and must move it.
+        status, body = await _keepalive_request(
+            reader, writer, "POST", "/prompt", b'{"prompt": {}}'
+        )
+        assert status == 200
+        assert json.loads(body)["prompt_id"] == "p1"
+        assert comfy_mod._last_activity_monotonic > stale, "a keep-alive submission was missed"
+        assert time.monotonic() - comfy_mod._last_activity_monotonic < 5
+    finally:
+        writer.close()
+    upstream.close()
+
+
+@pytest.mark.asyncio
+async def test_handoff_to_the_pump_keeps_deferring_until_the_request_is_read(
+    monkeypatch, proxy_listener, allow_test_listener
+):
+    """Review finding 2: the guard must survive the handoff to the pump.
+
+    A client whose request has not been read yet (its bytes may already be
+    buffered, or not sent at all) is exactly the gap between
+    ``_prepare_upstream`` returning and the pump's first classification. A stop
+    there would kill a submission Comfy never saw, so the tick defers — and the
+    deferral still does not move the clock.
+    """
+    _env(monkeypatch, CARETAKER_COMFY_IDLE_SECONDS="5")
+    upstream, up_port, _handle = await _fake_comfy_upstream(allow_test_listener)
+    _point_comfy_at(monkeypatch, up_port)
+    shell = _StopRecorder()
+    monkeypatch.setattr(comfy_mod, "_shell", shell)
+    port = await proxy_listener()
+
+    comfy_mod._last_activity_monotonic = time.monotonic() - 999
+    stale = comfy_mod._last_activity_monotonic
+
+    # Connected, upstream piped, and nothing classified yet.
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        await _wait_until(lambda: comfy_mod._slot_active == 1)
+        assert comfy_mod._idle_holds == 1
+        assert await comfy_mod._idle_watcher_tick() == "deferred"
+        assert comfy_mod._last_activity_monotonic == stale
+        assert shell.calls == []
+
+        # The submission (on this socket) arrives, is classified, resets the
+        # clock and drops the guard.
+        assert (await _keepalive_request(reader, writer, "POST", "/prompt", b"{}"))[0] == 200
+        assert comfy_mod._last_activity_monotonic > stale
+        await _wait_until(lambda: comfy_mod._idle_holds == 0)
+    finally:
+        writer.close()
+    upstream.close()
+
+
+def test_work_sniffer_tracks_the_whole_request_and_its_boundaries():
+    """The framer's contract, including what it deliberately does not handle.
+
+    Body bytes are never parsed, a submission counts when its body is complete,
+    a poll never arms the deferral, and the two kinds of framing it cannot
+    follow (a chunked body, a ``/ws`` upgrade) end classification instead of
+    guessing — best effort at the head, and the queue snapshot stays the
+    authority.
+    """
+    marks = []
+    sniff = comfy_mod._WorkSniffer(lambda: marks.append(1))
+
+    # A poll is classified at once and never holds the release.
+    sniff.feed(b"GET /queue HTTP/1.1\r\nHost: x\r\n\r\n")
+    assert sniff.decided is True
+    assert sniff.pending_body is False
+    assert marks == []
+
+    # A submission counts when its BODY is complete, not when its head lands.
+    sniff.feed(b"POST /prompt HTTP/1.1\r\nContent-Length: 10\r\n\r\n12345")
+    assert sniff.pending_body is True
+    assert marks == []
+    sniff.feed(b"67890")
+    assert sniff.pending_body is False
+    assert marks == [1]
+
+    # A head that arrives in fragments is a message in progress: the release
+    # must not be able to land inside it, even between two requests.
+    sniff.feed(b"POST /pro")
+    assert sniff.in_message is True  # partial head buffered
+    sniff.feed(b"mpt HTTP/1.1\r\nContent-Le")
+    assert sniff.in_message is True
+    sniff.feed(b"ngth: 2\r\n\r\n{}")
+    assert sniff.in_message is False  # complete request: between requests again
+    assert marks == [1, 1]
+
+    # A body that looks exactly like a submission is still a body: never parsed.
+    marks.clear()
+    body = b"POST /prompt HTTP/1.1\r\n\r\n"
+    sniff.feed(
+        b"POST /interrupt HTTP/1.1\r\nContent-Length: "
+        + str(len(body)).encode()
+        + b"\r\n\r\n"
+        + body
+    )
+    assert marks == []  # /interrupt is not work, and its body was skipped
+
+    # Two requests in one chunk (pipelining / keep-alive) are both classified.
+    marks.clear()
+    sniff.feed(b"GET /queue HTTP/1.1\r\n\r\nPOST /api/prompt HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}")
+    assert marks == [1]
+
+    # A chunked body is followed through its terminator: the request is in
+    # progress (so the release is held) until the last chunk, and only then is
+    # it work — a streamed submission is not marked at its head either.
+    marks.clear()
+    sniff = comfy_mod._WorkSniffer(lambda: marks.append(1))
+    sniff.feed(b"POST /prompt HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")
+    assert sniff.decided is True
+    assert sniff.in_message is True and sniff.pending_body is True
+    assert marks == []  # nothing received yet but the head
+    sniff.feed(b"a\r\n")
+    assert sniff.in_message is True and marks == []
+    sniff.feed(b"0" * 10)  # chunk data, split so the framing arrives later
+    assert sniff.in_message is True and marks == []
+    sniff.feed(b"\r\nb\r\n")
+    assert sniff.in_message is True and marks == []  # second chunk still open
+    sniff.feed(b"12345678901\r\n0\r\n\r\n")
+    assert sniff.in_message is False
+    assert sniff.pending_body is False
+    assert marks == [1]  # the terminating chunk completed the submission
+
+    # Round-5 review: the chunk-size CRLF itself can be split by TCP. Searching
+    # only the new bytes spliced the saved prefix onto the chunk content and
+    # "failed" a perfectly valid size line, marking work early and dropping the
+    # hold mid-stream.
+    marks.clear()
+    sniff = comfy_mod._WorkSniffer(lambda: marks.append(1))
+    sniff.feed(b"POST /prompt HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n")
+    sniff.feed(b"2\r")  # half of the size line's CRLF
+    assert sniff.in_message is True and marks == []
+    sniff.feed(b"\n{}")  # the rest of the CRLF, then the chunk data
+    assert sniff.in_message is True and marks == []
+    sniff.feed(b"\r\n0")  # chunk closed, last-chunk size
+    assert sniff.in_message is True and marks == []
+    sniff.feed(b"\r\n\r\n")  # terminator: only now is it work
+    assert sniff.in_message is False
+    assert marks == [1]
+
+    # A transfer coding other than chunked is framing the framer cannot follow:
+    # marked best effort at the head, then classification stops (never a hold it
+    # cannot justify).
+    marks.clear()
+    sniff = comfy_mod._WorkSniffer(lambda: marks.append(1))
+    sniff.feed(b"POST /prompt HTTP/1.1\r\nTransfer-Encoding: gzip\r\n\r\n")
+    assert marks == [1]
+    assert sniff.decided is True
+    assert sniff.in_message is False
+
+    # A /ws upgrade ends the HTTP message stream: no more heads, no hold.
+    marks.clear()
+    sniff = comfy_mod._WorkSniffer(lambda: marks.append(1))
+    sniff.feed(b"GET /ws?sid=1 HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
+    assert marks == []
+    assert sniff.decided is True
+    assert sniff.pending_body is False
+
+
+@pytest.mark.asyncio
+async def test_slow_submission_body_is_never_cut_off(
+    monkeypatch, proxy_listener, allow_test_listener
+):
+    """Review finding (round 2): a body that outlives the idle budget.
+
+    With a one-second budget, a ``POST /prompt`` whose body streams in for
+    longer than that must never be cut off by the idle release — the request is
+    work, and it counts when it is *fully received*. Once the upload completes
+    and the queue stays empty, the window is measured from the completed
+    submission, so the stop fires afterwards.
+    """
+    _env(monkeypatch, CARETAKER_COMFY_IDLE_SECONDS="1")
+    upstream, up_port, _handle = await _fake_comfy_upstream(allow_test_listener)
+    _point_comfy_at(monkeypatch, up_port)
+    shell = _StopRecorder()
+    monkeypatch.setattr(comfy_mod, "_shell", shell)
+    port = await proxy_listener()
+
+    # A plain poll on its own connection neither defers nor resets the clock.
+    comfy_mod._last_activity_monotonic = time.monotonic()
+    clock_before = comfy_mod._last_activity_monotonic
+    assert (await _poll_queue(port))[0] == 200
+    assert comfy_mod._idle_holds == 0, "a poll held the idle release"
+    assert comfy_mod._last_activity_monotonic == clock_before
+
+    # A submission whose body takes longer than the budget to arrive.
+    payload = b'{"prompt": {"1": {"class_type": "KSampler"}}}'
+    head = (
+        b"POST /prompt HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+        b"Content-Length: " + str(len(payload)).encode() + b"\r\n\r\n"
+    )
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        writer.write(head + payload[:8])
+        await writer.drain()
+        await _wait_until(lambda: comfy_mod._idle_holds == 1)
+
+        # The clock is already past its budget while the body is still arriving.
+        comfy_mod._last_activity_monotonic = time.monotonic() - 2
+        for chunk in (payload[8:16], payload[16:24]):
+            assert await comfy_mod._idle_watcher_tick() == "deferred"
+            assert shell.calls == []  # the upload is not cut off
+            await asyncio.sleep(0.5)  # three chunks > the 1 s budget
+            writer.write(chunk)
+            await writer.drain()
+            assert await comfy_mod._idle_watcher_tick() == "deferred"  # still incomplete
+
+        # The last chunk completes the submission: the deferral ends with it.
+        await asyncio.sleep(0.5)
+        writer.write(payload[24:])
+        await writer.drain()
+        assert (await _read_response(reader))[0] == 200  # the upstream saw it all
+        await _wait_until(lambda: comfy_mod._idle_holds == 0)
+        assert shell.calls == []
+
+        # Completed submission + empty queue: the budget runs from completion.
+        assert await comfy_mod._idle_watcher_tick() == "idle"  # just submitted
+        await asyncio.sleep(1.1)
+        assert await comfy_mod._idle_watcher_tick() == "stopped"
+        assert shell.calls == [("stop", "echo stop")]
+    finally:
+        writer.close()
+    upstream.close()
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_upload_holds_only_until_the_silence_budget(
+    monkeypatch, proxy_listener, allow_test_listener
+):
+    """A body that never completes (stalled client, or a Content-Length that
+    lies) defers the release, but only until the connection-silence budget
+    closes the pipe — bounded, never an unbounded pin."""
+    _env(monkeypatch, CARETAKER_COMFY_IDLE_SECONDS="1")
+    monkeypatch.setenv("CARETAKER_COMFY_CONN_IDLE_TIMEOUT", "1")
+    upstream, up_port, _handle = await _fake_comfy_upstream(allow_test_listener)
+    _point_comfy_at(monkeypatch, up_port)
+    shell = _StopRecorder()
+    monkeypatch.setattr(comfy_mod, "_shell", shell)
+    port = await proxy_listener()
+
+    _reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        # Claims 40 bytes, sends 2, then goes quiet mid-upload.
+        writer.write(
+            b"POST /prompt HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 40\r\n\r\n{}"
+        )
+        await writer.drain()
+        await _wait_until(lambda: comfy_mod._idle_holds == 1)
+
+        comfy_mod._last_activity_monotonic = time.monotonic() - 2
+        assert await comfy_mod._idle_watcher_tick() == "deferred"
+        assert shell.calls == []
+
+        # The silence budget closes the pipe and releases the hold.
+        await _wait_until(lambda: comfy_mod._idle_holds == 0, timeout=5)
+        assert await comfy_mod._idle_watcher_tick() == "stopped"
+        assert shell.calls == [("stop", "echo stop")]
+    finally:
+        writer.close()
+    upstream.close()
+
+
+@pytest.mark.asyncio
+async def test_fragmented_submission_header_is_never_cut_off(
+    monkeypatch, proxy_listener, allow_test_listener
+):
+    """Review finding (round 3): a head that arrives in several chunks.
+
+    On a keep-alive socket that has already served a ``GET /queue``, a
+    ``POST /prompt`` head that is still being assembled is a request in
+    progress: the idle release must not land inside it.
+    """
+    _env(monkeypatch, CARETAKER_COMFY_IDLE_SECONDS="1")
+    upstream, up_port, _handle = await _fake_comfy_upstream(allow_test_listener)
+    _point_comfy_at(monkeypatch, up_port)
+    shell = _StopRecorder()
+    monkeypatch.setattr(comfy_mod, "_shell", shell)
+    port = await proxy_listener()
+
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        # The socket is warm from a completed poll: the framer is between
+        # requests, so nothing delays a stop yet.
+        assert (await _keepalive_request(reader, writer, "GET", "/queue"))[0] == 200
+        await _wait_until(lambda: comfy_mod._idle_holds == 0)
+
+        # Now a submission whose HEAD arrives in pieces, clock already expired.
+        comfy_mod._last_activity_monotonic = time.monotonic() - 2
+        body = b'{"prompt": {}}'
+        for fragment in (
+            b"POST /pro",
+            b"mpt HTTP/1.1\r\nHost: 127.0.0.1\r\n",
+            b"Content-Type: application/json\r\n",
+        ):
+            writer.write(fragment)
+            await writer.drain()
+            await _wait_until(lambda: comfy_mod._idle_holds == 1)
+            assert await comfy_mod._idle_watcher_tick() == "deferred"
+            assert shell.calls == []  # the half-sent head is not cut off
+
+        writer.write(b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+        await writer.drain()
+        status, payload = await _read_response(reader)
+        assert status == 200
+        assert json.loads(payload)["prompt_id"] == "p1"
+        await _wait_until(lambda: comfy_mod._idle_holds == 0)
+
+        # Complete request + empty queue: the budget runs from the submission.
+        await asyncio.sleep(1.1)
+        assert await comfy_mod._idle_watcher_tick() == "stopped"
+        assert shell.calls == [("stop", "echo stop")]
+    finally:
+        writer.close()
+    upstream.close()
+
+
+def _chunk(data):
+    """One HTTP/1.1 chunked-body chunk."""
+    return f"{len(data):x}\r\n".encode() + data + b"\r\n"
+
+
+@pytest.mark.asyncio
+async def test_slow_chunked_submission_is_never_cut_off(
+    monkeypatch, proxy_listener, allow_test_listener
+):
+    """Review finding (round 4): a streamed (chunked) submission.
+
+    httpx sends ``Transfer-Encoding: chunked`` for a streamed body, so this is
+    not a theoretical client shape. The chunked framing is followed through its
+    terminating chunk: the release is held for the whole stream and the
+    submission counts as work when — and only when — it is complete.
+    """
+    _env(monkeypatch, CARETAKER_COMFY_IDLE_SECONDS="1")
+    upstream, up_port, _handle = await _fake_comfy_upstream(allow_test_listener)
+    _point_comfy_at(monkeypatch, up_port)
+    shell = _StopRecorder()
+    monkeypatch.setattr(comfy_mod, "_shell", shell)
+    port = await proxy_listener()
+
+    parts = [b'{"prompt"', b': {"1"', b': {}}}']
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        writer.write(
+            b"POST /prompt HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            b"Content-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n"
+            + _chunk(parts[0])
+        )
+        await writer.drain()
+        await _wait_until(lambda: comfy_mod._idle_holds == 1)
+
+        comfy_mod._last_activity_monotonic = time.monotonic() - 2  # budget spent
+        for part in parts[1:]:
+            assert await comfy_mod._idle_watcher_tick() == "deferred"
+            assert shell.calls == []  # the chunked upload is not cut off
+            await asyncio.sleep(0.6)  # two chunks > the 1 s budget
+            # The size line's CRLF straddles two writes on purpose: TCP may
+            # split it, and the framer has to survive that.
+            size_line = f"{len(part):x}\r".encode()
+            writer.write(size_line)
+            await writer.drain()
+            await asyncio.sleep(0.02)
+            writer.write(b"\n" + part + b"\r\n")
+            await writer.drain()
+            assert await comfy_mod._idle_watcher_tick() == "deferred"
+
+        # The terminating chunk completes the request; only now is it work.
+        await asyncio.sleep(0.6)
+        writer.write(b"0\r\n\r\n")
+        await writer.drain()
+        status, payload = await _read_response(reader)
+        assert status == 200
+        assert json.loads(payload)["prompt_id"] == "p1"
+        await _wait_until(lambda: comfy_mod._idle_holds == 0)
+        assert shell.calls == []
+
+        await asyncio.sleep(1.1)
+        assert await comfy_mod._idle_watcher_tick() == "stopped"
+        assert shell.calls == [("stop", "echo stop")]
+    finally:
+        writer.close()
+    upstream.close()

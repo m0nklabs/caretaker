@@ -13,6 +13,19 @@ Two mechanisms live here:
    ``CARETAKER_COMFY_STOP_COMMAND`` (e.g. ``schtasks /End /tn ComfyUIServer``).
    Any queued/executing work resets the timer.
 
+   **Work, not traffic, resets the timer** (correction, 2026-12-09): the queue
+   snapshot is the authority, and the only other thing that counts as work is a
+   job submission the proxy recognises as it passes (``POST /prompt``, or the
+   prefixed ``POST /api/prompt``). A proxied connection is *not* activity — a
+   client polling ``GET /queue``, ``/system_stats`` or ``/object_info``, or
+   holding a ``/ws`` progress socket, used to reset the clock on every connect
+   and kept Comfy alive forever. A request the proxy has taken but not fully
+   received — the wake probe, a slot wait, the VRAM gate, the upstream connect,
+   a request still sitting unread on the socket, or a body that is still
+   uploading — defers the stop by one tick instead: it must not be cut off, but
+   it does not move the clock either. A submission only counts as work once its
+   body has fully arrived, and a job in ``queue_running`` is never stopped.
+
 2. **Wake proxy** — Comfy clients point at ``CARETAKER_COMFY_PROXY_PORT``
    (the public Comfy port); Comfy itself moves to the internal port. On an
    incoming connection the proxy runs ``CARETAKER_COMFY_START_COMMAND``
@@ -40,7 +53,7 @@ Config (env, mirrors the TTS/STT module idiom):
 - ``CARETAKER_COMFY_CONN_IDLE_TIMEOUT``  per-connection silence budget before
                                     the proxy closes it (default 300; 0 =
                                     never) — an abandoned client must not pin
-                                    the idle release forever
+                                    its connection slot forever
 - ``CARETAKER_COMFY_MAX_CONCURRENT``    proxied connection slots (default 1):
                                         clients wait for each other instead of
                                         piling onto the GPU
@@ -103,10 +116,13 @@ _watcher_task: asyncio.Task | None = None
 _proxy_server: asyncio.AbstractServer | None = None
 _start_lock = asyncio.Lock()
 _enabled = False
-# Open proxied connections count as activity: a client holding a session
-# (Comfy web UI, a long-lived websocket) must not have its backend stopped
-# underneath it just because the queue happens to be empty.
-_active_connections = 0
+# Open holds on the idle release (``_IdleHold``): a connection whose request has
+# been accepted but not fully received. The wake probe, a slot wait, the VRAM
+# gate and the upstream connect can hold a client's request for seconds, and a
+# request body can stream in for longer still, so the idle watcher must not stop
+# Comfy underneath either. This is a *deferral*, never activity — it does not
+# touch the idle clock (an open connection is not work; see ``_WorkSniffer``).
+_idle_holds = 0
 # Connection-slot serialization (API/MCP clients wait on each other) + the
 # VRAM gate state surfaced through astatus().
 _slot_semaphore: asyncio.Semaphore | None = None
@@ -274,9 +290,268 @@ def _reset_idle_clock() -> None:
 
 
 def mark_used() -> None:
-    """External activity marker (a proxied connection counts as use)."""
+    """Record *work*: a job submission reached Comfy through the proxy.
+
+    Called from the proxy's request-line classifier (``_WorkSniffer``) — never
+    on connection setup. Merely connecting, polling ``/queue`` or holding a
+    ``/ws`` progress socket is traffic, and traffic does not reset the idle
+    clock (the queue snapshot plus this marker are the whole clock)."""
     global _last_activity_monotonic
     _last_activity_monotonic = time.monotonic()
+
+
+# The documented submission surfaces: Comfy's own ``POST /prompt`` and the
+# prefixed form a fronting proxy or client may use. Only these count as work.
+_SUBMISSION_PATHS: tuple[str, ...] = ("/prompt", "/api/prompt")
+# How many bytes of a single request head are buffered before the framer gives
+# up. 8 KiB covers a real client head with cookies and an authorization header
+# (the common server default is 8-16 KiB); beyond it the queue snapshot stays
+# the authority instead of buffering without bound.
+_REQUEST_HEAD_MAX = 8192
+
+
+def _is_submission(request_line: str) -> bool:
+    """True when a client's first request line submits a job.
+
+    Only the method and the path are read — never a body. An absolute-form
+    request target (a proxy-style client) is normalised, and a query string or
+    trailing slash is ignored."""
+    parts = request_line.split()
+    if len(parts) < 2 or parts[0].upper() != "POST":
+        return False
+    target = parts[1]
+    if "://" in target:  # absolute-form request target
+        target = urlparse(target).path or "/"
+    path = target.split("?", 1)[0].split("#", 1)[0]
+    return (path.rstrip("/") or "/") in _SUBMISSION_PATHS
+
+
+class _WorkSniffer:
+    """Recognise work in the client → upstream byte stream of a connection.
+
+    This is the smallest HTTP *framer* that can answer one question: has this
+    connection delivered a complete job submission? Request heads are parsed
+    (bounded by ``_REQUEST_HEAD_MAX``), bodies are followed in both legal
+    HTTP/1.1 framings — ``Content-Length`` and ``Transfer-Encoding: chunked`` —
+    and the connection is followed for as long as it lasts: a client
+    legitimately polls ``GET /queue`` and then submits ``POST /prompt`` on the
+    *same* keep-alive socket, so classification never stops after the first
+    request.
+
+    A submission counts when it has been **fully received**, not when its head
+    arrives: a large prompt graph can stream in for longer than the idle budget,
+    and a head-only marker would let the watcher stop Comfy in the middle of the
+    upload. ``in_message`` exposes "partially received" so the proxy can keep
+    the idle release away for exactly as long as that lasts.
+
+    Only framing it cannot follow ends classification, and it says so instead of
+    guessing: a transfer coding other than ``chunked`` (nothing Comfy receives
+    uses one), a ``/ws`` upgrade (after which there are no further request
+    heads), non-HTTP bytes, or a head over the bound. In those cases the request
+    is marked as work best effort and the queue snapshot stays the authority.
+
+    Nothing is reordered or delayed: every chunk is forwarded unchanged and only
+    the bytes needed to read framing are retained. Classification can only miss
+    work, never invent it — a miss falls back to the queue snapshot."""
+
+    __slots__ = (
+        "_body_left",
+        "_chunk_buf",
+        "_chunk_left",
+        "_chunk_state",
+        "_chunked",
+        "_decided",
+        "_head",
+        "_is_work",
+        "_on_work",
+        "_stopped",
+    )
+
+    def __init__(self, on_work: Callable[[], None]) -> None:
+        self._on_work = on_work
+        self._head = b""
+        self._body_left = 0
+        self._chunked = False
+        self._chunk_state = "size"  # "size" | "data" | "data_end" | "trailer"
+        self._chunk_left = 0
+        self._chunk_buf = b""
+        self._is_work = False
+        self._decided = False
+        self._stopped = False
+
+    @property
+    def decided(self) -> bool:
+        """True once the first request line has been classified."""
+        return self._decided or self._stopped
+
+    @property
+    def pending_body(self) -> bool:
+        """True while a request body is still arriving (either framing)."""
+        return not self._stopped and (self._body_left > 0 or self._chunked)
+
+    @property
+    def in_message(self) -> bool:
+        """True while a request is only partially received.
+
+        That is every state between "the connection was accepted" and "the
+        request is complete": nothing classified yet, a *head* still being
+        assembled across chunks, a ``Content-Length`` body still arriving, or a
+        chunked body that has not reached its terminator. Exactly one state is
+        *not* a message in progress — a completed request, which is where a
+        keep-alive client waits between requests — plus the framing the framer
+        has given up on. The proxy keys its idle deferral on this, so the
+        release can never land inside a request, and a poll that has just
+        completed still leaves the backend releasable."""
+        return not self._stopped and (
+            not self._decided or bool(self._head) or self._body_left > 0 or self._chunked
+        )
+
+    def feed(self, chunk: bytes) -> None:
+        if self._stopped or not chunk:
+            return
+        buffer = self._head + chunk
+        self._head = b""
+        pos = 0
+        while True:
+            if self._body_left:
+                # A Content-Length body is skipped, never parsed: nothing in it
+                # can be mistaken for a request line.
+                skip = min(self._body_left, len(buffer) - pos)
+                self._body_left -= skip
+                pos += skip
+                if self._body_left:
+                    return  # body still arriving
+                self._request_complete()
+                if pos >= len(buffer):
+                    return
+                continue
+            if self._chunked:
+                next_pos = self._advance_chunked(buffer, pos)
+                if next_pos is None:
+                    return  # chunked body still arriving
+                pos = next_pos
+                if pos >= len(buffer):
+                    return
+                continue
+            end = buffer.find(b"\r\n\r\n", pos)
+            if end == -1:
+                tail = buffer[pos:]
+                if len(tail) >= _REQUEST_HEAD_MAX:
+                    self._stopped = True  # not HTTP we can follow
+                else:
+                    self._head = tail
+                return
+            self._classify(buffer[pos:end])
+            self._decided = True
+            if self._stopped:
+                return
+            pos = end + 4
+            if not self._body_left and not self._chunked:
+                self._request_complete()
+            if pos >= len(buffer):
+                return
+
+    def _classify(self, raw_head: bytes) -> None:
+        """Read one request head: is it a submission, how is its body framed?"""
+        lines = raw_head.decode("latin-1").split("\r\n")
+        headers: dict[str, str] = {}
+        for line in lines[1:]:
+            name, sep, value = line.partition(":")
+            if sep:
+                headers[name.strip().lower()] = value.strip()
+        self._is_work = _is_submission(lines[0])
+        if "websocket" in headers.get("upgrade", "").lower():
+            # A ws upgrade ends the HTTP message stream: no more request heads.
+            self._stopped = True
+            self._request_complete()
+            return
+        coding = headers.get("transfer-encoding", "").lower()
+        if coding:
+            if "chunked" in coding:
+                self._chunked = True
+                self._chunk_state = "size"
+                self._chunk_left = 0
+                self._chunk_buf = b""
+                return
+            # A transfer coding we cannot follow: mark what we saw, stop here.
+            self._stopped = True
+            self._request_complete()
+            return
+        try:
+            self._body_left = max(0, int(headers.get("content-length", "0") or 0))
+        except ValueError:
+            self._stopped = True
+            self._request_complete()
+
+    def _advance_chunked(self, buffer: bytes, pos: int) -> int | None:
+        """Consume chunked framing from ``buffer[pos:]``.
+
+        Returns the position after the terminating chunk, or None when more
+        bytes are needed. Chunk *content* is never retained or parsed — only the
+        framing is — and an unparsable size line ends classification."""
+        while True:
+            if self._chunk_state in ("size", "trailer"):
+                # Search the *combined* buffer: a chunk-size CRLF can be split
+                # across two reads (``b"2\\r"`` then ``b"\\n{}"``), and looking
+                # only at the new bytes would splice the saved prefix onto the
+                # chunk content and fail the size parse.
+                data = self._chunk_buf + buffer[pos:]
+                end = data.find(b"\r\n")
+                if end == -1:
+                    if len(data) > _REQUEST_HEAD_MAX:
+                        self._stopped = True
+                        self._request_complete()
+                        return None
+                    self._chunk_buf = data
+                    return None
+                line = data[:end]
+                # How many of the *new* bytes that line consumed (it may have
+                # started in the previous read).
+                consumed = end + 2 - len(self._chunk_buf)
+                self._chunk_buf = b""
+                pos += max(0, consumed)
+                if self._chunk_state == "trailer":
+                    if line:
+                        continue  # a trailer field; the body ends at a blank line
+                    self._chunked = False
+                    self._chunk_state = "size"
+                    self._request_complete()
+                    return pos
+                try:
+                    size = int(line.split(b";", 1)[0].strip() or b"0", 16)
+                except ValueError:
+                    self._stopped = True
+                    self._request_complete()
+                    return None
+                if size <= 0:
+                    self._chunk_state = "trailer"
+                    continue
+                self._chunk_left = size
+                self._chunk_state = "data"
+                continue
+            if self._chunk_state == "data":
+                skip = min(self._chunk_left, len(buffer) - pos)
+                self._chunk_left -= skip
+                pos += skip
+                if self._chunk_left:
+                    return None
+                self._chunk_state = "data_end"
+                continue
+            # "data_end": the line break that closes a chunk. Consumed one byte
+            # at a time so a split CRLF (or every chunk fitting in its own TCP
+            # segment) needs no extra buffer.
+            if pos < len(buffer) and buffer[pos:pos + 1] in (b"\r", b"\n"):
+                pos += 1
+                continue
+            if pos >= len(buffer):
+                return None
+            self._chunk_state = "size"  # next chunk size starts here
+
+    def _request_complete(self) -> None:
+        """A request is fully received: now it is work, or it never was."""
+        if self._is_work:
+            self._on_work()
+        self._is_work = False
 
 
 async def astatus() -> dict[str, Any]:
@@ -343,7 +618,8 @@ async def astatus() -> dict[str, Any]:
 
 
 async def _idle_watcher_tick() -> str:
-    """One watcher pass: returns "stopped" | "busy" | "idle" | "down" | "off".
+    """One watcher pass: returns "stopped" | "stop_failed" | "busy" |
+    "deferred" | "idle" | "down" | "off".
 
     Kept as its own awaitable so pins can drive a single tick without the
     30 s loop."""
@@ -356,25 +632,28 @@ async def _idle_watcher_tick() -> str:
         # Comfy down — nothing to release; keep the clock parked.
         _last_activity_monotonic = None
         return "down"
-    busy = bool(
-        snapshot.get("queue_running")
-        or snapshot.get("queue_pending")
-        or _active_connections > 0
-    )
-    if busy:
+    if snapshot.get("queue_running") or snapshot.get("queue_pending"):
+        # Queued or executing work is the authority: it resets the timer, and a
+        # running job is never stopped. Traffic does not do this any more.
         _last_activity_monotonic = time.monotonic()
         return "busy"
+    if _idle_holds > 0:
+        # A request the proxy has taken is not fully received yet: still inside
+        # the wake pipeline, not yet classified, or still uploading its body.
+        # Defer by one tick so the release cannot cut it off — but do NOT reset
+        # the clock: an accepted request is not work until it is complete.
+        return "deferred"
     if _last_activity_monotonic is None:
         _last_activity_monotonic = time.monotonic()
         return "idle"
-    if (time.monotonic() - _last_activity_monotonic) > idle_seconds:
-        logger.info(
-            "Comfy idle for %.0fs (limit %ds) — releasing",
-            time.monotonic() - _last_activity_monotonic,
-            idle_seconds,
-        )
-        stopped = await stop_comfy()
-        return "stopped" if stopped else "stop_failed"
+    idle_for = time.monotonic() - _last_activity_monotonic
+    if idle_for > idle_seconds:
+        if await stop_comfy():
+            # One decision line per stop: the operator's answer to "why did
+            # Comfy go down?" — and the idle budget that was configured.
+            logger.info("Comfy stopped after %.0f s idle", idle_for)
+            return "stopped"
+        return "stop_failed"
     return "idle"
 
 
@@ -391,14 +670,70 @@ async def _idle_watcher_loop() -> None:
 # ------------------------------------------------------------------ wake proxy
 
 
-async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+class _IdleHold:
+    """One connection's hold on the idle release (see ``_idle_holds``).
+
+    The idle watcher defers a stop while any hold is open. A hold is *not*
+    activity: it never touches the idle clock. It only says "a request has been
+    taken and is not fully received yet", so the release cannot cut it off.
+
+    It is opened at accept (covering the wake pipeline and a request that has
+    not been read yet) and reopened per request while that request's body is
+    still arriving — a large upload must not be interrupted by an idle stop.
+    It closes as soon as the request is complete, so a keep-alive client that
+    just polls never holds the release: that was the bug this whole mechanism
+    exists to fix. Open and close are idempotent; the pump, its own finally and
+    the handler all get to close it."""
+
+    __slots__ = ("_open",)
+
+    def __init__(self) -> None:
+        self._open = False
+        self.open()
+
+    def open(self) -> None:
+        global _idle_holds
+        if self._open:
+            return
+        self._open = True
+        _idle_holds += 1
+
+    def close(self) -> None:
+        global _idle_holds
+        if not self._open:
+            return
+        self._open = False
+        _idle_holds -= 1
+
+
+async def _pipe(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    *,
+    sniff: _WorkSniffer | None = None,
+    hold: _IdleHold | None = None,
+) -> None:
     """Pump bytes one direction; give up after connection silence.
 
     A peer that vanishes without a FIN (dropped websocket, hung tab) would
-    otherwise pin ``_active_connections`` up forever and defeat the idle
-    release — so a connection silent for
+    otherwise pin its connection slot up forever — so a connection silent for
     ``CARETAKER_COMFY_CONN_IDLE_TIMEOUT`` seconds (default 300; 0 = never) is
-    closed from our side. Comfy's own ws client reconnects transparently."""
+    closed from our side. Comfy's own ws client reconnects transparently.
+
+    ``sniff`` (client → upstream only) sees each chunk *before* it is
+    forwarded, so work is recorded and the hold is updated before Comfy can act
+    on the bytes. Every chunk is still passed through unchanged — nothing is
+    buffered, so the proxy adds no latency.
+
+    ``hold`` follows the *message*, not the connection: it stays open while a
+    request is only partially received — nothing classified yet, a head still
+    being assembled across chunks, or a body still arriving — and closes between
+    requests. A poll closes it as soon as it is complete, a slow upload keeps it
+    open until the last body byte. A body that never
+    completes — a stalled client, or a ``Content-Length`` that lies — keeps it
+    open until the silence budget closes the connection, which is bounded by
+    design: the alternative is either cutting live uploads or letting an idle
+    socket pin the release forever."""
     conn_idle = _env_int("CARETAKER_COMFY_CONN_IDLE_TIMEOUT", 300)
     try:
         while True:
@@ -408,6 +743,17 @@ async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> N
                 chunk = await reader.read(65536)
             if not chunk:
                 break
+            if sniff is not None:
+                sniff.feed(chunk)
+                if hold is not None:
+                    # Follow the message, not the connection: the hold stays
+                    # open until the request is complete (a fragmented head and
+                    # a streaming body both count) and closes between requests,
+                    # so a keep-alive poller can never pin the release.
+                    if sniff.in_message:
+                        hold.open()
+                    else:
+                        hold.close()
             writer.write(chunk)
             await writer.drain()
     except TimeoutError:
@@ -415,6 +761,8 @@ async def _pipe(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> N
     except Exception:  # A broken pipe on either side is normal.
         logger.debug("Comfy proxy pipe closed after an error", exc_info=True)
     finally:
+        if hold is not None:
+            hold.close()  # never leave the release deferred behind a dead pipe
         try:
             writer.close()
         except Exception:
@@ -897,20 +1245,52 @@ async def _handle_client(
     client_reader: asyncio.StreamReader,
     client_writer: asyncio.StreamWriter,
 ) -> None:
-    """Wake Comfy on an incoming connection, then pump bytes both ways."""
-    global _active_connections
-    mark_used()
-    _active_connections += 1
+    """Wake Comfy on an incoming connection, then pump bytes both ways.
+
+    A connection is not activity: this handler never touches the idle clock
+    (that is what let a polling client keep Comfy alive forever). What the
+    connection *carries* is recognised as it passes — ``_WorkSniffer`` — and a
+    fully received job submission is what resets the clock.
+
+    What the connection *holds* is an ``_IdleHold``, opened at accept and driven
+    by the pump: open while the request has not been read, reopened while a
+    request body is still arriving, closed once it is complete. That is a
+    deferral, not work — the clock does not move — and it is what keeps the
+    release from cutting off a request the proxy has already taken (including
+    the handoff gap before the pump runs, and a slow upload)."""
+    hold = _IdleHold()
     try:
-        await _handle_client_inner(client_reader, client_writer)
+        prepared = await _prepare_upstream(client_reader, client_writer)
+        if prepared is None:
+            return
+        upstream_reader, upstream_writer, sem = prepared
+        try:
+            to_upstream = asyncio.create_task(
+                _pipe(
+                    client_reader,
+                    upstream_writer,
+                    sniff=_WorkSniffer(mark_used),
+                    hold=hold,
+                )
+            )
+            to_client = asyncio.create_task(_pipe(upstream_reader, client_writer))
+            await asyncio.gather(to_upstream, to_client, return_exceptions=True)
+        finally:
+            _release_slot(sem)
     finally:
-        _active_connections -= 1
+        hold.close()
 
 
-async def _handle_client_inner(
+async def _prepare_upstream(
     client_reader: asyncio.StreamReader,
     client_writer: asyncio.StreamWriter,
-) -> None:
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter, asyncio.Semaphore] | None:
+    """Wake/gate/slot/connect. Returns the upstream pair plus the held slot, or
+    None when the connection was already answered (503 or closed) and must not
+    be pumped.
+
+    Nothing here marks work: the client's request has not been read yet, so
+    what it is remains unknown until the pump classifies it."""
     internal_host, internal_port = upstream_target()
     comfy_up = await _queue_snapshot() is not None
     if not comfy_up:
@@ -929,11 +1309,11 @@ async def _handle_client_inner(
                     "⚠️ Comfy wake proxy: not starting comfy — %s", gate_error["message"]
                 )
                 await _synthetic_503(client_reader, client_writer, gate_error)
-                return
+                return None
         logger.info("Comfy wake proxy: connection on the public port — starting Comfy")
         if not await start_comfy():
             client_writer.close()
-            return
+            return None
     ok, sem = await _acquire_slot(_slot_wait_timeout())
     if not ok:
         await _synthetic_503(
@@ -941,7 +1321,8 @@ async def _handle_client_inner(
             client_writer,
             {"error": "comfy_slot_timeout", "message": "Comfy proxy slot wait timed out"},
         )
-        return
+        return None
+    handed_over = False
     try:
         # The gate runs INSIDE the slot (and is lock-serialized) so probing
         # and /free nudges stay bounded by max_concurrent instead of fanning
@@ -949,7 +1330,7 @@ async def _handle_client_inner(
         gate_error = await _vram_gate()
         if gate_error is not None:
             await _synthetic_503(client_reader, client_writer, gate_error)
-            return
+            return None
         try:
             upstream_reader, upstream_writer = await asyncio.open_connection(
                 internal_host, int(internal_port)
@@ -957,12 +1338,15 @@ async def _handle_client_inner(
         except Exception as exc:  # noqa: BLE001 — comfy refusing after a "successful" start
             logger.warning("Comfy wake proxy: upstream connect failed: %r", exc)
             client_writer.close()
-            return
-        to_upstream = asyncio.create_task(_pipe(client_reader, upstream_writer))
-        to_client = asyncio.create_task(_pipe(upstream_reader, client_writer))
-        await asyncio.gather(to_upstream, to_client, return_exceptions=True)
+            return None
+        handed_over = True
+        return upstream_reader, upstream_writer, sem
     finally:
-        _release_slot(sem)
+        # The caller owns the permit once the pump (and the connection's
+        # lifetime) starts; every earlier exit releases it here, including an
+        # exception from the 503 path.
+        if not handed_over:
+            _release_slot(sem)
 
 
 async def start_proxy() -> None:
