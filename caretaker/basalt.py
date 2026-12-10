@@ -332,8 +332,24 @@ async def _serving() -> bool:
 
 
 async def _port_serves() -> bool:
-    """Whether *anything* answers on the engine port (owned or foreign)."""
+    """Whether a *basalt-shaped* answer comes back on the engine port."""
     return await _models_payload() is not None
+
+
+async def _port_answers() -> bool:
+    """Whether *anything* speaks HTTP on the engine port, whatever it says.
+
+    Deliberately independent of the readiness payload: a foreign service that answers
+    404, or 200 with a body that is not JSON, still occupies the port. Treating that as
+    "free" would unload llama and then fail the launch against an occupied address —
+    the most expensive order in which to discover it.
+    """
+    try:
+        async with httpx.AsyncClient(timeout=probe_timeout()) as client:
+            await client.get(f"{base_url()}/v1/models")
+    except Exception:  # noqa: BLE001 — no HTTP answer at all means nothing is listening
+        return False
+    return True
 
 
 # ── the tree ─────────────────────────────────────────────────────────
@@ -409,11 +425,19 @@ def _validate_launch() -> None:
         if not isinstance(entry, dict):
             continue
         model = entry.get("model")
-        if isinstance(model, str) and model and not Path(model).exists():
-            raise BasaltLifecycleError(
-                f"basalt model {model} from {config_path()} does not exist",
-                code=CODE_NOT_CONFIGURED,
-            )
+        if isinstance(model, str) and model:
+            # Resolve against the directory the engine runs in, not caretaker's cwd: a
+            # relative path in the config is relative to *basalt*, so checking it here
+            # would either reject a valid model or bless an unrelated file.
+            candidate = Path(model)
+            if not candidate.is_absolute():
+                candidate = working_dir() / candidate
+            if not candidate.exists():
+                raise BasaltLifecycleError(
+                    f"basalt model {model} from {config_path()} does not exist "
+                    f"(resolved to {candidate})",
+                    code=CODE_NOT_CONFIGURED,
+                )
 
 
 async def _capture_output(stream: asyncio.StreamReader) -> None:
@@ -666,6 +690,10 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
     global _owns_engine, _served_model, _last_use, _ready, _process, _capture_task
     global _pgid, _anchor_seen
     async with _lock:
+        # Reconcile *before* the readiness branch: a dead tree whose group is gone must
+        # not lend its ownership, and its latched anchor must not vouch for whatever
+        # answers on the port next.
+        _reconcile_exited_tree()
         if await _serving():
             if not _owns_engine:
                 # Serving, but we hold no handle: its model cannot be proven and it is
@@ -681,7 +709,6 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
             _ready = True
             return {"ok": True, **_snapshot(up=True)}
 
-        _reconcile_exited_tree()
         if _owns_engine and _process is not None and _process.returncode is not None:
             # The launcher ended but its group survives: a descendant is holding VRAM
             # with nobody left to reap it. Clean that up instead of refusing forever.
@@ -698,7 +725,7 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
                 code=CODE_START_CONFLICT,
             )
 
-        if await _port_serves():
+        if await _port_answers():
             # Something answers but we did not start it: never adopt it (its model is
             # unprovable) and never kill it (it is not ours).
             raise BasaltLifecycleError(
@@ -761,8 +788,18 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
         # A start that never becomes ready must not leave a tree behind: stop what we
         # spawned, then report the failure with the last output lines as evidence.
         detail = " | ".join(list(_tail)[-3:]) or "no output"
-        with contextlib.suppress(BasaltLifecycleError):
+        try:
             await _stop_tree("start did not become ready")
+        except BasaltLifecycleError as exc:
+            # The cleanup is the part the caller needs to hear about: the tree is still
+            # owned and still holding VRAM, so reporting "not ready" alone would hide
+            # the leak behind a milder error. `_last_use` is unset on this path, so the
+            # idle watcher will not retry either.
+            raise BasaltLifecycleError(
+                f"basalt did not become ready within {ready_timeout():g}s and could not "
+                f"be stopped ({exc}) — its VRAM is still held; last output: {detail}",
+                code=CODE_STOP_FAILED,
+            ) from exc
         raise BasaltLifecycleError(
             f"basalt did not become ready within {ready_timeout():g}s; last output: {detail}",
             code=CODE_NOT_READY,
@@ -785,9 +822,26 @@ async def _wait_until_ready() -> bool:
 
 
 async def release_basalt() -> dict[str, Any]:
-    """Stop the engine this caretaker owns; refuse to touch a foreign one."""
+    """Stop the engine this caretaker owns; refuse to touch a foreign one.
+
+    The stop runs as a shielded task and is waited for even when the *caller* is
+    cancelled. A half-finished escalation (SIGTERM sent, SIGKILL never reached) would
+    hand the lock back while a wedged engine still holds its VRAM, and with the idle
+    release disabled nothing would ever come back for it.
+    """
     async with _lock:
-        return await _release_locked()
+        task = asyncio.create_task(_release_locked())
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if current is not None:
+                # Drop the cancellation so the cleanup we are about to await is not
+                # immediately cancelled again; the caller still sees the error.
+                current.uncancel()
+            with contextlib.suppress(Exception):
+                await task
+            raise
 
 
 async def _release_if_idle() -> dict[str, Any] | None:

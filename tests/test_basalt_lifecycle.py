@@ -207,6 +207,7 @@ async def test_foreign_engine_is_refused_on_ensure(monkeypatch):
 
     monkeypatch.setattr(basalt_mod, "_serving", no_serving)
     monkeypatch.setattr(basalt_mod, "_port_serves", serves)
+    monkeypatch.setattr(basalt_mod, "_port_answers", serves)
 
     with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
         await basalt_mod.ensure_basalt("qwen4-35b-a3b")
@@ -228,6 +229,7 @@ async def test_start_is_refused_next_to_a_warm_strata_engine(monkeypatch):
 
     monkeypatch.setattr(basalt_mod, "_serving", no_serving)
     monkeypatch.setattr(basalt_mod, "_port_serves", no_serves)
+    monkeypatch.setattr(basalt_mod, "_port_answers", no_serves)
     monkeypatch.setattr(basalt_mod, "_validate_launch", lambda: None)
 
     from caretaker import strata as strata_mod
@@ -464,6 +466,7 @@ async def test_a_cancelled_ensure_drains_the_tree_it_spawned(monkeypatch):
     monkeypatch.setattr(basalt_mod.asyncio, "create_subprocess_exec", spawn)
     monkeypatch.setattr(basalt_mod, "_serving", no_serving)
     monkeypatch.setattr(basalt_mod, "_port_serves", no_serves)
+    monkeypatch.setattr(basalt_mod, "_port_answers", no_serves)
     monkeypatch.setattr(basalt_mod, "_validate_launch", lambda: None)
     monkeypatch.setattr(basalt_mod, "_wait_until_ready", never_ready)
     monkeypatch.setattr(basalt_mod, "_refuse_if_strata_warm", no_op_async)
@@ -490,6 +493,7 @@ async def test_status_reports_a_broken_config_instead_of_raising(monkeypatch):
 
     monkeypatch.setattr(basalt_mod, "base_url", _REAL_BASE_URL)
     monkeypatch.setattr(basalt_mod, "_port_serves", no_serves)
+    monkeypatch.setattr(basalt_mod, "_port_answers", no_serves)
     monkeypatch.delenv("CARETAKER_BASALT_BASE_URL", raising=False)
     monkeypatch.setenv("CARETAKER_BASALT_CONFIG", "/nonexistent/basalt_config.json")
 
@@ -561,6 +565,7 @@ async def test_an_invalid_timeout_is_refused_before_anything_is_spawned(tmp_path
     monkeypatch.setattr(basalt_mod.asyncio, "create_subprocess_exec", spawn)
     monkeypatch.setattr(basalt_mod, "_serving", no_serving)
     monkeypatch.setattr(basalt_mod, "_port_serves", no_serves)
+    monkeypatch.setattr(basalt_mod, "_port_answers", no_serves)
     monkeypatch.setattr(basalt_mod, "_refuse_if_strata_warm", no_op_async)
     monkeypatch.setattr(basalt_mod, "_unload_llama", no_op_async)
 
@@ -629,3 +634,155 @@ async def test_status_reports_a_failed_engine_even_after_a_successful_start(monk
 
     assert snapshot["up"] is True  # the port answers; that is all "up" claims
     assert snapshot["ready"] is False, "the status route must not repeat a stale success"
+
+
+# ── the fourth review round ──────────────────────────────────────────
+
+
+class _FakeResponse:
+    def __init__(self, status: int, payload: object) -> None:
+        self.status_code = status
+        self._payload = payload
+
+    def json(self) -> object:
+        if self._payload is None:
+            raise ValueError("not JSON")
+        return self._payload
+
+
+def _fake_client(monkeypatch, *, status: int = 200, payload: object = None, exc=None):
+    class _Client:
+        def __init__(self, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url):
+            if exc is not None:
+                raise exc
+            return _FakeResponse(status, payload)
+
+    monkeypatch.setattr(basalt_mod.httpx, "AsyncClient", _Client)
+
+
+async def test_a_busy_port_counts_as_busy_even_without_a_basalt_answer(monkeypatch):
+    """A 404 or a non-JSON body still occupies the port; starting there is the trap."""
+    _fake_client(monkeypatch, status=404, payload=None)
+
+    assert await basalt_mod._port_answers() is True
+    assert await basalt_mod._models_payload() is None
+
+
+async def test_a_crashed_tree_does_not_vouch_for_a_foreign_engine(monkeypatch):
+    """Reconcile first: a dead tree's anchor must not make a stranger look like ours."""
+
+    async def serves():
+        return True
+
+    monkeypatch.setattr(basalt_mod, "_serving", serves)
+    monkeypatch.setattr(basalt_mod, "_group_alive", lambda: False)
+    dead = _FakeProcess(exits=True)
+    dead.returncode = 1
+    basalt_mod._process = dead
+    basalt_mod._pgid = 4242
+    basalt_mod._owns_engine = True
+    basalt_mod._anchor_seen = True
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        await basalt_mod.ensure_basalt("qwen4-35b-a3b")
+
+    assert excinfo.value.code == basalt_mod.CODE_FOREIGN_ENGINE
+
+
+async def test_a_cancelled_release_still_finishes_its_cleanup(monkeypatch):
+    """Cancelling the caller must not leave SIGTERM sent and SIGKILL never reached."""
+    finished: list[int] = []
+
+    async def slow_release_locked():
+        await asyncio.sleep(0.2)
+        finished.append(1)
+        return {"ok": True}
+
+    monkeypatch.setattr(basalt_mod, "_release_locked", slow_release_locked)
+
+    task = asyncio.create_task(basalt_mod.release_basalt())
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+    assert finished == [1], "the stop must run to completion even when the caller is cancelled"
+
+
+async def test_a_start_that_cannot_be_cleaned_up_reports_the_stop_failure(monkeypatch):
+    """Never mask "the tree is still holding VRAM" behind a milder "not ready"."""
+
+    async def spawn(*args, **kwargs):
+        return _FakeProcess(exits=False)
+
+    async def no_serving():
+        return False
+
+    async def no_serves():
+        return False
+
+    async def never_ready():
+        return False
+
+    async def failing_stop(reason: str) -> bool:
+        raise basalt_mod.BasaltLifecycleError(
+            "the group survived", code=basalt_mod.CODE_STOP_FAILED
+        )
+
+    async def no_op_async():
+        return None
+
+    monkeypatch.setattr(basalt_mod.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(basalt_mod, "_serving", no_serving)
+    monkeypatch.setattr(basalt_mod, "_port_serves", no_serves)
+    monkeypatch.setattr(basalt_mod, "_port_answers", no_serves)
+    monkeypatch.setattr(basalt_mod, "_validate_launch", lambda: None)
+    monkeypatch.setattr(basalt_mod, "_wait_until_ready", never_ready)
+    monkeypatch.setattr(basalt_mod, "_refuse_if_strata_warm", no_op_async)
+    monkeypatch.setattr(basalt_mod, "_unload_llama", no_op_async)
+    monkeypatch.setattr(basalt_mod, "_stop_tree", failing_stop)
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        await basalt_mod.ensure_basalt("qwen4-35b-a3b")
+
+    assert excinfo.value.code == basalt_mod.CODE_STOP_FAILED
+    assert "still held" in str(excinfo.value)
+
+
+async def test_a_relative_model_path_resolves_against_the_engine_directory(tmp_path, monkeypatch):
+    """A relative path in the config means "relative to basalt", never to caretaker."""
+    engine_dir = tmp_path / "basalt-home"
+    engine_dir.mkdir()
+    model = engine_dir / "model.basalt"
+    model.write_text("", encoding="utf-8")
+    binary = engine_dir / "basalt"
+    binary.write_text("#!/bin/sh\n", encoding="utf-8")
+    binary.chmod(0o755)
+    config = engine_dir / "basalt_config.json"
+    config.write_text(
+        json.dumps({"models": [{"model": "model.basalt"}], "server": {"port": 11470}}),
+        encoding="utf-8",
+    )
+    site_packages = engine_dir / "python3.14" / "site-packages"
+    site_packages.mkdir(parents=True)
+    monkeypatch.setenv("CARETAKER_BASALT_BIN", str(binary))
+    monkeypatch.setenv("CARETAKER_BASALT_CWD", str(engine_dir))
+    monkeypatch.setenv("CARETAKER_BASALT_CONFIG", str(config))
+    monkeypatch.setenv("CARETAKER_BASALT_PYTHONPATH", str(site_packages))
+
+    basalt_mod._validate_launch()  # resolves model.basalt against the engine directory
+
+    (engine_dir / "model.basalt").unlink()
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        basalt_mod._validate_launch()
+    assert excinfo.value.code == basalt_mod.CODE_NOT_CONFIGURED
+    assert "resolved to" in str(excinfo.value)
