@@ -1128,3 +1128,71 @@ def test_a_nested_versioned_path_with_the_wrong_inner_version_is_refused(tmp_pat
 
     assert excinfo.value.code == basalt_mod.CODE_NOT_CONFIGURED
     assert "python3.13" in str(excinfo.value)
+
+
+# ── the tenth review round ───────────────────────────────────────────
+
+
+class _FakeStream:
+    """A stream that yields the given lines and then EOF."""
+
+    def __init__(self, lines: list[bytes]) -> None:
+        self._lines = list(lines)
+
+    async def readline(self) -> bytes:
+        if self._lines:
+            return self._lines.pop(0)
+        return b""
+
+
+async def test_output_from_a_dropped_tree_does_not_restore_readiness(monkeypatch):
+    """Buffered output from a dead tree must not vouch for a replacement."""
+    stale = _FakeProcess()
+    stream = _FakeStream([b"[server] kv       0.1GiB cuda1 slots=1x262144\n"])
+    basalt_mod._process = _FakeProcess(pid=9999)  # a different, current process
+    basalt_mod._anchor_seen = False
+    basalt_mod._tail.clear()
+
+    await basalt_mod._capture_output(stream, stale)
+
+    assert basalt_mod._anchor_seen is False
+    assert basalt_mod._tail_has(basalt_mod.SERVING_ANCHOR) is False
+
+
+async def test_reconciliation_stops_the_reader(monkeypatch):
+    """A capture task left running after the tree is dropped can still write."""
+    started = asyncio.Event()
+
+    async def slow_reader():
+        started.set()
+        await asyncio.sleep(3600)
+
+    task = asyncio.create_task(slow_reader())
+    await started.wait()
+    basalt_mod._capture_task = task
+
+    monkeypatch.setattr(basalt_mod, "_group_alive", lambda: False)
+    dead = _FakeProcess(exits=True)
+    dead.returncode = 1
+    basalt_mod._process = dead
+    basalt_mod._pgid = 4242
+    basalt_mod._owns_engine = True
+
+    basalt_mod._reconcile_exited_tree()
+
+    assert basalt_mod._capture_task is None
+    assert task.cancelled() or task.cancelling()
+
+
+async def test_an_ipv6_host_becomes_a_valid_url(tmp_path, monkeypatch):
+    """`http://::1:11470` is not a URL; the bracket is what makes it one."""
+    config = tmp_path / "basalt_config.json"
+    config.write_text(
+        json.dumps({"models": [], "server": {"host": "::1", "port": 11470}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(basalt_mod, "base_url", _REAL_BASE_URL)
+    monkeypatch.delenv("CARETAKER_BASALT_BASE_URL", raising=False)
+    monkeypatch.setenv("CARETAKER_BASALT_CONFIG", str(config))
+
+    assert basalt_mod.base_url() == "http://[::1]:11470"

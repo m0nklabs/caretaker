@@ -207,6 +207,9 @@ def base_url() -> str:
             code=CODE_NOT_CONFIGURED,
         )
     host = str(server.get("host") or "127.0.0.1")
+    if ":" in host and not host.startswith("["):
+        # `http://::1:11470` is not a URL: an IPv6 literal needs its brackets.
+        host = f"[{host}]"
     port = server.get("port")
     if not isinstance(port, int) or not 1 <= port <= 65535:
         raise BasaltLifecycleError(
@@ -483,7 +486,9 @@ def _validate_launch() -> None:
                 )
 
 
-async def _capture_output(stream: asyncio.StreamReader) -> None:
+async def _capture_output(
+    stream: asyncio.StreamReader, proc: asyncio.subprocess.Process
+) -> None:
     """Keep the supervisor's recent output, and latch the one line readiness needs.
 
     The tail is diagnostics and is bounded; the anchor is evidence and must survive the
@@ -496,6 +501,10 @@ async def _capture_output(stream: asyncio.StreamReader) -> None:
             if not line:
                 return
             text = line.decode("utf-8", "replace").rstrip()
+            if _process is not proc:
+                # Buffered output from a tree we have already dropped: it belongs to a
+                # dead engine, and its KV line must not vouch for whatever answers next.
+                continue
             _tail.append(text)
             if SERVING_ANCHOR in text:
                 _anchor_seen = True
@@ -751,8 +760,12 @@ def _reconcile_exited_tree() -> None:
     _anchor_seen = False
     _ready = False
     _owns_engine = False
-    # The output belongs to the tree that died: a KV line left in the tail would let a
-    # replacement that we did not start read as ready.
+    # The output belongs to the tree that died: stop reading it and drop what it left,
+    # or a buffered KV line would vouch for a replacement we did not start.
+    global _capture_task
+    if _capture_task is not None:
+        _capture_task.cancel()
+        _capture_task = None
     _tail.clear()
 
 
@@ -842,7 +855,7 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
         _anchor_seen = False
         if proc.stdout is not None:
             _capture_task = asyncio.create_task(
-                _capture_output(proc.stdout), name="basalt-output"
+                _capture_output(proc.stdout, proc), name="basalt-output"
             )
 
         try:
