@@ -192,7 +192,7 @@ def test_unknown_engine_is_rejected_by_name() -> None:
 
 def test_known_engines_are_the_closed_set_the_issue_names() -> None:
     """This tuple is the contract Guardian's resolver mirrors; keep it closed."""
-    assert KNOWN_MODEL_ENGINES == ("llama", "strata")
+    assert KNOWN_MODEL_ENGINES == ("llama", "strata", "basalt")
 
 
 # ------------------------------------- (f) a strata variant obeys the #43 rulebook
@@ -316,3 +316,33 @@ def test_resolve_accepts_every_known_engine_suffix() -> None:
             NAME,
             engine,
         )
+
+def test_a_basalt_variant_is_accepted_by_the_catalogue() -> None:
+    """The engine name is recognised even though another surface launches it.
+
+    Caretaker#66 added `/basalt/ensure` and a `basalt` variant in the models file. Until
+    this allowlist entry existed, the hot-reload gate rejected the whole file with
+    "unknown engine 'basalt'", so the variant could not be advertised at all — measured on
+    the production unit at 04:32Z.
+    """
+    entry = {
+        **QWEN4,
+        "default_engine": "strata",
+        "engines": {**QWEN4["engines"], "basalt": {"engine": "basalt"}},
+    }
+
+    assert _errors({NAME: entry}) == []
+    assert f"{NAME}@basalt" in exported_model_ids(NAME, entry)
+
+
+def test_an_unknown_engine_name_is_still_rejected() -> None:
+    """The allowlist grew by one; it did not become a rubber stamp."""
+    entry = {
+        **QWEN4,
+        "default_engine": "strata",
+        "engines": {**QWEN4["engines"], "vulkan": {"engine": "vulkan"}},
+    }
+
+    errors = _errors({NAME: entry})
+
+    assert any("unknown engine 'vulkan'" in error for error in errors), errors
