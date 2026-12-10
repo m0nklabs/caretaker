@@ -392,13 +392,22 @@ def _validate_python_path() -> None:
                 f"CARETAKER_BASALT_PYTHONPATH entry {entry!r} is not a directory",
                 code=CODE_NOT_CONFIGURED,
             )
-        for part in candidate.parts:
-            if part.startswith("python3.") and part != f"python{expected}":
-                raise BasaltLifecycleError(
-                    f"CARETAKER_BASALT_PYTHONPATH points at {part} packages but the "
-                    f"engine runs python{expected}",
-                    code=CODE_NOT_CONFIGURED,
-                )
+        wanted = f"python{expected}"
+        versions = [part for part in candidate.parts if part.startswith("python3.")]
+        if not versions:
+            # An unversioned directory can hold extensions built for any minor version,
+            # so "it exists" proves nothing; the versioned layout is the evidence.
+            raise BasaltLifecycleError(
+                f"CARETAKER_BASALT_PYTHONPATH entry {entry!r} is not a versioned "
+                f"site-packages path; expected .../{wanted}/site-packages",
+                code=CODE_NOT_CONFIGURED,
+            )
+        if wanted not in versions:
+            raise BasaltLifecycleError(
+                f"CARETAKER_BASALT_PYTHONPATH points at {versions[-1]} packages but the "
+                f"engine runs {wanted}",
+                code=CODE_NOT_CONFIGURED,
+            )
 
 
 def _validate_launch() -> None:
@@ -414,6 +423,10 @@ def _validate_launch() -> None:
     # leaving an engine nobody asked to keep.
     for resolve in (ready_timeout, stop_timeout, kill_timeout, probe_timeout):
         resolve()
+    # The base URL decides where every readiness probe goes; resolving it here surfaces a
+    # missing or unusable server.port as basalt_not_configured *before* llama is unloaded,
+    # instead of as a bare "not ready" after the tree has already been spawned.
+    base_url()
     document = _config_document()
     models = document.get("models")
     if not isinstance(models, list) or not models:
@@ -512,6 +525,25 @@ async def _wait_group_gone(budget: float) -> bool:
             return False
         await asyncio.sleep(0.1)
     return True
+
+
+async def _await_shielded(coro: Any) -> Any:
+    """Await a cleanup to completion even when the caller is cancelled, then re-raise.
+
+    A cancellation arriving mid-escalation (SIGTERM sent, SIGKILL not yet reached) would
+    otherwise hand the lifecycle lock back while the tree still holds its VRAM — and with
+    the idle release disabled nothing comes back for it.
+    """
+    task = asyncio.create_task(coro)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        current = asyncio.current_task()
+        if current is not None:
+            current.uncancel()
+        with contextlib.suppress(Exception):
+            await task
+        raise
 
 
 async def _stop_tree(reason: str) -> bool:
@@ -789,7 +821,7 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
         # spawned, then report the failure with the last output lines as evidence.
         detail = " | ".join(list(_tail)[-3:]) or "no output"
         try:
-            await _stop_tree("start did not become ready")
+            await _await_shielded(_stop_tree("start did not become ready"))
         except BasaltLifecycleError as exc:
             # The cleanup is the part the caller needs to hear about: the tree is still
             # owned and still holding VRAM, so reporting "not ready" alone would hide
@@ -830,18 +862,7 @@ async def release_basalt() -> dict[str, Any]:
     release disabled nothing would ever come back for it.
     """
     async with _lock:
-        task = asyncio.create_task(_release_locked())
-        try:
-            return await asyncio.shield(task)
-        except asyncio.CancelledError:
-            current = asyncio.current_task()
-            if current is not None:
-                # Drop the cancellation so the cleanup we are about to await is not
-                # immediately cancelled again; the caller still sees the error.
-                current.uncancel()
-            with contextlib.suppress(Exception):
-                await task
-            raise
+        return await _await_shielded(_release_locked())
 
 
 async def _release_if_idle() -> dict[str, Any] | None:
@@ -865,7 +886,7 @@ async def _release_locked() -> dict[str, Any]:
     """The release itself; the caller holds the lifecycle lock."""
     global _owns_engine, _last_use, _served_model
     if not _owns_engine or _process is None:
-        if await _port_serves():
+        if await _port_answers():
             raise BasaltLifecycleError(
                 "a basalt engine is serving on "
                 f"{base_url()} but this caretaker has no handle on it (started by "
@@ -875,7 +896,7 @@ async def _release_locked() -> dict[str, Any]:
         # Nothing running and nothing owned: an idempotent success.
         return {"ok": True, **_snapshot(up=False)}
     await _stop_tree("release requested")
-    if await _port_serves():
+    if await _port_answers():
         raise BasaltLifecycleError(
             "basalt still answers after the stop — the port is served by "
             "something this caretaker cannot see",

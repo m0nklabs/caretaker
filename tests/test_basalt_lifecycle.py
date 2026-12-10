@@ -189,6 +189,7 @@ async def test_foreign_engine_is_refused_on_release(monkeypatch):
         return True
 
     monkeypatch.setattr(basalt_mod, "_port_serves", serves)
+    monkeypatch.setattr(basalt_mod, "_port_answers", serves)
 
     with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
         await basalt_mod.release_basalt()
@@ -786,3 +787,98 @@ async def test_a_relative_model_path_resolves_against_the_engine_directory(tmp_p
         basalt_mod._validate_launch()
     assert excinfo.value.code == basalt_mod.CODE_NOT_CONFIGURED
     assert "resolved to" in str(excinfo.value)
+
+
+# ── the fifth review round ───────────────────────────────────────────
+
+
+async def test_cancellation_during_the_timeout_cleanup_still_escalates(monkeypatch):
+    """A cancel while the failed start is being stopped must not skip the SIGKILL step."""
+    finished: list[int] = []
+
+    async def spawn(*args, **kwargs):
+        return _FakeProcess(exits=False)
+
+    async def no_serving():
+        return False
+
+    async def no_serves():
+        return False
+
+    async def never_ready():
+        return False
+
+    async def slow_stop(reason: str) -> bool:
+        await asyncio.sleep(0.2)
+        finished.append(1)
+        return True
+
+    async def no_op_async():
+        return None
+
+    monkeypatch.setattr(basalt_mod.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(basalt_mod, "_serving", no_serving)
+    monkeypatch.setattr(basalt_mod, "_port_serves", no_serves)
+    monkeypatch.setattr(basalt_mod, "_port_answers", no_serves)
+    monkeypatch.setattr(basalt_mod, "_validate_launch", lambda: None)
+    monkeypatch.setattr(basalt_mod, "_wait_until_ready", never_ready)
+    monkeypatch.setattr(basalt_mod, "_refuse_if_strata_warm", no_op_async)
+    monkeypatch.setattr(basalt_mod, "_unload_llama", no_op_async)
+    monkeypatch.setattr(basalt_mod, "_stop_tree", slow_stop)
+
+    task = asyncio.create_task(basalt_mod.ensure_basalt("qwen4-35b-a3b"))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError, basalt_mod.BasaltLifecycleError):
+        await task
+
+    assert finished == [1], "the cleanup must finish before the lock is handed back"
+
+
+async def test_a_config_without_a_port_is_refused_before_anything_is_unloaded(tmp_path, monkeypatch):
+    """A missing server.port must read as a configuration error, not as "never ready"."""
+    binary = tmp_path / "basalt"
+    binary.write_text("#!/bin/sh\n", encoding="utf-8")
+    binary.chmod(0o755)
+    model = tmp_path / "model.basalt"
+    model.write_text("", encoding="utf-8")
+    config = tmp_path / "basalt_config.json"
+    config.write_text(json.dumps({"models": [{"model": str(model)}]}), encoding="utf-8")
+    site_packages = tmp_path / "python3.14" / "site-packages"
+    site_packages.mkdir(parents=True)
+    monkeypatch.setenv("CARETAKER_BASALT_BIN", str(binary))
+    monkeypatch.setenv("CARETAKER_BASALT_CONFIG", str(config))
+    monkeypatch.setenv("CARETAKER_BASALT_PYTHONPATH", str(site_packages))
+    monkeypatch.delenv("CARETAKER_BASALT_BASE_URL", raising=False)
+    monkeypatch.setattr(basalt_mod, "base_url", _REAL_BASE_URL)
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        basalt_mod._validate_launch()
+
+    assert excinfo.value.code == basalt_mod.CODE_NOT_CONFIGURED
+    assert "server" in str(excinfo.value)
+
+
+async def test_an_unversioned_import_path_is_refused(tmp_path, monkeypatch):
+    """`/opt/packages` says nothing about which interpreter built its extensions."""
+    unversioned = tmp_path / "packages"
+    unversioned.mkdir()
+    monkeypatch.setenv("CARETAKER_BASALT_PYTHONPATH", str(unversioned))
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        basalt_mod._validate_python_path()
+
+    assert excinfo.value.code == basalt_mod.CODE_NOT_CONFIGURED
+    assert "versioned" in str(excinfo.value)
+
+
+async def test_release_refuses_when_a_listener_answers_without_a_basalt_body(monkeypatch):
+    """A 500 or a non-JSON body is still a listener: reporting a release would be a lie."""
+    _fake_client(monkeypatch, status=500, payload=None)
+    basalt_mod._owns_engine = False
+    basalt_mod._process = None
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        await basalt_mod.release_basalt()
+
+    assert excinfo.value.code == basalt_mod.CODE_FOREIGN_ENGINE
