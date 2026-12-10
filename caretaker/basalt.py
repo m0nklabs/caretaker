@@ -122,20 +122,25 @@ def _env_float(name: str, default: float) -> float:
 
 
 def binary_path() -> Path:
-    """The ``basalt`` executable."""
-    return Path(_env("CARETAKER_BASALT_BIN", "/home/flip/basalt/bin/basalt"))
+    """The ``basalt`` executable, resolved.
+
+    Absolute on purpose: the subprocess runs in the engine's working directory, so a
+    relative value would be validated against caretaker's cwd and then executed relative
+    to a different one — preflight and launch would be looking at two different files.
+    """
+    return Path(_env("CARETAKER_BASALT_BIN", "/home/flip/basalt/bin/basalt")).expanduser().resolve()
 
 
 def config_path() -> Path:
     """The JSON config the supervisor reads; its ``server`` block decides the port."""
     return Path(
         _env("CARETAKER_BASALT_CONFIG", str(binary_path().parent / "basalt_config.json"))
-    )
+    ).expanduser().resolve()
 
 
 def working_dir() -> Path:
     """The supervisor's cwd: ``basalt serve`` resolves relative paths against it."""
-    return Path(_env("CARETAKER_BASALT_CWD", str(binary_path().parent)))
+    return Path(_env("CARETAKER_BASALT_CWD", str(binary_path().parent))).expanduser().resolve()
 
 
 def python_path() -> str:
@@ -156,6 +161,12 @@ def _config_document() -> dict[str, Any]:
     except OSError as exc:
         raise BasaltLifecycleError(
             f"basalt config {path} is not readable ({exc})", code=CODE_NOT_CONFIGURED
+        ) from exc
+    except UnicodeDecodeError as exc:
+        # Bytes that are not UTF-8 still have to reach the operator as a typed
+        # configuration refusal: /basalt/status is where they go to find out why.
+        raise BasaltLifecycleError(
+            f"basalt config {path} is not valid UTF-8 ({exc})", code=CODE_NOT_CONFIGURED
         ) from exc
     try:
         document = json.loads(raw)
@@ -817,7 +828,7 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
             # to release it, and the idle watcher only ages a tree that saw an ensure.
             # Shield the cleanup so the cancellation cannot cut it off half-way.
             with contextlib.suppress(Exception):
-                await asyncio.shield(_stop_tree("ensure was cancelled"))
+                await _await_shielded(_stop_tree("ensure was cancelled"))
             raise
 
         if became_ready:

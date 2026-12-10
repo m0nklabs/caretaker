@@ -949,3 +949,87 @@ async def test_a_missing_working_directory_is_refused_before_unloading(tmp_path,
         basalt_mod._validate_launch()
     assert excinfo.value.code == basalt_mod.CODE_NOT_CONFIGURED
     assert "CWD" in str(excinfo.value)
+
+
+# ── the seventh review round ─────────────────────────────────────────
+
+
+async def test_a_second_cancellation_does_not_escape_the_drain(monkeypatch):
+    """Cancel twice and the cleanup must still finish with the lock held."""
+    finished: list[int] = []
+
+    async def spawn(*args, **kwargs):
+        return _FakeProcess(exits=False)
+
+    async def no_serving():
+        return False
+
+    async def no_serves():
+        return False
+
+    async def never_ready():
+        await asyncio.sleep(3600)
+        return False
+
+    async def slow_stop(reason: str) -> bool:
+        await asyncio.sleep(0.25)
+        finished.append(1)
+        return True
+
+    async def no_op_async():
+        return None
+
+    monkeypatch.setattr(basalt_mod.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(basalt_mod, "_serving", no_serving)
+    monkeypatch.setattr(basalt_mod, "_port_serves", no_serves)
+    monkeypatch.setattr(basalt_mod, "_port_answers", no_serves)
+    monkeypatch.setattr(basalt_mod, "_validate_launch", lambda: None)
+    monkeypatch.setattr(basalt_mod, "_wait_until_ready", never_ready)
+    monkeypatch.setattr(basalt_mod, "_refuse_if_strata_warm", no_op_async)
+    monkeypatch.setattr(basalt_mod, "_unload_llama", no_op_async)
+    monkeypatch.setattr(basalt_mod, "_stop_tree", slow_stop)
+
+    task = asyncio.create_task(basalt_mod.ensure_basalt("qwen4-35b-a3b"))
+    await asyncio.sleep(0.05)
+    task.cancel()      # first: interrupts the readiness wait
+    await asyncio.sleep(0.05)
+    task.cancel()      # second: tries to interrupt the cleanup
+    with contextlib.suppress(asyncio.CancelledError, basalt_mod.BasaltLifecycleError):
+        await task
+
+    assert finished == [1], "the drain must survive repeated cancellation"
+
+
+def test_a_relative_binary_and_config_resolve_to_absolutes(monkeypatch, tmp_path):
+    """Preflight and launch must agree on which files they mean."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "bin").mkdir()
+    monkeypatch.setenv("CARETAKER_BASALT_BIN", "bin/basalt")
+    monkeypatch.setenv("CARETAKER_BASALT_CONFIG", "bin/basalt_config.json")
+
+    assert basalt_mod.binary_path().is_absolute()
+    assert basalt_mod.binary_path() == (tmp_path / "bin" / "basalt").resolve()
+    assert basalt_mod.config_path().is_absolute()
+    assert basalt_mod.config_path() == (tmp_path / "bin" / "basalt_config.json").resolve()
+
+
+async def test_a_config_that_is_not_utf8_reports_instead_of_raising(tmp_path, monkeypatch):
+    """Broken bytes are a configuration diagnosis, not an unhandled 500."""
+    config = tmp_path / "basalt_config.json"
+    config.write_bytes(b"\xff\xfe\x00not utf-8")
+    monkeypatch.setattr(basalt_mod, "base_url", _REAL_BASE_URL)
+    monkeypatch.delenv("CARETAKER_BASALT_BASE_URL", raising=False)
+    monkeypatch.setenv("CARETAKER_BASALT_CONFIG", str(config))
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        basalt_mod.base_url()
+    assert excinfo.value.code == basalt_mod.CODE_NOT_CONFIGURED
+    assert "UTF-8" in str(excinfo.value)
+
+    async def no_serves():
+        return False
+
+    monkeypatch.setattr(basalt_mod, "_port_serves", no_serves)
+    snapshot = await basalt_mod.status_basalt()
+    assert snapshot["base_url"] is None
+    assert "UTF-8" in (snapshot["config_error"] or "")
