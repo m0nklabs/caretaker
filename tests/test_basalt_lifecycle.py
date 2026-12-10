@@ -20,7 +20,6 @@ import asyncio
 import contextlib
 
 import pytest
-
 from caretaker import basalt as basalt_mod
 
 #: The undecorated resolver, captured before the fixture replaces it with a constant.
@@ -47,6 +46,8 @@ class _FakeProcess:
 def _fresh_state(monkeypatch):
     """Reset the module between tests; nothing here may leak across them."""
     basalt_mod._process = None
+    basalt_mod._pgid = None
+    basalt_mod._anchor_seen = False
     basalt_mod._owns_engine = False
     basalt_mod._ready = False
     basalt_mod._served_model = None
@@ -62,6 +63,8 @@ def _fresh_state(monkeypatch):
     monkeypatch.setattr(basalt_mod, "base_url", lambda: "http://127.0.0.1:11470")
     yield
     basalt_mod._process = None
+    basalt_mod._pgid = None
+    basalt_mod._anchor_seen = False
     basalt_mod._owns_engine = False
     basalt_mod._tail.clear()
 
@@ -264,7 +267,9 @@ async def test_idle_watcher_releases_once_the_budget_is_spent(monkeypatch):
         return {"ok": True}
 
     monkeypatch.setattr(basalt_mod, "idle_seconds", lambda: 0.2)
-    monkeypatch.setattr(basalt_mod, "release_basalt", fake_release)
+    # The watcher calls the re-checking variant, not the plain release: that is what
+    # keeps a queued stop from killing an engine an ensure refreshed in the meantime.
+    monkeypatch.setattr(basalt_mod, "_release_if_idle", fake_release)
     basalt_mod._owns_engine = True
     basalt_mod._last_use = basalt_mod.time.monotonic() - 10
 
@@ -505,3 +510,88 @@ async def test_an_import_path_for_another_interpreter_is_refused(tmp_path, monke
         basalt_mod._validate_python_path()
 
     assert excinfo.value.code == basalt_mod.CODE_NOT_CONFIGURED
+
+
+# ── the second review round: an invalid knob, a stale timer, a stale verdict ──
+
+
+async def test_an_invalid_timeout_is_refused_before_anything_is_spawned(monkeypatch):
+    """A bad budget must be found before llama is unloaded, not after the tree exists."""
+    spawned: list[int] = []
+
+    async def spawn(*args, **kwargs):
+        spawned.append(1)
+        return _FakeProcess()
+
+    async def no_serving():
+        return False
+
+    async def no_serves():
+        return False
+
+    async def no_op_async():
+        return None
+
+    monkeypatch.setattr(basalt_mod.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(basalt_mod, "_serving", no_serving)
+    monkeypatch.setattr(basalt_mod, "_port_serves", no_serves)
+    monkeypatch.setattr(basalt_mod, "_refuse_if_strata_warm", no_op_async)
+    monkeypatch.setattr(basalt_mod, "_unload_llama", no_op_async)
+    monkeypatch.setattr(basalt_mod, "ready_timeout", _raising_timeout)
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        await basalt_mod.ensure_basalt("qwen4-35b-a3b")
+
+    assert excinfo.value.code == basalt_mod.CODE_NOT_CONFIGURED
+    assert spawned == [], "an invalid budget must not leave a tree behind"
+
+
+async def _raising_timeout() -> float:
+    raise basalt_mod.BasaltLifecycleError(
+        "CARETAKER_BASALT_READY_TIMEOUT must be a number",
+        code=basalt_mod.CODE_NOT_CONFIGURED,
+    )
+
+
+async def test_the_idle_release_rechecks_after_waiting_for_the_lock(monkeypatch):
+    """A queued release must not tear down an engine an ensure just refreshed.
+
+    The watcher decides outside the lock; the ensure holds it while it starts and resets
+    the clock. Acting on the stale decision is a fresh engine killed by an old timer.
+    """
+    released: list[int] = []
+
+    async def fake_release_locked():
+        released.append(1)
+        return {"ok": True}
+
+    monkeypatch.setattr(basalt_mod, "_release_locked", fake_release_locked)
+    monkeypatch.setattr(basalt_mod, "idle_seconds", lambda: 60.0)
+    basalt_mod._owns_engine = True
+    basalt_mod._process = _FakeProcess()
+    # The ensure refreshed the clock microseconds ago, so the engine is NOT idle.
+    basalt_mod._last_use = basalt_mod.time.monotonic()
+
+    assert await basalt_mod._release_if_idle() is None
+    assert released == [], "the re-check must refuse to release a freshly used engine"
+
+    # Once the budget really has passed, the same call does release.
+    basalt_mod._last_use = basalt_mod.time.monotonic() - 120
+    assert await basalt_mod._release_if_idle() is not None
+    assert released == [1]
+
+
+async def test_status_reports_a_failed_engine_even_after_a_successful_start(monkeypatch):
+    """Readiness is a probe, not a memory of the last ensure that went well."""
+
+    async def failed():
+        return _payload("failed")
+
+    monkeypatch.setattr(basalt_mod, "_models_payload", failed)
+    basalt_mod._ready = True  # what a successful ensure left behind
+    basalt_mod._anchor_seen = True
+
+    snapshot = await basalt_mod.status_basalt()
+
+    assert snapshot["up"] is True  # the port answers; that is all "up" claims
+    assert snapshot["ready"] is False, "the status route must not repeat a stale success"

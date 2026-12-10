@@ -42,8 +42,9 @@ import os
 import signal
 import time
 from collections import deque
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import httpx
 
@@ -309,18 +310,20 @@ async def _models_payload() -> Any | None:
         return None
 
 
-async def _serving() -> bool:
-    """True only when the engine positively reports loaded **and** the KV stage ran.
+def _is_serving(payload: Any) -> bool:
+    """Judge one ``/v1/models`` answer: positively loaded **and** the KV stage ran.
 
     Both halves are required, and both are positive evidence: an allowlisted status and
     a latched anchor. Neither alone may be read as ready.
     """
-    payload = await _models_payload()
-    if payload is None:
-        return False
-    if _status_verdict(payload) is not True:
+    if payload is None or _status_verdict(payload) is not True:
         return False
     return _anchor_seen or _tail_has(SERVING_ANCHOR)
+
+
+async def _serving() -> bool:
+    """Probe the engine and judge it."""
+    return _is_serving(await _models_payload())
 
 
 async def _port_serves() -> bool:
@@ -385,6 +388,11 @@ def _validate_launch() -> None:
             code=CODE_NOT_CONFIGURED,
         )
     _validate_python_path()
+    # Every timeout is resolved *before* anything is unloaded or spawned: an invalid
+    # budget discovered during the readiness wait would surface after the tree exists,
+    # leaving an engine nobody asked to keep.
+    for resolve in (ready_timeout, stop_timeout, kill_timeout, probe_timeout):
+        resolve()
     document = _config_document()
     models = document.get("models")
     if not isinstance(models, list) or not models:
@@ -421,7 +429,7 @@ async def _capture_output(stream: asyncio.StreamReader) -> None:
                 _anchor_seen = True
     except asyncio.CancelledError:
         raise
-    except Exception:  # noqa: BLE001 — output capture must never break the lifecycle
+    except Exception:
         logger.debug("basalt output capture ended", exc_info=True)
 
 
@@ -556,7 +564,7 @@ async def _unload_llama() -> None:
     manager = _manager()
     try:
         await manager.unload()
-    except Exception as exc:  # noqa: BLE001 — any failure means it may still run
+    except Exception as exc:
         raise BasaltLifecycleError(
             f"llama-server did not unload ({exc}) — refusing to start basalt next to it",
             code=CODE_STOP_FAILED,
@@ -566,7 +574,7 @@ async def _unload_llama() -> None:
 # ── public surface ───────────────────────────────────────────────────
 
 
-def _snapshot(*, up: bool) -> dict[str, Any]:
+def _snapshot(*, up: bool, ready: bool | None = None) -> dict[str, Any]:
     """Report the surface without ever raising on an unusable knob.
 
     ``/basalt/status`` is the route an operator uses to find out *why* the engine
@@ -588,7 +596,7 @@ def _snapshot(*, up: bool) -> dict[str, Any]:
         resolved_url, config_error = None, str(exc)
     return {
         "up": bool(up),
-        "ready": _ready,
+        "ready": _ready if ready is None else ready,
         "owned": _owns_engine,
         "pid": pid,
         "model": _served_model,
@@ -608,8 +616,13 @@ def _snapshot(*, up: bool) -> dict[str, Any]:
 
 
 async def status_basalt() -> dict[str, Any]:
-    """Readiness plus the idle timer; probes the engine rather than trusting bookkeeping."""
-    return _snapshot(up=await _port_serves())
+    """Readiness plus the idle timer, from a **live** probe.
+
+    Reporting the cached ``_ready`` would keep saying "ready" after the engine crashed
+    or began reporting a failure — which is exactly when an operator reads this route.
+    """
+    payload = await _models_payload()
+    return _snapshot(up=payload is not None, ready=_is_serving(payload))
 
 
 def _reconcile_exited_tree() -> None:
@@ -756,29 +769,51 @@ async def _wait_until_ready() -> bool:
 
 async def release_basalt() -> dict[str, Any]:
     """Stop the engine this caretaker owns; refuse to touch a foreign one."""
-    global _owns_engine, _last_use, _served_model
     async with _lock:
-        if not _owns_engine or _process is None:
-            if await _port_serves():
-                raise BasaltLifecycleError(
-                    "a basalt engine is serving on "
-                    f"{base_url()} but this caretaker has no handle on it (started by "
-                    "hand or by a predecessor); its VRAM was not released",
-                    code=CODE_FOREIGN_ENGINE,
-                )
-            # Nothing running and nothing owned: an idempotent success.
-            return {"ok": True, **_snapshot(up=False)}
-        await _stop_tree("release requested")
+        return await _release_locked()
+
+
+async def _release_if_idle() -> dict[str, Any] | None:
+    """Release only if the engine is *still* idle once the lock is held.
+
+    The watcher decides from a snapshot taken without the lock, and an ensure can
+    refresh the clock while that decision waits to be acted on. Without this re-check
+    the queued release tears down an engine a caller has just asked for — a fresh start
+    killed by a stale timer.
+    """
+    async with _lock:
+        if not _owns_engine or _process is None or _last_use is None:
+            return None
+        idle = idle_seconds()
+        if idle <= 0 or (time.monotonic() - _last_use) <= idle:
+            return None
+        return await _release_locked()
+
+
+async def _release_locked() -> dict[str, Any]:
+    """The release itself; the caller holds the lifecycle lock."""
+    global _owns_engine, _last_use, _served_model
+    if not _owns_engine or _process is None:
         if await _port_serves():
             raise BasaltLifecycleError(
-                "basalt still answers after the stop — the port is served by "
-                "something this caretaker cannot see",
-                code=CODE_STOP_FAILED,
+                "a basalt engine is serving on "
+                f"{base_url()} but this caretaker has no handle on it (started by "
+                "hand or by a predecessor); its VRAM was not released",
+                code=CODE_FOREIGN_ENGINE,
             )
-        _owns_engine = False
-        _last_use = None
-        _served_model = None
+        # Nothing running and nothing owned: an idempotent success.
         return {"ok": True, **_snapshot(up=False)}
+    await _stop_tree("release requested")
+    if await _port_serves():
+        raise BasaltLifecycleError(
+            "basalt still answers after the stop — the port is served by "
+            "something this caretaker cannot see",
+            code=CODE_STOP_FAILED,
+        )
+    _owns_engine = False
+    _last_use = None
+    _served_model = None
+    return {"ok": True, **_snapshot(up=False)}
 
 
 # ── idle watcher + shutdown ──────────────────────────────────────────
@@ -789,6 +824,20 @@ def _watch_interval(idle: float) -> float:
     if idle <= 0:
         return 30.0
     return max(1.0, min(30.0, idle / 4.0))
+
+
+def _idle_expired(idle: float) -> bool:
+    """Whether the owned engine has been unused past its budget.
+
+    A *snapshot*, never the decision: the release re-checks under the lock, because by
+    the time this answer is acted on an ensure may have reset the clock.
+    """
+    return (
+        idle > 0
+        and _owns_engine
+        and _last_use is not None
+        and (time.monotonic() - _last_use) > idle
+    )
 
 
 async def _idle_watcher_loop() -> None:
@@ -803,17 +852,18 @@ async def _idle_watcher_loop() -> None:
         try:
             idle = idle_seconds()
             interval = _watch_interval(idle)
-            if idle > 0 and _owns_engine and _last_use is not None:
-                if (time.monotonic() - _last_use) > idle:
-                    await release_basalt()
-                    logger.info("basalt: released after %ss without an ensure", idle)
+            # The decision is a snapshot taken outside the lock; an ensure may have
+            # refreshed the clock while this tick waited for it, so the re-check happens
+            # inside _release_if_idle, under the stop's own lock.
+            if _idle_expired(idle) and await _release_if_idle() is not None:
+                logger.info("basalt: released after %ss without an ensure", idle)
         except BasaltLifecycleError as exc:
             if exc.code not in warned:
                 warned.add(exc.code)
                 logger.warning("basalt idle watcher: %s", exc)
         except asyncio.CancelledError:
             raise
-        except Exception:  # noqa: BLE001 — the watcher must survive its own bugs
+        except Exception:
             logger.exception("basalt idle watcher tick failed")
         await asyncio.sleep(interval)
 
