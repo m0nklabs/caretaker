@@ -33,6 +33,7 @@ class _FakeProcess:
     def __init__(self, *, exits: bool = False, pid: int = 4242) -> None:
         self.pid = pid
         self.returncode: int | None = None
+        self.stdout = None  # no output capture in these tests
         self._exits = exits
 
     async def wait(self) -> int:
@@ -122,10 +123,10 @@ async def test_a_tree_that_outlives_graceful_and_force_fails_the_stop(monkeypatc
     """E7/E8: if the group survives both signals the VRAM is still held — not a 200."""
 
     signals: list[int] = []
-    monkeypatch.setattr(
-        basalt_mod, "_signal_group", lambda proc, sig: signals.append(sig)
-    )
+    monkeypatch.setattr(basalt_mod, "_signal_group", lambda sig: signals.append(sig))
+    monkeypatch.setattr(basalt_mod, "_group_alive", lambda: True)
     basalt_mod._process = _FakeProcess(exits=False)
+    basalt_mod._pgid = 4242
     basalt_mod._owns_engine = True
 
     with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
@@ -137,18 +138,41 @@ async def test_a_tree_that_outlives_graceful_and_force_fails_the_stop(monkeypatc
 
 
 async def test_a_tree_that_exits_within_budget_is_released(monkeypatch):
-    """Steady state: one signal, the tree ends, the handle is dropped."""
+    """Steady state: one signal, the group ends, the handle is dropped."""
 
     signals: list[int] = []
-    monkeypatch.setattr(
-        basalt_mod, "_signal_group", lambda proc, sig: signals.append(sig)
-    )
+    monkeypatch.setattr(basalt_mod, "_signal_group", lambda sig: signals.append(sig))
+    monkeypatch.setattr(basalt_mod, "_group_alive", lambda: False)
     basalt_mod._process = _FakeProcess(exits=True)
+    basalt_mod._pgid = 4242
     basalt_mod._owns_engine = True
 
     assert await basalt_mod._stop_tree("test") is True
     assert len(signals) == 1
     assert basalt_mod._process is None
+    assert basalt_mod._pgid is None
+    assert basalt_mod._owns_engine is False
+
+
+async def test_a_dead_launcher_whose_group_survives_is_still_signalled(monkeypatch):
+    """The launcher is not the VRAM holder — a leaked descendant must still be stopped.
+
+    This is the case a handle-based stop reports as success while ~14 GB stays pinned:
+    the launcher exited, so "nothing to do" is exactly the wrong answer.
+    """
+
+    signals: list[int] = []
+    monkeypatch.setattr(basalt_mod, "_signal_group", lambda sig: signals.append(sig))
+    monkeypatch.setattr(basalt_mod, "_group_alive", lambda: False)
+
+    dead = _FakeProcess(exits=True)
+    dead.returncode = 1  # already exited, e.g. after a crash
+    basalt_mod._process = dead
+    basalt_mod._pgid = 4242
+    basalt_mod._owns_engine = True
+
+    assert await basalt_mod._stop_tree("launcher exited") is True
+    assert signals, "a dead launcher must not make the stop a no-op: the group is the tree"
 
 
 # ── refusals ─────────────────────────────────────────────────────────
@@ -251,18 +275,27 @@ async def test_idle_watcher_releases_once_the_budget_is_spent(monkeypatch):
 
 
 async def test_idle_watch_is_inert_without_ownership(monkeypatch):
-    """A foreign engine has no timer: the watcher must not touch it."""
+    """A foreign engine has no timer: the watcher must not touch it.
 
-    async def fail_release():
-        raise AssertionError("a foreign engine was released by the idle watcher")
+    The release is recorded rather than raised on: the watcher catches broad exceptions
+    by design, so an exception-based assertion here would be swallowed and the test
+    would pass whether or not the behaviour held.
+    """
+    called: list[int] = []
+
+    async def record_release():
+        called.append(1)
+        return {"ok": True}
 
     monkeypatch.setattr(basalt_mod, "idle_seconds", lambda: 0.2)
-    monkeypatch.setattr(basalt_mod, "release_basalt", fail_release)
+    monkeypatch.setattr(basalt_mod, "release_basalt", record_release)
     basalt_mod._owns_engine = False
     basalt_mod._last_use = None
 
     with contextlib.suppress(asyncio.TimeoutError):
         await asyncio.wait_for(basalt_mod._idle_watcher_loop(), timeout=1.0)
+
+    assert called == [], "a foreign engine must never be released by the watcher"
 
 
 async def test_shutdown_drains_an_owned_engine(monkeypatch):
@@ -330,5 +363,145 @@ async def test_a_missing_config_is_a_configuration_error_not_a_crash(monkeypatch
 
     with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
         basalt_mod.base_url()
+
+    assert excinfo.value.code == basalt_mod.CODE_NOT_CONFIGURED
+
+
+# ── the findings a review caught, pinned so they stay caught ─────────
+
+
+async def test_a_failed_status_is_not_readiness(monkeypatch):
+    """An allowlist, not a denylist: an unrecognised status must not read as ready."""
+
+    async def failed():
+        return _payload("failed")
+
+    monkeypatch.setattr(basalt_mod, "_models_payload", failed)
+    basalt_mod._anchor_seen = True  # even with the KV evidence latched
+
+    assert await basalt_mod._serving() is False
+
+
+async def test_readiness_survives_the_eviction_of_its_anchor(monkeypatch):
+    """The anchor is evidence, not diagnostics: 200 later lines must not undo it."""
+
+    async def ready():
+        return _payload("ready")
+
+    monkeypatch.setattr(basalt_mod, "_models_payload", ready)
+    basalt_mod._anchor_seen = True
+    for index in range(300):
+        basalt_mod._tail.append(f"[server] tick {index}")
+
+    assert not basalt_mod._tail_has(basalt_mod.SERVING_ANCHOR)
+    assert await basalt_mod._serving() is True
+
+
+async def test_a_crashed_tree_is_dropped_instead_of_blocking_the_next_start(monkeypatch):
+    """A dead launcher whose group is gone must not read as "still starting"."""
+    monkeypatch.setattr(basalt_mod, "_group_alive", lambda: False)
+    dead = _FakeProcess(exits=True)
+    dead.returncode = 1
+    basalt_mod._process = dead
+    basalt_mod._pgid = 4242
+    basalt_mod._owns_engine = True
+
+    basalt_mod._reconcile_exited_tree()
+
+    assert basalt_mod._process is None
+    assert basalt_mod._pgid is None
+    assert basalt_mod._owns_engine is False
+
+
+async def test_a_dead_launcher_with_a_living_group_keeps_its_ownership(monkeypatch):
+    """The other half: if the group survives, the VRAM is still held — do not forget it."""
+    monkeypatch.setattr(basalt_mod, "_group_alive", lambda: True)
+    dead = _FakeProcess(exits=True)
+    dead.returncode = 1
+    basalt_mod._process = dead
+    basalt_mod._pgid = 4242
+    basalt_mod._owns_engine = True
+
+    basalt_mod._reconcile_exited_tree()
+
+    assert basalt_mod._pgid == 4242
+    assert basalt_mod._owns_engine is True
+
+
+async def test_a_cancelled_ensure_drains_the_tree_it_spawned(monkeypatch):
+    """Cancellation is the one exit a caller will never come back to clean up."""
+    stopped: list[str] = []
+
+    async def spawn(*args, **kwargs):
+        return _FakeProcess(exits=False)
+
+    async def no_serving():
+        return False
+
+    async def no_serves():
+        return False
+
+    async def never_ready():
+        await asyncio.sleep(3600)
+        return False
+
+    async def fake_stop(reason: str) -> bool:
+        stopped.append(reason)
+        return True
+
+    async def no_op_async():
+        return None
+
+    monkeypatch.setattr(basalt_mod.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(basalt_mod, "_serving", no_serving)
+    monkeypatch.setattr(basalt_mod, "_port_serves", no_serves)
+    monkeypatch.setattr(basalt_mod, "_validate_launch", lambda: None)
+    monkeypatch.setattr(basalt_mod, "_wait_until_ready", never_ready)
+    monkeypatch.setattr(basalt_mod, "_refuse_if_strata_warm", no_op_async)
+    monkeypatch.setattr(basalt_mod, "_unload_llama", no_op_async)
+    monkeypatch.setattr(basalt_mod, "_stop_tree", fake_stop)
+
+    task = asyncio.create_task(basalt_mod.ensure_basalt("qwen4-35b-a3b"))
+    for _ in range(50):
+        await asyncio.sleep(0.01)
+        if basalt_mod._process is not None:
+            break
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+    assert stopped == ["ensure was cancelled"]
+
+
+async def test_status_reports_a_broken_config_instead_of_raising(monkeypatch):
+    """An optional third engine must be able to say why it is unusable."""
+
+    async def no_serves():
+        return False
+
+    monkeypatch.setattr(basalt_mod, "base_url", _REAL_BASE_URL)
+    monkeypatch.setattr(basalt_mod, "_port_serves", no_serves)
+    monkeypatch.delenv("CARETAKER_BASALT_BASE_URL", raising=False)
+    monkeypatch.setenv("CARETAKER_BASALT_CONFIG", "/nonexistent/basalt_config.json")
+
+    snapshot = await basalt_mod.status_basalt()
+
+    assert snapshot["base_url"] is None
+    assert "not readable" in (snapshot["config_error"] or "")
+
+
+async def test_an_import_path_for_another_interpreter_is_refused(tmp_path, monkeypatch):
+    """A 3.13 site-packages under a 3.14 interpreter fails *inside* the engine."""
+    good = tmp_path / "python3.14" / "site-packages"
+    good.mkdir(parents=True)
+    monkeypatch.setenv("CARETAKER_BASALT_PYTHONPATH", str(good))
+    basalt_mod._validate_python_path()  # must not raise
+
+    bad = tmp_path / "python3.13" / "site-packages"
+    bad.mkdir(parents=True)
+    monkeypatch.setenv("CARETAKER_BASALT_PYTHONPATH", str(bad))
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        basalt_mod._validate_python_path()
 
     assert excinfo.value.code == basalt_mod.CODE_NOT_CONFIGURED

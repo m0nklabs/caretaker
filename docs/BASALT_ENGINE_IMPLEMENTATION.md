@@ -37,12 +37,16 @@ accepts the bare port hands the gateway a dead endpoint.
 
 Readiness requires **both**:
 
-1. `GET /v1/models` answers `200` and its status is not one of `loading`, `starting`,
-   `initializing`, `placing`; and
-2. the `[server] kv` line is present in the supervisor output.
+1. `GET /v1/models` answers `200` and its status is a **positively known** serving
+   value (`ready`, `loaded`, `serving`, `idle`); and
+2. the `[server] kv` line was printed for this start.
 
-An engine that reports no status at all is **not** treated as ready: silence is not a
-claim.
+It is an allowlist, not a denylist, and that distinction is load-bearing: with a
+denylist an unknown status — `failed`, a new engine's private wording, a missing
+field — reads as ready, and `ensure` returns success after a failed load. The anchor
+is **latched** when the line is captured, because the diagnostic tail is bounded: a
+healthy engine that writes 200 more lines would otherwise "lose" the evidence that it
+ever became ready.
 
 ## The stop contract (E7 / E8)
 
@@ -107,9 +111,16 @@ All three require the caretaker key. Lifecycle refusals are `503` with a flat
 - A `SIGKILL` of caretaker itself runs no hook, so the tree survives and keeps its
   VRAM. Reclaiming it needs an ownership witness that outlives the process; until then
   a foreign engine is refused, not adopted.
+- "Gone" means the **process group** is gone, not the launcher: the launcher can exit
+  while its engine child keeps the memory. The group id is kept separately from the
+  handle for exactly that case, and a group that survives `SIGKILL` is a failed stop.
 - A start that never becomes ready is stopped before the refusal is returned, so a
   failed start does not leak a tree — but that stop takes the same E7 budget when the
-  engine was mid-placement.
+  engine was mid-placement. A **cancelled** ensure drains too, and re-raises, because
+  no caller is left to release it.
+- A crashed launcher whose group is gone is dropped on the next ensure instead of
+  blocking it; a crashed launcher whose group survives is stopped first, never
+  forgotten.
 - Basalt serves what its own config declares; the `model` field on `/basalt/ensure` is
   recorded for the status surface and cannot select a different model. A second
   controller for one process is exactly what this design avoids.

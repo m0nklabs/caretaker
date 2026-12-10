@@ -63,7 +63,12 @@ CODE_NOT_READY = "basalt_not_ready"
 READY_ANCHOR = "[server] ready"
 SERVING_ANCHOR = "[server] kv"
 
-#: Statuses a ``/v1/models`` entry may report that mean "not yet".
+#: Statuses that positively mean "serving". A status outside these sets is *not*
+#: readiness: an allowlist is the only form that cannot mistake ``failed``, a new
+#: engine's private wording, or a missing field for success.
+_READY_STATUSES = frozenset({"ready", "loaded", "serving", "idle"})
+
+#: Statuses that mean "not yet" — useful only for the message, never for a verdict.
 _NOT_READY_STATUSES = frozenset({"loading", "starting", "initializing", "placing"})
 
 TAIL_LINES = 200
@@ -220,6 +225,15 @@ def probe_timeout() -> float:
 # ── state ────────────────────────────────────────────────────────────
 
 _process: asyncio.subprocess.Process | None = None
+#: The process group established at spawn. Kept separately from ``_process`` because
+#: the launcher can exit while its engine descendant is still alive — and that
+#: descendant is the one holding the VRAM, so the group must outlive the handle.
+_pgid: int | None = None
+#: Latched readiness evidence. The diagnostic tail is bounded and evicts old lines, so
+#: "the KV line was printed" cannot be answered by the tail alone once a long-running
+#: engine has written 200 more lines: a healthy engine would then be reported as
+#: starting. Reset on every start and stop.
+_anchor_seen = False
 _owns_engine = False
 _ready = False
 _served_model: str | None = None
@@ -256,9 +270,11 @@ def _tail_has(anchor: str) -> bool:
 def _status_verdict(payload: Any) -> bool | None:
     """Read the engine's own "am I ready" answer.
 
-    ``True`` when it says it is not loading, ``False`` when it says it still is, and
-    ``None`` when it does not say — in which case the caller falls back to the output
-    anchor rather than guessing. A missing status must never read as ready.
+    ``True`` only for a status that positively says serving, ``False`` for one that
+    says it is still working, and ``None`` when it says something we do not recognise
+    or nothing at all. ``None`` is deliberately *not* success: an allowlist cannot be
+    talked into "ready" by a status this code has never seen, which is how a failed
+    load used to read as a healthy one.
     """
     entries = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(entries, list) or not entries:
@@ -267,12 +283,14 @@ def _status_verdict(payload: Any) -> bool | None:
     if not isinstance(first, dict):
         return None
     status = first.get("status")
-    if isinstance(status, dict):
-        value = status.get("value")
-        if isinstance(value, str):
-            return value.strip().lower() not in _NOT_READY_STATUSES
-    if isinstance(status, str):
-        return status.strip().lower() not in _NOT_READY_STATUSES
+    value = status.get("value") if isinstance(status, dict) else status
+    if not isinstance(value, str):
+        return None
+    normalised = value.strip().lower()
+    if normalised in _READY_STATUSES:
+        return True
+    if normalised in _NOT_READY_STATUSES:
+        return False
     return None
 
 
@@ -292,21 +310,17 @@ async def _models_payload() -> Any | None:
 
 
 async def _serving() -> bool:
-    """True only when the engine reports loaded **and** its output completed the KV stage."""
+    """True only when the engine positively reports loaded **and** the KV stage ran.
+
+    Both halves are required, and both are positive evidence: an allowlisted status and
+    a latched anchor. Neither alone may be read as ready.
+    """
     payload = await _models_payload()
     if payload is None:
         return False
-    verdict = _status_verdict(payload)
-    if verdict is False:
+    if _status_verdict(payload) is not True:
         return False
-    if verdict is None and not _tail_has(SERVING_ANCHOR):
-        # It does not say, and the output does not prove it either: not ready.
-        return False
-    if not _tail_has(SERVING_ANCHOR):
-        # The status alone is not enough on a cold start: the engine answers
-        # /v1/models before the KV allocation finishes.
-        return False
-    return True
+    return _anchor_seen or _tail_has(SERVING_ANCHOR)
 
 
 async def _port_serves() -> bool:
@@ -338,6 +352,31 @@ def _spawn_env() -> dict[str, str]:
     return env
 
 
+def _validate_python_path() -> None:
+    """Reject an import path that cannot belong to the interpreter the engine embeds.
+
+    The binary embeds CPython and imports ``serve.server`` from ``PYTHONPATH``, so a
+    path for a different minor version passes every other check and then fails *inside*
+    the engine — after llama-server has already been unloaded for the start. Catching it
+    here costs one ``isdir`` and keeps a misconfiguration from becoming an outage.
+    """
+    expected = _env("CARETAKER_BASALT_PYTHON_VERSION", "3.14")
+    for entry in python_path().split(os.pathsep):
+        candidate = Path(entry)
+        if not entry or not candidate.is_dir():
+            raise BasaltLifecycleError(
+                f"CARETAKER_BASALT_PYTHONPATH entry {entry!r} is not a directory",
+                code=CODE_NOT_CONFIGURED,
+            )
+        for part in candidate.parts:
+            if part.startswith("python3.") and part != f"python{expected}":
+                raise BasaltLifecycleError(
+                    f"CARETAKER_BASALT_PYTHONPATH points at {part} packages but the "
+                    f"engine runs python{expected}",
+                    code=CODE_NOT_CONFIGURED,
+                )
+
+
 def _validate_launch() -> None:
     path = binary_path()
     if not path.is_file() or not os.access(path, os.X_OK):
@@ -345,6 +384,7 @@ def _validate_launch() -> None:
             f"basalt binary {path} is missing or not executable",
             code=CODE_NOT_CONFIGURED,
         )
+    _validate_python_path()
     document = _config_document()
     models = document.get("models")
     if not isinstance(models, list) or not models:
@@ -364,77 +404,127 @@ def _validate_launch() -> None:
 
 
 async def _capture_output(stream: asyncio.StreamReader) -> None:
-    """Keep the supervisor's recent output so readiness and failures are explainable."""
+    """Keep the supervisor's recent output, and latch the one line readiness needs.
+
+    The tail is diagnostics and is bounded; the anchor is evidence and must survive the
+    eviction of the line that carried it.
+    """
+    global _anchor_seen
     try:
         while True:
             line = await stream.readline()
             if not line:
                 return
-            _tail.append(line.decode("utf-8", "replace").rstrip())
+            text = line.decode("utf-8", "replace").rstrip()
+            _tail.append(text)
+            if SERVING_ANCHOR in text:
+                _anchor_seen = True
     except asyncio.CancelledError:
         raise
     except Exception:  # noqa: BLE001 — output capture must never break the lifecycle
         logger.debug("basalt output capture ended", exc_info=True)
 
 
-def _signal_group(proc: asyncio.subprocess.Process, sig: int) -> None:
+def _group_alive() -> bool:
+    """Whether anything in the spawned group still exists.
+
+    The launcher can exit while its engine descendant lives on, and *that* descendant
+    holds the VRAM — so "is it gone" has to be asked of the group, not of the handle.
+    """
+    if _pgid is None:
+        return False
+    try:
+        os.killpg(_pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # it exists; we simply may not signal it
+    return True
+
+
+def _signal_group(sig: int) -> None:
     """Signal the whole tree, never one pid.
 
-    The engine is a *child of the supervisor*, so signalling the supervisor alone
-    would leave the VRAM holder behind. ``start_new_session=True`` at spawn makes the
-    group id equal to the supervisor pid, so ``killpg`` reaches both by construction.
+    ``start_new_session=True`` at spawn makes the group id equal to the launcher pid,
+    so ``killpg`` reaches the engine descendant too — including after the launcher has
+    exited, which is precisely the case that used to leak its memory.
     """
-    if proc.returncode is not None:
+    if _pgid is None:
         return
     with contextlib.suppress(ProcessLookupError, PermissionError):
-        os.killpg(os.getpgid(proc.pid), sig)
+        os.killpg(_pgid, sig)
 
 
-async def _wait_gone(proc: asyncio.subprocess.Process, budget: float) -> bool:
-    """Wait for the tree's top process to end, up to ``budget``."""
-    try:
-        await asyncio.wait_for(proc.wait(), timeout=budget)
-    except (TimeoutError, asyncio.TimeoutError):
+async def _wait_group_gone(budget: float) -> bool:
+    """Wait for the entire group to disappear, up to ``budget``.
+
+    Waiting on the launcher alone is not enough: it is a member of the group, so group
+    disappearance implies the launcher ended *and* nothing of the engine survived.
+    """
+    if _pgid is None:
+        proc = _process
+        if proc is None:
+            return True
+        with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
+            await asyncio.wait_for(proc.wait(), timeout=budget)
+            return proc.returncode is not None
         return False
+    deadline = time.monotonic() + budget
+    while _group_alive():
+        if time.monotonic() >= deadline:
+            return False
+        await asyncio.sleep(0.1)
     return True
 
 
 async def _stop_tree(reason: str) -> bool:
-    """Stop the owned tree and report whether it is really gone.
+    """Stop the owned tree and report whether its **group** is really gone.
 
     The escalation is deliberately shaped by the measurements: one ``SIGTERM``, then
     the full ``stop_timeout`` budget for a *cancelled start* to finish its load and
     release its own memory (the E7 window), then ``SIGKILL``. A second ``SIGTERM`` is
     not sent early — the supervisor documents ``Ctrl+C again to force``, and forcing
     during placement is exactly what the budget exists to avoid.
+
+    Two things this must not get wrong, because both are silent VRAM leaks:
+
+    * the launcher exiting is not the tree exiting — its engine child is what holds the
+      memory, so the signal goes to the group even when the handle already ended;
+    * a group that still exists after ``SIGKILL`` is a failed stop, never a release.
     """
-    global _process, _capture_task, _ready
-    proc = _process
-    if proc is None:
+    global _process, _capture_task, _ready, _pgid, _anchor_seen, _owns_engine
+    if _process is None and _pgid is None:
         _ready = False
         return True
-    if proc.returncode is None:
-        logger.info("basalt: stopping the engine (%s)", reason)
-        _signal_group(proc, signal.SIGTERM)
-        if not await _wait_gone(proc, stop_timeout()):
-            logger.warning(
-                "basalt: the tree outlived its %ss budget after SIGTERM — forcing",
-                stop_timeout(),
+    logger.info("basalt: stopping the engine (%s)", reason)
+    _signal_group(signal.SIGTERM)
+    if not await _wait_group_gone(stop_timeout()):
+        logger.warning(
+            "basalt: the tree outlived its %ss budget after SIGTERM — forcing",
+            stop_timeout(),
+        )
+        _signal_group(signal.SIGKILL)
+        if not await _wait_group_gone(kill_timeout()):
+            raise BasaltLifecycleError(
+                "basalt did not stop: its process group survived SIGKILL, so its "
+                "VRAM is still held",
+                code=CODE_STOP_FAILED,
             )
-            _signal_group(proc, signal.SIGKILL)
-            if not await _wait_gone(proc, kill_timeout()):
-                raise BasaltLifecycleError(
-                    "basalt did not stop: the process group survived SIGKILL, so its "
-                    "VRAM is still held",
-                    code=CODE_STOP_FAILED,
-                )
+    proc, _process = _process, None
+    if proc is not None and proc.returncode is None:
+        # Reap the launcher so it does not linger as a zombie now that the group is
+        # gone; a failure here cannot hold VRAM, so it is not worth raising.
+        with contextlib.suppress(TimeoutError, asyncio.TimeoutError, ProcessLookupError):
+            await asyncio.wait_for(proc.wait(), timeout=kill_timeout())
     if _capture_task is not None:
         _capture_task.cancel()
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await _capture_task
         _capture_task = None
-    _process = None
+    _pgid = None
+    _anchor_seen = False
     _ready = False
+    _owns_engine = False
     return True
 
 
@@ -489,6 +579,13 @@ def _snapshot(*, up: bool) -> dict[str, Any]:
     except BasaltLifecycleError as exc:
         idle, idle_error = None, str(exc)
     pid = _process.pid if _process is not None and _process.returncode is None else None
+    try:
+        resolved_url: str | None = base_url()
+        config_error: str | None = None
+    except BasaltLifecycleError as exc:
+        # Basalt is an optional third engine: a host without its config must still be
+        # able to ask /basalt/status *why* it is unusable, instead of getting a 500.
+        resolved_url, config_error = None, str(exc)
     return {
         "up": bool(up),
         "ready": _ready,
@@ -502,7 +599,8 @@ def _snapshot(*, up: bool) -> dict[str, Any]:
             if _last_use is None or idle is None or idle <= 0
             else max(0.0, idle - (time.monotonic() - _last_use))
         ),
-        "base_url": base_url(),
+        "base_url": resolved_url,
+        "config_error": config_error,
         "binary": str(binary_path()),
         "config": str(config_path()),
         "tail": list(_tail)[-10:],
@@ -514,6 +612,30 @@ async def status_basalt() -> dict[str, Any]:
     return _snapshot(up=await _port_serves())
 
 
+def _reconcile_exited_tree() -> None:
+    """Forget an owned tree whose launcher exited and whose group is gone.
+
+    A crash after a successful start leaves a dead handle behind. Treating that as
+    "still starting" would refuse every later ensure until something else cleaned it
+    up — and nothing else owns it. The group check keeps the dangerous case honest: if
+    the group survives, the engine still holds VRAM and the stop path must run instead.
+    """
+    global _process, _owns_engine, _ready, _pgid, _anchor_seen
+    if not _owns_engine or _process is None or _process.returncode is None:
+        return
+    if _group_alive():
+        return
+    logger.warning(
+        "basalt: the engine exited on its own (code %s); dropping the handle",
+        _process.returncode,
+    )
+    _process = None
+    _pgid = None
+    _anchor_seen = False
+    _ready = False
+    _owns_engine = False
+
+
 async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
     """Start the engine if it is not serving; idempotent.
 
@@ -521,12 +643,19 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
     the failure mode that leaves one orphaned group holding the VRAM.
     """
     global _owns_engine, _served_model, _last_use, _ready, _process, _capture_task
+    global _pgid, _anchor_seen
     async with _lock:
         if await _serving():
             _last_use = time.monotonic()
             _served_model = model or _served_model
             _ready = True
             return {"ok": True, **_snapshot(up=True)}
+
+        _reconcile_exited_tree()
+        if _owns_engine and _process is not None and _process.returncode is not None:
+            # The launcher ended but its group survives: a descendant is holding VRAM
+            # with nobody left to reap it. Clean that up instead of refusing forever.
+            await _stop_tree("launcher exited while its engine survived")
 
         if _owns_engine and _process is not None:
             # We hold a tree that is not ready (still loading, or wedged). Starting a
@@ -573,12 +702,26 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
         _process = proc
         _owns_engine = True
         _ready = False
+        # start_new_session makes the launcher the process-group leader, so its pid *is*
+        # the group id we signal later — including after the launcher itself has exited.
+        _pgid = proc.pid
+        _anchor_seen = False
         if proc.stdout is not None:
             _capture_task = asyncio.create_task(
                 _capture_output(proc.stdout), name="basalt-output"
             )
 
-        if await _wait_until_ready():
+        try:
+            became_ready = await _wait_until_ready()
+        except asyncio.CancelledError:
+            # A cancelled ensure must not leave an owned tree behind: no caller is left
+            # to release it, and the idle watcher only ages a tree that saw an ensure.
+            # Shield the cleanup so the cancellation cannot cut it off half-way.
+            with contextlib.suppress(Exception):
+                await asyncio.shield(_stop_tree("ensure was cancelled"))
+            raise
+
+        if became_ready:
             _last_use = time.monotonic()
             _served_model = model
             _ready = True
