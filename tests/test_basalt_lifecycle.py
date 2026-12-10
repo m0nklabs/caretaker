@@ -1089,3 +1089,42 @@ async def test_status_does_not_let_a_dead_tree_vouch_for_a_stranger(monkeypatch)
     assert snapshot["up"] is True        # something answers
     assert snapshot["owned"] is False    # but it is not ours any more
     assert snapshot["ready"] is False    # and a dead tree's anchor does not vouch for it
+
+
+# ── the ninth review round ───────────────────────────────────────────
+
+
+async def test_status_ignores_a_dead_trees_kv_line(monkeypatch):
+    """The latch is not the only leftover: the raw KV line must not vouch either."""
+
+    async def ready_payload():
+        return _payload("ready")
+
+    monkeypatch.setattr(basalt_mod, "_models_payload", ready_payload)
+    monkeypatch.setattr(basalt_mod, "_group_alive", lambda: False)
+    dead = _FakeProcess(exits=True)
+    dead.returncode = 1
+    basalt_mod._process = dead
+    basalt_mod._pgid = 4242
+    basalt_mod._owns_engine = True
+    basalt_mod._anchor_seen = True
+    basalt_mod._tail.append("[server] kv       0.1GiB cuda1 slots=1x262144")
+
+    snapshot = await basalt_mod.status_basalt()
+
+    assert snapshot["up"] is True
+    assert snapshot["ready"] is False, "a dead tree's output must not vouch for a stranger"
+    assert basalt_mod._tail_has(basalt_mod.SERVING_ANCHOR) is False
+
+
+def test_a_nested_versioned_path_with_the_wrong_inner_version_is_refused(tmp_path, monkeypatch):
+    """The nearest versioned directory decides: an outer match proves nothing."""
+    nested = tmp_path / "python3.14" / "archive" / "python3.13" / "site-packages"
+    nested.mkdir(parents=True)
+    monkeypatch.setenv("CARETAKER_BASALT_PYTHONPATH", str(nested))
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        basalt_mod._validate_python_path()
+
+    assert excinfo.value.code == basalt_mod.CODE_NOT_CONFIGURED
+    assert "python3.13" in str(excinfo.value)

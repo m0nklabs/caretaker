@@ -421,7 +421,10 @@ def _validate_python_path() -> None:
                 f"site-packages path; expected .../{wanted}/site-packages",
                 code=CODE_NOT_CONFIGURED,
             )
-        if wanted not in versions:
+        # `versions[-1]` is the nearest versioned directory in the path, and that is the
+        # one the packages belong to: `/opt/python3.14/archive/python3.13/site-packages`
+        # contains both names, and only the inner one says what was compiled.
+        if versions[-1] != wanted:
             raise BasaltLifecycleError(
                 f"CARETAKER_BASALT_PYTHONPATH points at {versions[-1]} packages but the "
                 f"engine runs {wanted}",
@@ -748,6 +751,9 @@ def _reconcile_exited_tree() -> None:
     _anchor_seen = False
     _ready = False
     _owns_engine = False
+    # The output belongs to the tree that died: a KV line left in the tail would let a
+    # replacement that we did not start read as ready.
+    _tail.clear()
 
 
 async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
