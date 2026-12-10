@@ -882,3 +882,70 @@ async def test_release_refuses_when_a_listener_answers_without_a_basalt_body(mon
         await basalt_mod.release_basalt()
 
     assert excinfo.value.code == basalt_mod.CODE_FOREIGN_ENGINE
+
+
+# ── the sixth review round ───────────────────────────────────────────
+
+
+async def test_cancellation_while_cleaning_a_dead_launcher_still_escalates(monkeypatch):
+    """The dead-launcher branch is a stop too: cancel it and the VRAM stays held."""
+    finished: list[int] = []
+
+    async def no_serving():
+        return False
+
+    async def no_serves():
+        return False
+
+    async def slow_stop(reason: str) -> bool:
+        await asyncio.sleep(0.2)
+        finished.append(1)
+        return True
+
+    monkeypatch.setattr(basalt_mod, "_serving", no_serving)
+    monkeypatch.setattr(basalt_mod, "_port_answers", no_serves)
+    monkeypatch.setattr(basalt_mod, "_group_alive", lambda: True)
+    monkeypatch.setattr(basalt_mod, "_stop_tree", slow_stop)
+
+    dead = _FakeProcess(exits=True)
+    dead.returncode = 1
+    basalt_mod._process = dead
+    basalt_mod._pgid = 4242
+    basalt_mod._owns_engine = True
+
+    task = asyncio.create_task(basalt_mod.ensure_basalt("qwen4-35b-a3b"))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError, basalt_mod.BasaltLifecycleError):
+        await task
+
+    assert finished == [1], "the dead-launcher cleanup must finish before the lock returns"
+
+
+async def test_a_missing_working_directory_is_refused_before_unloading(tmp_path, monkeypatch):
+    """A bad cwd fails subprocess creation — after llama is already gone."""
+    binary = tmp_path / "basalt"
+    binary.write_text("#!/bin/sh\n", encoding="utf-8")
+    binary.chmod(0o755)
+    model = tmp_path / "model.basalt"
+    model.write_text("", encoding="utf-8")
+    config = tmp_path / "basalt_config.json"
+    config.write_text(
+        json.dumps({"models": [{"model": str(model)}], "server": {"port": 11470}}),
+        encoding="utf-8",
+    )
+    site_packages = tmp_path / "python3.14" / "site-packages"
+    site_packages.mkdir(parents=True)
+    monkeypatch.setenv("CARETAKER_BASALT_BIN", str(binary))
+    monkeypatch.setenv("CARETAKER_BASALT_CONFIG", str(config))
+    monkeypatch.setenv("CARETAKER_BASALT_PYTHONPATH", str(site_packages))
+    monkeypatch.setattr(basalt_mod, "base_url", _REAL_BASE_URL)
+    monkeypatch.delenv("CARETAKER_BASALT_BASE_URL", raising=False)
+
+    basalt_mod._validate_launch()  # a real directory works
+
+    monkeypatch.setenv("CARETAKER_BASALT_CWD", str(tmp_path / "absent"))
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        basalt_mod._validate_launch()
+    assert excinfo.value.code == basalt_mod.CODE_NOT_CONFIGURED
+    assert "CWD" in str(excinfo.value)

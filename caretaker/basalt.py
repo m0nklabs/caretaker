@@ -417,6 +417,14 @@ def _validate_launch() -> None:
             f"basalt binary {path} is missing or not executable",
             code=CODE_NOT_CONFIGURED,
         )
+    cwd = working_dir()
+    if not cwd.is_dir():
+        # Every relative path inside the engine config resolves here, and subprocess
+        # creation fails on a bad cwd — but only *after* llama has been unloaded.
+        raise BasaltLifecycleError(
+            f"CARETAKER_BASALT_CWD {cwd} is not a directory",
+            code=CODE_NOT_CONFIGURED,
+        )
     _validate_python_path()
     # Every timeout is resolved *before* anything is unloaded or spawned: an invalid
     # budget discovered during the readiness wait would surface after the tree exists,
@@ -744,7 +752,9 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
         if _owns_engine and _process is not None and _process.returncode is not None:
             # The launcher ended but its group survives: a descendant is holding VRAM
             # with nobody left to reap it. Clean that up instead of refusing forever.
-            await _stop_tree("launcher exited while its engine survived")
+            await _await_shielded(
+                _stop_tree("launcher exited while its engine survived")
+            )
 
         if _owns_engine and _process is not None:
             # We hold a tree that is not ready (still loading, or wedged). Starting a
