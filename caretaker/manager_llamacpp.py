@@ -879,7 +879,10 @@ def _is_non_empty_string(value: object) -> bool:
 # The identity the rest of the system keys on is ``(name, engine)`` — never the
 # file that declared the entry — so the future second models file
 # (``models.strata.settings.yaml``) merges on that pair, not on the name.
-KNOWN_MODEL_ENGINES: tuple[str, ...] = ("llama", "strata")
+KNOWN_MODEL_ENGINES: tuple[str, ...] = ("llama", "strata", "basalt")
+    # `basalt` joined the set with its own lifecycle surface (caretaker#66): the
+    # catalogue must recognise the engine name even though the engine is started by
+    # `/basalt/ensure` and not by this manager.
 # The engine an entry is served by when it declares none: the historical flat
 # form, and the reason a plain entry needs no ``engines`` block at all.
 DEFAULT_MODEL_ENGINE = "llama"
@@ -1007,7 +1010,8 @@ def _kind_field_errors(label: str, entry: dict, *, kind: str) -> list[str]:
     same rules: a ``strata`` variant is a ``strata`` entry.
 
     ``llama`` requires a GGUF ``path``; ``strata`` requires ``engine`` and
-    ``strata.data_dir`` and has no ``path`` at all; anything else is refused
+    ``strata.data_dir`` and has no ``path`` at all; ``basalt`` requires nothing because
+      its engine reads its own config, and anything else is refused
     rather than silently defaulted — a typo must not turn a Strata model into a
     llama entry that then fails at switch time.
     """
@@ -1022,6 +1026,14 @@ def _kind_field_errors(label: str, entry: dict, *, kind: str) -> list[str]:
         data_dir = strata.get("data_dir") if isinstance(strata, dict) else None
         if not _is_non_empty_string(data_dir):
             errors.append(f"{label} (kind: strata) has no non-empty string 'strata.data_dir'")
+    elif kind == "basalt":
+        # A basalt variant names the engine and nothing else: the engine serves what its
+        # own JSON config declares, so the catalogue has no launch fields to require. A
+        # nested block is allowed but must be a mapping, so a typo is refused instead of
+        # silently ignored.
+        nested = entry.get("basalt")
+        if nested is not None and not isinstance(nested, dict):
+            errors.append(f"{label} (kind: basalt) has a non-mapping 'basalt' block")
     else:
         errors.append(f"{label} has unknown kind {kind!r}: expected {_expected_engines()}")
     return errors
