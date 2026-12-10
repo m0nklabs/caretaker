@@ -150,7 +150,15 @@ def python_path() -> str:
     this it cannot start at all (measured: an immediate ``ModuleNotFoundError``).
     """
     default = str(working_dir() / ".venv" / "lib" / "python3.14" / "site-packages")
-    return _env("CARETAKER_BASALT_PYTHONPATH", default)
+    raw = _env("CARETAKER_BASALT_PYTHONPATH", default)
+    # Absolute entries only: the subprocess runs in the engine's directory, so a relative
+    # entry would be validated here and imported there — two different trees.
+    entries = [
+        str(Path(entry).expanduser().resolve())
+        for entry in raw.split(os.pathsep)
+        if entry.strip()
+    ]
+    return os.pathsep.join(entries)
 
 
 def _config_document() -> dict[str, Any]:
@@ -552,17 +560,24 @@ async def _await_shielded(coro: Any) -> Any:
     A cancellation arriving mid-escalation (SIGTERM sent, SIGKILL not yet reached) would
     otherwise hand the lifecycle lock back while the tree still holds its VRAM — and with
     the idle release disabled nothing comes back for it.
+
+    Cancellations are absorbed in a loop rather than once: a caller that is cancelled
+    again while the cleanup is finishing would otherwise cut the *recovery* await short,
+    which is the same leak one step later.
     """
     task = asyncio.create_task(coro)
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        current = asyncio.current_task()
-        if current is not None:
-            current.uncancel()
-        with contextlib.suppress(Exception):
-            await task
-        raise
+    current = asyncio.current_task()
+    interrupted = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            interrupted = True
+            if current is not None:
+                current.uncancel()
+    if interrupted:
+        raise asyncio.CancelledError()
+    return task.result()
 
 
 async def _stop_tree(reason: str) -> bool:
@@ -704,6 +719,9 @@ async def status_basalt() -> dict[str, Any]:
     Reporting the cached ``_ready`` would keep saying "ready" after the engine crashed
     or began reporting a failure — which is exactly when an operator reads this route.
     """
+    # Reconcile before reporting: a crashed tree keeps its handle and its latched anchor,
+    # and both would vouch for whatever answers on the port next.
+    _reconcile_exited_tree()
     payload = await _models_payload()
     return _snapshot(up=payload is not None, ready=_is_serving(payload))
 

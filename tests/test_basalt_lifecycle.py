@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+from pathlib import Path
 
 import pytest
 from caretaker import basalt as basalt_mod
@@ -1033,3 +1034,58 @@ async def test_a_config_that_is_not_utf8_reports_instead_of_raising(tmp_path, mo
     snapshot = await basalt_mod.status_basalt()
     assert snapshot["base_url"] is None
     assert "UTF-8" in (snapshot["config_error"] or "")
+
+
+# ── the eighth review round ──────────────────────────────────────────
+
+
+async def test_a_third_cancellation_during_recovery_still_finishes_the_cleanup(monkeypatch):
+    """Each extra cancellation must be absorbed, not passed into the running stop."""
+    finished: list[int] = []
+
+    async def slow_coro():
+        await asyncio.sleep(0.3)
+        finished.append(1)
+        return True
+
+    task = asyncio.create_task(basalt_mod._await_shielded(slow_coro()))
+    for _ in range(3):
+        await asyncio.sleep(0.05)
+        task.cancel()
+
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+    assert finished == [1], "repeated cancellation must not cut the cleanup short"
+
+
+def test_python_path_entries_become_absolute(monkeypatch, tmp_path):
+    """A relative entry would be validated here and imported in the engine's directory."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "python3.14" / "site-packages").mkdir(parents=True)
+    monkeypatch.setenv("CARETAKER_BASALT_PYTHONPATH", "python3.14/site-packages")
+
+    entries = basalt_mod.python_path().split(":")
+    assert entries and all(Path(entry).is_absolute() for entry in entries), entries
+
+
+async def test_status_does_not_let_a_dead_tree_vouch_for_a_stranger(monkeypatch):
+    """A crashed owner keeps its anchor; status must reconcile before using it."""
+
+    async def ready_payload():
+        return _payload("ready")
+
+    monkeypatch.setattr(basalt_mod, "_models_payload", ready_payload)
+    monkeypatch.setattr(basalt_mod, "_group_alive", lambda: False)
+    dead = _FakeProcess(exits=True)
+    dead.returncode = 1
+    basalt_mod._process = dead
+    basalt_mod._pgid = 4242
+    basalt_mod._owns_engine = True
+    basalt_mod._anchor_seen = True
+
+    snapshot = await basalt_mod.status_basalt()
+
+    assert snapshot["up"] is True        # something answers
+    assert snapshot["owned"] is False    # but it is not ours any more
+    assert snapshot["ready"] is False    # and a dead tree's anchor does not vouch for it
