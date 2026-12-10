@@ -25,12 +25,14 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 import yaml
 from caretaker.manager_llamacpp import (
     Caretaker,
     LlamaLaunchConfigError,
+    ModelMismatchError,
     UnsupportedModelEngineError,
 )
 from caretaker.server import app, init
@@ -265,27 +267,126 @@ def test_api_ensure_resolves_an_alias_after_the_lifecycle_lock_reload(
     assert process.events.count("start") == 1
 
 
-def test_api_ensure_refuses_an_engines_entry_this_surface_cannot_launch(
+def test_api_ensure_launches_the_llama_variant_of_an_engines_entry(
     tmp_path: Path,
     isolated_paths: None,
     injection_reset: None,
 ) -> None:
-    """A llama-default ``engines`` entry has no flat llama path: typed, not 500.
+    """An ``engines`` entry that declares a llama variant IS launchable here (#69).
 
-    Variant routing beyond the entry's default engine is #46's next step; until
-    it exists, saying so (409 ``model_entry_not_launchable``) is honest. What
-    must not happen is the old ``KeyError: 'path'`` 500 or a stopped backend.
+    Before this, the surface read the ENTRY — which has no llama ``path`` — and refused
+    a variant it could have launched, so ``<model>@llama`` could never exist for a model
+    that also serves strata. The args must come from the variant.
     """
     mgr, process = _manager(tmp_path, {NAME: ENGINES_LLAMA_DEFAULT})
+    init(mgr)
+    # The fake backend answers no /props; the identity check is not what this test is
+    # about. It gets its own coverage in test_phase_a/test_manager*.
+    mgr._verify_loaded_model = AsyncMock(return_value=LLAMA_PATH)
+
+    resp = _post_ensure(NAME)
+
+    assert resp.status_code == 200, resp.text
+    assert process.events, "the llama engine was not started"
+    assert LLAMA_PATH in mgr._build_args_string(mgr.build_runtime_config(NAME))[0]
+
+
+async def test_the_identity_check_verifies_against_the_variant_path(
+    tmp_path: Path,
+    isolated_paths: None,
+) -> None:
+    """The real `/props` verifier must accept a backend serving the variant's GGUF.
+
+    The launch tests mock this check, so without this one the variant-path change in
+    ``_verify_loaded_model`` could be reverted unnoticed: the expected path would come
+    from the entry (empty for an `engines` entry), and every successful launch would be
+    rejected as a mismatch after the model was already running.
+    """
+    variant_entry = {
+        "default_engine": "strata",
+        "engines": {
+            "strata": {"engine": "strata", "strata": {"data_dir": STRATA_DATA_DIR}},
+            "llama": {"path": LLAMA_PATH},
+        },
+    }
+    mgr, _process = _manager(tmp_path, {NAME: variant_entry})
+    mgr._fetch_props = AsyncMock(return_value={"model_path": LLAMA_PATH})
+
+    assert await mgr._verify_loaded_model(NAME) == LLAMA_PATH
+
+
+async def test_the_identity_check_still_rejects_a_different_backend_model(
+    tmp_path: Path,
+    isolated_paths: None,
+) -> None:
+    """A backend serving another GGUF is still a mismatch — the check did not go soft."""
+    variant_entry = {
+        "default_engine": "strata",
+        "engines": {
+            "strata": {"engine": "strata", "strata": {"data_dir": STRATA_DATA_DIR}},
+            "llama": {"path": LLAMA_PATH},
+        },
+    }
+    mgr, _process = _manager(tmp_path, {NAME: variant_entry})
+    mgr._fetch_props = AsyncMock(return_value={"model_path": "/home/flip/models/other.gguf"})
+
+    with pytest.raises(ModelMismatchError):
+        await mgr._verify_loaded_model(NAME)
+
+
+def test_the_llama_variant_args_carry_the_profiles_load_critical_flags(
+    tmp_path: Path,
+    isolated_paths: None,
+) -> None:
+    """The variant's ``extra_args`` reach llama-server verbatim, ``--cpu-moe`` included.
+
+    The qwen4 llama profile only fits the cards because ``--cpu-moe`` keeps the experts
+    on the CPU and ``-ot per_layer_token_embd=`` keeps the PLE table out of VRAM. If this
+    surface normalised or filtered them, the load would OOM and look like a bad profile
+    instead of a dropped flag (the engine tuner's warning, 2026-12-10).
+    """
+    variant_entry = {
+        "default_engine": "strata",
+        "engines": {
+            "strata": {"engine": "strata", "strata": {"data_dir": STRATA_DATA_DIR}},
+            "llama": {
+                "path": LLAMA_PATH,
+                "context": 262144,
+                "ngl": 99,
+                "kv_type": "q8_0",
+                "extra_args": "-b 4096 -ub 1024 --cpu-moe --moe-cache-mib 9000 --jinja "
+                "-fa on --load-mode mmap --lazy-mode on -ot per_layer_token_embd=",
+            },
+        },
+    }
+    mgr, _process = _manager(tmp_path, {NAME: variant_entry})
+
+    args, _env = mgr._build_args_string(mgr.build_runtime_config(NAME))
+
+    assert "--cpu-moe" in args
+    assert "-ot per_layer_token_embd=" in args, "the trailing '=' is part of the flag"
+    assert LLAMA_PATH in args
+
+
+def test_api_ensure_refuses_an_engines_entry_without_a_llama_variant(
+    tmp_path: Path,
+    isolated_paths: None,
+    injection_reset: None,
+) -> None:
+    """A strata-only ``engines`` entry must still never reach the llama args builder."""
+    strata_only = {
+        "default_engine": "strata",
+        "engines": {"strata": {"engine": "strata", "strata": {"data_dir": STRATA_DATA_DIR}}},
+    }
+    mgr, process = _manager(tmp_path, {NAME: strata_only})
     init(mgr)
 
     resp = _post_ensure(NAME)
 
     assert resp.status_code == 409, resp.text
     body = resp.json()
-    assert body["error"] == "model_entry_not_launchable"
-    assert body["model"] == NAME
-    assert "path" in body["message"]
+    assert body["error"] == "model_engine_not_served"
+    assert body["engine"] == "strata"
     assert process.events == []
 
 
@@ -309,14 +410,32 @@ async def test_switch_model_refuses_a_strata_entry_before_any_engine_action(
     assert mgr.current_model is None
 
 
-async def test_switch_model_refuses_an_engines_entry_without_a_flat_llama_path(
+async def test_switch_model_accepts_an_engines_entry_that_declares_llama(
     tmp_path: Path,
     isolated_paths: None,
 ) -> None:
-    """A llama-default ``engines`` entry is refused before the stop, not after."""
+    """The switch builds llama args from the variant instead of refusing (#69)."""
     mgr, process = _manager(tmp_path, {NAME: ENGINES_LLAMA_DEFAULT})
+    mgr._verify_loaded_model = AsyncMock(return_value=LLAMA_PATH)
 
-    with pytest.raises(LlamaLaunchConfigError) as excinfo:
+    await mgr.switch_model(NAME)
+
+    assert process.events, "the llama engine was not started"
+    assert LLAMA_PATH in mgr._build_args_string(mgr.build_runtime_config(NAME))[0]
+
+
+async def test_switch_model_still_refuses_an_engines_entry_without_llama(
+    tmp_path: Path,
+    isolated_paths: None,
+) -> None:
+    """A strata-only entry never reaches the args builder, and stops nothing first."""
+    strata_only = {
+        "default_engine": "strata",
+        "engines": {"strata": {"engine": "strata", "strata": {"data_dir": STRATA_DATA_DIR}}},
+    }
+    mgr, process = _manager(tmp_path, {NAME: strata_only})
+
+    with pytest.raises(UnsupportedModelEngineError) as excinfo:
         await mgr.switch_model(NAME)
 
     assert excinfo.value.model == NAME

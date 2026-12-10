@@ -1001,6 +1001,37 @@ def _default_engine(entry: Any) -> str:
     return DEFAULT_MODEL_ENGINE
 
 
+def llama_variant_config(entry: Any) -> dict[str, Any] | None:
+    """The llama-shaped view of a catalog entry, or ``None`` when llama does not serve it.
+
+    A FLAT llama entry *is* that view. An ``engines`` entry contributes its
+    ``engines.llama`` variant laid over the entry-level keys — the same shape a flat
+    entry has, so the args builder, the launch signature and the identity check keep
+    working unchanged instead of learning a second config form.
+
+    This is what makes ``<model>@llama`` real for a model that also serves strata or
+    basalt (caretaker#69). Before it, every one of those steps read the ENTRY and the
+    entry has no llama ``path``, so the surface refused a variant it could have
+    launched. The refusal stays for an entry that declares no llama variant: a
+    strata-only model must still never reach the llama args builder.
+    """
+    if not isinstance(entry, Mapping):
+        return None
+    engines = entry.get("engines")
+    if not isinstance(engines, dict):
+        return dict(entry) if _default_engine(entry) == DEFAULT_MODEL_ENGINE else None
+    variant = engines.get(DEFAULT_MODEL_ENGINE)
+    if not isinstance(variant, Mapping):
+        return None
+    config = {
+        key: value
+        for key, value in entry.items()
+        if key not in ("engines", "default_engine")
+    }
+    config.update(variant)
+    return config
+
+
 def _kind_field_errors(label: str, entry: dict, *, kind: str) -> list[str]:
     """Required fields for ONE entry of ``kind`` — the single kind rulebook.
 
@@ -1441,7 +1472,12 @@ class Caretaker:
         if model_name not in self.models:
             raise ValueError(f"Model {model_name} not found in configuration")
 
-        runtime_config = copy.deepcopy(self.models[model_name])
+        # An ``engines`` entry contributes its llama variant here (caretaker#69): the
+        # rest of this method and the args builder then read one config shape,
+        # whether the catalog wrote it flat or as a variant.
+        runtime_config = copy.deepcopy(
+            llama_variant_config(self.models[model_name]) or self.models[model_name]
+        )
         vision_enabled = self._resolve_runtime_vision_flag(model_name, enable_vision)
 
         runtime_config["context"] = self._resolve_runtime_value(runtime_config, "context", enable_vision=vision_enabled)
@@ -1965,7 +2001,8 @@ class Caretaker:
         model. Callers poll /health first (bounded), so a single
         short-timeout /props call suffices once the backend answers.
         """
-        expected = str(self.models.get(model_name, {}).get("path") or "")
+        configured = llama_variant_config(self.models.get(model_name)) or {}
+        expected = str(configured.get("path") or "")
         if not expected:
             raise ModelMismatchError(
                 model_name,
@@ -2784,10 +2821,10 @@ class Caretaker:
         entry = self.models.get(model_name)
         if entry is None:
             return None
-        engine = _default_engine(entry)
-        if engine != DEFAULT_MODEL_ENGINE:
-            return UnsupportedModelEngineError(model_name, engine)
-        if not _is_non_empty_string(entry.get("path")):
+        config = llama_variant_config(entry)
+        if config is None:
+            return UnsupportedModelEngineError(model_name, _default_engine(entry))
+        if not _is_non_empty_string(config.get("path")):
             return LlamaLaunchConfigError(
                 f"model {model_name!r} has no non-empty llama 'path': this surface "
                 "launches only a flat llama entry (an 'engines' variant must be "
