@@ -1196,3 +1196,40 @@ async def test_an_ipv6_host_becomes_a_valid_url(tmp_path, monkeypatch):
     monkeypatch.setenv("CARETAKER_BASALT_CONFIG", str(config))
 
     assert basalt_mod.base_url() == "http://[::1]:11470"
+
+
+# ── the eleventh review round ────────────────────────────────────────
+
+
+async def test_a_listener_that_stalls_counts_as_occupied(monkeypatch):
+    """Accepting and then not answering is still occupying the port."""
+    _fake_client(monkeypatch, exc=basalt_mod.httpx.ReadTimeout("read timed out"))
+
+    assert await basalt_mod._port_answers() is True
+
+
+async def test_a_refused_connection_counts_as_free(monkeypatch):
+    """The other half: a refused connection really does mean nothing is there."""
+    _fake_client(monkeypatch, exc=basalt_mod.httpx.ConnectError("refused"))
+
+    assert await basalt_mod._port_answers() is False
+
+
+async def test_release_reconciles_before_deciding_who_owns_the_port(monkeypatch):
+    """A dead handle plus a stranger must read as foreign, not as a failed stop."""
+
+    async def answers():
+        return True
+
+    monkeypatch.setattr(basalt_mod, "_port_answers", answers)
+    monkeypatch.setattr(basalt_mod, "_group_alive", lambda: False)
+    dead = _FakeProcess(exits=True)
+    dead.returncode = 1
+    basalt_mod._process = dead
+    basalt_mod._pgid = 4242
+    basalt_mod._owns_engine = True
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        await basalt_mod.release_basalt()
+
+    assert excinfo.value.code == basalt_mod.CODE_FOREIGN_ENGINE

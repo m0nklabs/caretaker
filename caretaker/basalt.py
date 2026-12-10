@@ -369,8 +369,14 @@ async def _port_answers() -> bool:
     try:
         async with httpx.AsyncClient(timeout=probe_timeout()) as client:
             await client.get(f"{base_url()}/v1/models")
-    except Exception:  # noqa: BLE001 — no HTTP answer at all means nothing is listening
+    except (httpx.ConnectError, httpx.ConnectTimeout, OSError):
+        # Nothing accepted the connection: the port really is free.
         return False
+    except Exception:  # noqa: BLE001 — accepted but stalled or garbage
+        # A read timeout means something *accepted* and did not answer; a protocol error
+        # means something answered nonsense. Both are an occupied endpoint, and launching
+        # here would fail after llama had been unloaded.
+        return True
     return True
 
 
@@ -943,6 +949,9 @@ async def _release_if_idle() -> dict[str, Any] | None:
 async def _release_locked() -> dict[str, Any]:
     """The release itself; the caller holds the lifecycle lock."""
     global _owns_engine, _last_use, _served_model
+    # A dead handle must not send a release down the owned path: with a replacement on
+    # the port that would report a stop failure for an engine we never owned.
+    _reconcile_exited_tree()
     if not _owns_engine or _process is None:
         if await _port_answers():
             raise BasaltLifecycleError(
