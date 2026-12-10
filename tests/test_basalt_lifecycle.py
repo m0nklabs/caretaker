@@ -1,0 +1,1235 @@
+"""Pins for the basalt engine surface: readiness, the two-process lifecycle, refusals.
+
+Two of these encode measurements rather than intentions, and are the reason the file
+exists at all:
+
+* the port answers while the engine is still loading, so a port probe must never be
+  accepted as readiness;
+* a stop during placement is acknowledged and then ignored while the child finishes
+  loading, so a stop that the tree outlives has to be reported as a failure instead of
+  a release.
+
+Everything here is hermetic: no basalt binary, no GPU, no socket. The engine's HTTP
+answer is injected, and the process object is a double, so a failing assertion means
+the *logic* changed and not that a host is in a different state.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+from pathlib import Path
+
+import pytest
+from caretaker import basalt as basalt_mod
+
+#: The undecorated resolver, captured before the fixture replaces it with a constant.
+_REAL_BASE_URL = basalt_mod.base_url
+
+
+class _FakeProcess:
+    """Minimal stand-in for ``asyncio.subprocess.Process``."""
+
+    def __init__(self, *, exits: bool = False, pid: int = 4242) -> None:
+        self.pid = pid
+        self.returncode: int | None = None
+        self.stdout = None  # no output capture in these tests
+        self._exits = exits
+
+    async def wait(self) -> int:
+        if not self._exits:
+            await asyncio.Event().wait()  # never completes: the tree outlives its budget
+        self.returncode = 0
+        return 0
+
+
+@pytest.fixture(autouse=True)
+def _fresh_state(monkeypatch):
+    """Reset the module between tests; nothing here may leak across them."""
+    basalt_mod._process = None
+    basalt_mod._pgid = None
+    basalt_mod._anchor_seen = False
+    basalt_mod._owns_engine = False
+    basalt_mod._ready = False
+    basalt_mod._served_model = None
+    basalt_mod._last_use = None
+    basalt_mod._watcher_task = None
+    basalt_mod._capture_task = None
+    basalt_mod._tail.clear()
+    monkeypatch.setattr(basalt_mod, "stop_timeout", lambda: 0.05)
+    monkeypatch.setattr(basalt_mod, "kill_timeout", lambda: 0.05)
+    # The surface reports the engine's URL in its refusals; discovery from the JSON
+    # config is covered separately, so the fixtures here fix it instead of shipping a
+    # config file that would hide a derivation bug behind test data.
+    monkeypatch.setattr(basalt_mod, "base_url", lambda: "http://127.0.0.1:11470")
+    yield
+    basalt_mod._process = None
+    basalt_mod._pgid = None
+    basalt_mod._anchor_seen = False
+    basalt_mod._owns_engine = False
+    basalt_mod._tail.clear()
+
+
+def _payload(status: str | None) -> dict:
+    entry: dict = {"id": "Qwen4-35B-A3B", "object": "model"}
+    if status is not None:
+        entry["status"] = {"value": status}
+    return {"object": "list", "data": [entry]}
+
+
+# ── readiness ────────────────────────────────────────────────────────
+
+
+async def test_port_answering_loading_is_not_ready(monkeypatch):
+    """The measured lie: the port serves long before the weights are resident."""
+
+    async def loading():
+        return _payload("loading")
+
+    monkeypatch.setattr(basalt_mod, "_models_payload", loading)
+    basalt_mod._tail.append("[server] ready    http://127.0.0.1:11470/v1")
+    basalt_mod._tail.append("[server] loading model weights [===>   ]  12.0/30.3 GiB")
+
+    assert await basalt_mod._serving() is False
+
+
+async def test_ready_status_still_needs_the_kv_anchor(monkeypatch):
+    """A status alone is not enough on a cold start; the KV stage must be logged."""
+
+    async def ready():
+        return _payload("ready")
+
+    monkeypatch.setattr(basalt_mod, "_models_payload", ready)
+    basalt_mod._tail.append("[server] loaded   30.3GiB 30.0s  cuda1=13.2GiB")
+
+    assert await basalt_mod._serving() is False
+
+    basalt_mod._tail.append("[server] kv       0.1GiB cuda1 slots=1x262144")
+
+    assert await basalt_mod._serving() is True
+
+
+async def test_missing_status_does_not_read_as_ready(monkeypatch):
+    """An engine that does not say must not be taken as ready on the strength of a 200."""
+
+    async def no_status():
+        return _payload(None)
+
+    monkeypatch.setattr(basalt_mod, "_models_payload", no_status)
+
+    assert await basalt_mod._serving() is False
+
+
+# ── the stop contract ────────────────────────────────────────────────
+
+
+async def test_a_tree_that_outlives_graceful_and_force_fails_the_stop(monkeypatch):
+    """E7/E8: if the group survives both signals the VRAM is still held — not a 200."""
+
+    signals: list[int] = []
+    monkeypatch.setattr(basalt_mod, "_signal_group", lambda sig: signals.append(sig))
+    monkeypatch.setattr(basalt_mod, "_group_alive", lambda: True)
+    basalt_mod._process = _FakeProcess(exits=False)
+    basalt_mod._pgid = 4242
+    basalt_mod._owns_engine = True
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        await basalt_mod._stop_tree("test")
+
+    assert excinfo.value.code == basalt_mod.CODE_STOP_FAILED
+    # graceful, then the force escalation — never a single signal and a shrug.
+    assert len(signals) == 2
+
+
+async def test_a_tree_that_exits_within_budget_is_released(monkeypatch):
+    """Steady state: one signal, the group ends, the handle is dropped."""
+
+    signals: list[int] = []
+    monkeypatch.setattr(basalt_mod, "_signal_group", lambda sig: signals.append(sig))
+    monkeypatch.setattr(basalt_mod, "_group_alive", lambda: False)
+    basalt_mod._process = _FakeProcess(exits=True)
+    basalt_mod._pgid = 4242
+    basalt_mod._owns_engine = True
+
+    assert await basalt_mod._stop_tree("test") is True
+    assert len(signals) == 1
+    assert basalt_mod._process is None
+    assert basalt_mod._pgid is None
+    assert basalt_mod._owns_engine is False
+
+
+async def test_a_dead_launcher_whose_group_survives_is_still_signalled(monkeypatch):
+    """The launcher is not the VRAM holder — a leaked descendant must still be stopped.
+
+    This is the case a handle-based stop reports as success while ~14 GB stays pinned:
+    the launcher exited, so "nothing to do" is exactly the wrong answer.
+    """
+
+    signals: list[int] = []
+    monkeypatch.setattr(basalt_mod, "_signal_group", lambda sig: signals.append(sig))
+    monkeypatch.setattr(basalt_mod, "_group_alive", lambda: False)
+
+    dead = _FakeProcess(exits=True)
+    dead.returncode = 1  # already exited, e.g. after a crash
+    basalt_mod._process = dead
+    basalt_mod._pgid = 4242
+    basalt_mod._owns_engine = True
+
+    assert await basalt_mod._stop_tree("launcher exited") is True
+    assert signals, "a dead launcher must not make the stop a no-op: the group is the tree"
+
+
+# ── refusals ─────────────────────────────────────────────────────────
+
+
+async def test_foreign_engine_is_refused_on_release(monkeypatch):
+    """Something answers and we hold no handle: report it, never claim a release."""
+
+    async def serves():
+        return True
+
+    monkeypatch.setattr(basalt_mod, "_port_serves", serves)
+    monkeypatch.setattr(basalt_mod, "_port_answers", serves)
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        await basalt_mod.release_basalt()
+
+    assert excinfo.value.code == basalt_mod.CODE_FOREIGN_ENGINE
+
+
+async def test_foreign_engine_is_refused_on_ensure(monkeypatch):
+    """A second start would spawn a second tree; a foreign one is not ours to replace."""
+
+    async def no_serving():
+        return False
+
+    async def serves():
+        return True
+
+    monkeypatch.setattr(basalt_mod, "_serving", no_serving)
+    monkeypatch.setattr(basalt_mod, "_port_serves", serves)
+    monkeypatch.setattr(basalt_mod, "_port_answers", serves)
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        await basalt_mod.ensure_basalt("qwen4-35b-a3b")
+
+    assert excinfo.value.code == basalt_mod.CODE_FOREIGN_ENGINE
+
+
+async def test_start_is_refused_next_to_a_warm_strata_engine(monkeypatch):
+    """Strata needs both cards: basalt refuses instead of racing it for VRAM."""
+
+    async def no_serving():
+        return False
+
+    async def no_serves():
+        return False
+
+    async def warm_strata():
+        return {"up": True, "pid": 999}
+
+    monkeypatch.setattr(basalt_mod, "_serving", no_serving)
+    monkeypatch.setattr(basalt_mod, "_port_serves", no_serves)
+    monkeypatch.setattr(basalt_mod, "_port_answers", no_serves)
+    monkeypatch.setattr(basalt_mod, "_validate_launch", lambda: None)
+
+    from caretaker import strata as strata_mod
+
+    monkeypatch.setattr(strata_mod, "status_strata", warm_strata)
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        await basalt_mod.ensure_basalt("qwen4-35b-a3b")
+
+    assert excinfo.value.code == basalt_mod.CODE_START_CONFLICT
+
+
+async def test_second_start_while_the_first_tree_is_not_ready_is_refused(monkeypatch):
+    """E7: the dying/loading tree is at its allocation peak — never start beside it."""
+
+    async def no_serving():
+        return False
+
+    monkeypatch.setattr(basalt_mod, "_serving", no_serving)
+    basalt_mod._process = _FakeProcess()
+    basalt_mod._owns_engine = True
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        await basalt_mod.ensure_basalt("qwen4-35b-a3b")
+
+    assert excinfo.value.code == basalt_mod.CODE_START_CONFLICT
+
+
+# ── lifecycle wiring ─────────────────────────────────────────────────
+
+
+async def test_idle_watcher_releases_once_the_budget_is_spent(monkeypatch):
+    """The watcher must fire on its own; a start that is never released leaks VRAM."""
+    released: list[int] = []
+
+    async def fake_release():
+        released.append(1)
+        return {"ok": True}
+
+    monkeypatch.setattr(basalt_mod, "idle_seconds", lambda: 0.2)
+    # The watcher calls the re-checking variant, not the plain release: that is what
+    # keeps a queued stop from killing an engine an ensure refreshed in the meantime.
+    monkeypatch.setattr(basalt_mod, "_release_if_idle", fake_release)
+    basalt_mod._owns_engine = True
+    basalt_mod._last_use = basalt_mod.time.monotonic() - 10
+
+    with contextlib.suppress(asyncio.TimeoutError):
+        await asyncio.wait_for(basalt_mod._idle_watcher_loop(), timeout=1.5)
+
+    assert released, "the watcher never released an engine past its idle budget"
+
+
+async def test_idle_watch_is_inert_without_ownership(monkeypatch):
+    """A foreign engine has no timer: the watcher must not touch it.
+
+    The release is recorded rather than raised on: the watcher catches broad exceptions
+    by design, so an exception-based assertion here would be swallowed and the test
+    would pass whether or not the behaviour held.
+    """
+    called: list[int] = []
+
+    async def record_release():
+        called.append(1)
+        return {"ok": True}
+
+    monkeypatch.setattr(basalt_mod, "idle_seconds", lambda: 0.2)
+    # Patch what the watcher *calls* (the re-checking variant), and give it an expired
+    # clock so only the ownership check can refuse: a regression that lets a foreign
+    # engine through would then record a release and fail this test.
+    monkeypatch.setattr(basalt_mod, "_release_if_idle", record_release)
+    basalt_mod._owns_engine = False
+    basalt_mod._last_use = basalt_mod.time.monotonic() - 10
+
+    with contextlib.suppress(asyncio.TimeoutError):
+        await asyncio.wait_for(basalt_mod._idle_watcher_loop(), timeout=1.0)
+
+    assert called == [], "a foreign engine must never be released by the watcher"
+
+
+async def test_shutdown_drains_an_owned_engine(monkeypatch):
+    """A restart that drops the handle turns our own engine into a stranger's."""
+    stopped: list[str] = []
+
+    async def fake_stop(reason: str) -> bool:
+        stopped.append(reason)
+        return True
+
+    monkeypatch.setattr(basalt_mod, "_stop_tree", fake_stop)
+    basalt_mod._process = _FakeProcess()
+    basalt_mod._owns_engine = True
+
+    await basalt_mod.shutdown_async()
+
+    assert stopped == ["caretaker shutdown"]
+    assert basalt_mod._owns_engine is False
+
+
+async def test_shutdown_never_raises_when_the_engine_will_not_stop(monkeypatch):
+    """A failing drain is logged; it must not turn a shutdown into a crash."""
+
+    async def boom(reason: str) -> bool:
+        raise basalt_mod.BasaltLifecycleError("still running", code=basalt_mod.CODE_STOP_FAILED)
+
+    monkeypatch.setattr(basalt_mod, "_stop_tree", boom)
+    basalt_mod._process = _FakeProcess()
+    basalt_mod._owns_engine = True
+
+    await basalt_mod.shutdown_async()  # must not raise
+
+
+# ── configuration discovery ──────────────────────────────────────────
+#
+# The port is read from the engine's own config so there is exactly one source of
+# truth for it; these two tests keep that derivation honest instead of trusting it.
+
+
+async def test_base_url_is_derived_from_the_engine_config(tmp_path, monkeypatch):
+    monkeypatch.setattr(basalt_mod, "base_url", _REAL_BASE_URL)
+    config = tmp_path / "basalt_config.json"
+    config.write_text(
+        '{"version": 2, "models": [], "server": {"host": "127.0.0.1", "port": 11555}}',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CARETAKER_BASALT_CONFIG", str(config))
+    monkeypatch.delenv("CARETAKER_BASALT_BASE_URL", raising=False)
+
+    assert basalt_mod.base_url() == "http://127.0.0.1:11555"
+
+
+async def test_an_explicit_base_url_wins_over_the_config(tmp_path, monkeypatch):
+    monkeypatch.setattr(basalt_mod, "base_url", _REAL_BASE_URL)
+    monkeypatch.setenv("CARETAKER_BASALT_CONFIG", str(tmp_path / "absent.json"))
+    monkeypatch.setenv("CARETAKER_BASALT_BASE_URL", "http://127.0.0.1:1234/")
+
+    assert basalt_mod.base_url() == "http://127.0.0.1:1234"
+
+
+async def test_a_missing_config_is_a_configuration_error_not_a_crash(monkeypatch):
+    monkeypatch.setattr(basalt_mod, "base_url", _REAL_BASE_URL)
+    monkeypatch.delenv("CARETAKER_BASALT_BASE_URL", raising=False)
+    monkeypatch.setenv("CARETAKER_BASALT_CONFIG", "/nonexistent/basalt_config.json")
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        basalt_mod.base_url()
+
+    assert excinfo.value.code == basalt_mod.CODE_NOT_CONFIGURED
+
+
+# ── the findings a review caught, pinned so they stay caught ─────────
+
+
+async def test_a_failed_status_is_not_readiness(monkeypatch):
+    """An allowlist, not a denylist: an unrecognised status must not read as ready."""
+
+    async def failed():
+        return _payload("failed")
+
+    monkeypatch.setattr(basalt_mod, "_models_payload", failed)
+    basalt_mod._anchor_seen = True  # even with the KV evidence latched
+
+    assert await basalt_mod._serving() is False
+
+
+async def test_readiness_survives_the_eviction_of_its_anchor(monkeypatch):
+    """The anchor is evidence, not diagnostics: 200 later lines must not undo it."""
+
+    async def ready():
+        return _payload("ready")
+
+    monkeypatch.setattr(basalt_mod, "_models_payload", ready)
+    basalt_mod._anchor_seen = True
+    for index in range(300):
+        basalt_mod._tail.append(f"[server] tick {index}")
+
+    assert not basalt_mod._tail_has(basalt_mod.SERVING_ANCHOR)
+    assert await basalt_mod._serving() is True
+
+
+async def test_a_crashed_tree_is_dropped_instead_of_blocking_the_next_start(monkeypatch):
+    """A dead launcher whose group is gone must not read as "still starting"."""
+    monkeypatch.setattr(basalt_mod, "_group_alive", lambda: False)
+    dead = _FakeProcess(exits=True)
+    dead.returncode = 1
+    basalt_mod._process = dead
+    basalt_mod._pgid = 4242
+    basalt_mod._owns_engine = True
+
+    basalt_mod._reconcile_exited_tree()
+
+    assert basalt_mod._process is None
+    assert basalt_mod._pgid is None
+    assert basalt_mod._owns_engine is False
+
+
+async def test_a_dead_launcher_with_a_living_group_keeps_its_ownership(monkeypatch):
+    """The other half: if the group survives, the VRAM is still held — do not forget it."""
+    monkeypatch.setattr(basalt_mod, "_group_alive", lambda: True)
+    dead = _FakeProcess(exits=True)
+    dead.returncode = 1
+    basalt_mod._process = dead
+    basalt_mod._pgid = 4242
+    basalt_mod._owns_engine = True
+
+    basalt_mod._reconcile_exited_tree()
+
+    assert basalt_mod._pgid == 4242
+    assert basalt_mod._owns_engine is True
+
+
+async def test_a_cancelled_ensure_drains_the_tree_it_spawned(monkeypatch):
+    """Cancellation is the one exit a caller will never come back to clean up."""
+    stopped: list[str] = []
+
+    async def spawn(*args, **kwargs):
+        return _FakeProcess(exits=False)
+
+    async def no_serving():
+        return False
+
+    async def no_serves():
+        return False
+
+    async def never_ready():
+        await asyncio.sleep(3600)
+        return False
+
+    async def fake_stop(reason: str) -> bool:
+        stopped.append(reason)
+        return True
+
+    async def no_op_async():
+        return None
+
+    monkeypatch.setattr(basalt_mod.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(basalt_mod, "_serving", no_serving)
+    monkeypatch.setattr(basalt_mod, "_port_serves", no_serves)
+    monkeypatch.setattr(basalt_mod, "_port_answers", no_serves)
+    monkeypatch.setattr(basalt_mod, "_validate_launch", lambda: None)
+    monkeypatch.setattr(basalt_mod, "_wait_until_ready", never_ready)
+    monkeypatch.setattr(basalt_mod, "_refuse_if_strata_warm", no_op_async)
+    monkeypatch.setattr(basalt_mod, "_unload_llama", no_op_async)
+    monkeypatch.setattr(basalt_mod, "_stop_tree", fake_stop)
+
+    task = asyncio.create_task(basalt_mod.ensure_basalt("qwen4-35b-a3b"))
+    for _ in range(50):
+        await asyncio.sleep(0.01)
+        if basalt_mod._process is not None:
+            break
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+    assert stopped == ["ensure was cancelled"]
+
+
+async def test_status_reports_a_broken_config_instead_of_raising(monkeypatch):
+    """An optional third engine must be able to say why it is unusable."""
+
+    async def no_serves():
+        return False
+
+    monkeypatch.setattr(basalt_mod, "base_url", _REAL_BASE_URL)
+    monkeypatch.setattr(basalt_mod, "_port_serves", no_serves)
+    monkeypatch.setattr(basalt_mod, "_port_answers", no_serves)
+    monkeypatch.delenv("CARETAKER_BASALT_BASE_URL", raising=False)
+    monkeypatch.setenv("CARETAKER_BASALT_CONFIG", "/nonexistent/basalt_config.json")
+
+    snapshot = await basalt_mod.status_basalt()
+
+    assert snapshot["base_url"] is None
+    assert "not readable" in (snapshot["config_error"] or "")
+
+
+async def test_an_import_path_for_another_interpreter_is_refused(tmp_path, monkeypatch):
+    """A 3.13 site-packages under a 3.14 interpreter fails *inside* the engine."""
+    good = tmp_path / "python3.14" / "site-packages"
+    good.mkdir(parents=True)
+    monkeypatch.setenv("CARETAKER_BASALT_PYTHONPATH", str(good))
+    basalt_mod._validate_python_path()  # must not raise
+
+    bad = tmp_path / "python3.13" / "site-packages"
+    bad.mkdir(parents=True)
+    monkeypatch.setenv("CARETAKER_BASALT_PYTHONPATH", str(bad))
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        basalt_mod._validate_python_path()
+
+    assert excinfo.value.code == basalt_mod.CODE_NOT_CONFIGURED
+
+
+# ── the second review round: an invalid knob, a stale timer, a stale verdict ──
+
+
+async def test_an_invalid_timeout_is_refused_before_anything_is_spawned(tmp_path, monkeypatch):
+    """A bad budget must be found before llama is unloaded, not after the tree exists.
+
+    Everything else about this launch is deliberately *valid* — a real executable, an
+    import path for the right interpreter, a config whose model exists — so the budget is
+    the only thing that can fail. A test that passed because the binary was missing would
+    still pass after the budget check was deleted.
+    """
+    binary = tmp_path / "basalt"
+    binary.write_text("#!/bin/sh\n", encoding="utf-8")
+    binary.chmod(0o755)
+    model = tmp_path / "model.basalt"
+    model.write_text("", encoding="utf-8")
+    config = tmp_path / "basalt_config.json"
+    config.write_text(
+        json.dumps({"models": [{"model": str(model)}], "server": {"host": "127.0.0.1", "port": 11470}}),
+        encoding="utf-8",
+    )
+    site_packages = tmp_path / "python3.14" / "site-packages"
+    site_packages.mkdir(parents=True)
+    monkeypatch.setenv("CARETAKER_BASALT_BIN", str(binary))
+    monkeypatch.setenv("CARETAKER_BASALT_CONFIG", str(config))
+    monkeypatch.setenv("CARETAKER_BASALT_PYTHONPATH", str(site_packages))
+
+    spawned: list[int] = []
+
+    async def spawn(*args, **kwargs):
+        spawned.append(1)
+        return _FakeProcess()
+
+    async def no_serving():
+        return False
+
+    async def no_serves():
+        return False
+
+    async def no_op_async():
+        return None
+
+    monkeypatch.setattr(basalt_mod.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(basalt_mod, "_serving", no_serving)
+    monkeypatch.setattr(basalt_mod, "_port_serves", no_serves)
+    monkeypatch.setattr(basalt_mod, "_port_answers", no_serves)
+    monkeypatch.setattr(basalt_mod, "_refuse_if_strata_warm", no_op_async)
+    monkeypatch.setattr(basalt_mod, "_unload_llama", no_op_async)
+
+    # Everything about this launch is valid, so this must not raise.
+    basalt_mod._validate_launch()
+
+    # Now the budget alone is broken. Synchronous, because _validate_launch resolves the
+    # budgets without awaiting them.
+    monkeypatch.setattr(basalt_mod, "ready_timeout", _raising_timeout_sync)
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        basalt_mod._validate_launch()
+    assert excinfo.value.code == basalt_mod.CODE_NOT_CONFIGURED
+
+    # And the ensure path refuses without ever spawning a tree.
+    with pytest.raises(basalt_mod.BasaltLifecycleError):
+        await basalt_mod.ensure_basalt("qwen4-35b-a3b")
+    assert spawned == [], "an invalid budget must not leave a tree behind"
+
+
+def _raising_timeout_sync() -> float:
+    raise basalt_mod.BasaltLifecycleError(
+        "CARETAKER_BASALT_READY_TIMEOUT must be a number",
+        code=basalt_mod.CODE_NOT_CONFIGURED,
+    )
+
+
+async def test_the_idle_release_rechecks_after_waiting_for_the_lock(monkeypatch):
+    """A queued release must not tear down an engine an ensure just refreshed.
+
+    The watcher decides outside the lock; the ensure holds it while it starts and resets
+    the clock. Acting on the stale decision is a fresh engine killed by an old timer.
+    """
+    released: list[int] = []
+
+    async def fake_release_locked():
+        released.append(1)
+        return {"ok": True}
+
+    monkeypatch.setattr(basalt_mod, "_release_locked", fake_release_locked)
+    monkeypatch.setattr(basalt_mod, "idle_seconds", lambda: 60.0)
+    basalt_mod._owns_engine = True
+    basalt_mod._process = _FakeProcess()
+    # The ensure refreshed the clock microseconds ago, so the engine is NOT idle.
+    basalt_mod._last_use = basalt_mod.time.monotonic()
+
+    assert await basalt_mod._release_if_idle() is None
+    assert released == [], "the re-check must refuse to release a freshly used engine"
+
+    # Once the budget really has passed, the same call does release.
+    basalt_mod._last_use = basalt_mod.time.monotonic() - 120
+    assert await basalt_mod._release_if_idle() is not None
+    assert released == [1]
+
+
+async def test_status_reports_a_failed_engine_even_after_a_successful_start(monkeypatch):
+    """Readiness is a probe, not a memory of the last ensure that went well."""
+
+    async def failed():
+        return _payload("failed")
+
+    monkeypatch.setattr(basalt_mod, "_models_payload", failed)
+    basalt_mod._ready = True  # what a successful ensure left behind
+    basalt_mod._anchor_seen = True
+
+    snapshot = await basalt_mod.status_basalt()
+
+    assert snapshot["up"] is True  # the port answers; that is all "up" claims
+    assert snapshot["ready"] is False, "the status route must not repeat a stale success"
+
+
+# ── the fourth review round ──────────────────────────────────────────
+
+
+class _FakeResponse:
+    def __init__(self, status: int, payload: object) -> None:
+        self.status_code = status
+        self._payload = payload
+
+    def json(self) -> object:
+        if self._payload is None:
+            raise ValueError("not JSON")
+        return self._payload
+
+
+def _fake_client(monkeypatch, *, status: int = 200, payload: object = None, exc=None):
+    class _Client:
+        def __init__(self, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url):
+            if exc is not None:
+                raise exc
+            return _FakeResponse(status, payload)
+
+    monkeypatch.setattr(basalt_mod.httpx, "AsyncClient", _Client)
+
+
+async def test_a_busy_port_counts_as_busy_even_without_a_basalt_answer(monkeypatch):
+    """A 404 or a non-JSON body still occupies the port; starting there is the trap."""
+    _fake_client(monkeypatch, status=404, payload=None)
+
+    assert await basalt_mod._port_answers() is True
+    assert await basalt_mod._models_payload() is None
+
+
+async def test_a_crashed_tree_does_not_vouch_for_a_foreign_engine(monkeypatch):
+    """Reconcile first: a dead tree's anchor must not make a stranger look like ours."""
+
+    async def serves():
+        return True
+
+    monkeypatch.setattr(basalt_mod, "_serving", serves)
+    monkeypatch.setattr(basalt_mod, "_group_alive", lambda: False)
+    dead = _FakeProcess(exits=True)
+    dead.returncode = 1
+    basalt_mod._process = dead
+    basalt_mod._pgid = 4242
+    basalt_mod._owns_engine = True
+    basalt_mod._anchor_seen = True
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        await basalt_mod.ensure_basalt("qwen4-35b-a3b")
+
+    assert excinfo.value.code == basalt_mod.CODE_FOREIGN_ENGINE
+
+
+async def test_a_cancelled_release_still_finishes_its_cleanup(monkeypatch):
+    """Cancelling the caller must not leave SIGTERM sent and SIGKILL never reached."""
+    finished: list[int] = []
+
+    async def slow_release_locked():
+        await asyncio.sleep(0.2)
+        finished.append(1)
+        return {"ok": True}
+
+    monkeypatch.setattr(basalt_mod, "_release_locked", slow_release_locked)
+
+    task = asyncio.create_task(basalt_mod.release_basalt())
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+    assert finished == [1], "the stop must run to completion even when the caller is cancelled"
+
+
+async def test_a_start_that_cannot_be_cleaned_up_reports_the_stop_failure(monkeypatch):
+    """Never mask "the tree is still holding VRAM" behind a milder "not ready"."""
+
+    async def spawn(*args, **kwargs):
+        return _FakeProcess(exits=False)
+
+    async def no_serving():
+        return False
+
+    async def no_serves():
+        return False
+
+    async def never_ready():
+        return False
+
+    async def failing_stop(reason: str) -> bool:
+        raise basalt_mod.BasaltLifecycleError(
+            "the group survived", code=basalt_mod.CODE_STOP_FAILED
+        )
+
+    async def no_op_async():
+        return None
+
+    monkeypatch.setattr(basalt_mod.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(basalt_mod, "_serving", no_serving)
+    monkeypatch.setattr(basalt_mod, "_port_serves", no_serves)
+    monkeypatch.setattr(basalt_mod, "_port_answers", no_serves)
+    monkeypatch.setattr(basalt_mod, "_validate_launch", lambda: None)
+    monkeypatch.setattr(basalt_mod, "_wait_until_ready", never_ready)
+    monkeypatch.setattr(basalt_mod, "_refuse_if_strata_warm", no_op_async)
+    monkeypatch.setattr(basalt_mod, "_unload_llama", no_op_async)
+    monkeypatch.setattr(basalt_mod, "_stop_tree", failing_stop)
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        await basalt_mod.ensure_basalt("qwen4-35b-a3b")
+
+    assert excinfo.value.code == basalt_mod.CODE_STOP_FAILED
+    assert "still held" in str(excinfo.value)
+
+
+async def test_a_relative_model_path_resolves_against_the_engine_directory(tmp_path, monkeypatch):
+    """A relative path in the config means "relative to basalt", never to caretaker."""
+    engine_dir = tmp_path / "basalt-home"
+    engine_dir.mkdir()
+    model = engine_dir / "model.basalt"
+    model.write_text("", encoding="utf-8")
+    binary = engine_dir / "basalt"
+    binary.write_text("#!/bin/sh\n", encoding="utf-8")
+    binary.chmod(0o755)
+    config = engine_dir / "basalt_config.json"
+    config.write_text(
+        json.dumps({"models": [{"model": "model.basalt"}], "server": {"port": 11470}}),
+        encoding="utf-8",
+    )
+    site_packages = engine_dir / "python3.14" / "site-packages"
+    site_packages.mkdir(parents=True)
+    monkeypatch.setenv("CARETAKER_BASALT_BIN", str(binary))
+    monkeypatch.setenv("CARETAKER_BASALT_CWD", str(engine_dir))
+    monkeypatch.setenv("CARETAKER_BASALT_CONFIG", str(config))
+    monkeypatch.setenv("CARETAKER_BASALT_PYTHONPATH", str(site_packages))
+
+    basalt_mod._validate_launch()  # resolves model.basalt against the engine directory
+
+    (engine_dir / "model.basalt").unlink()
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        basalt_mod._validate_launch()
+    assert excinfo.value.code == basalt_mod.CODE_NOT_CONFIGURED
+    assert "resolved to" in str(excinfo.value)
+
+
+# ── the fifth review round ───────────────────────────────────────────
+
+
+async def test_cancellation_during_the_timeout_cleanup_still_escalates(monkeypatch):
+    """A cancel while the failed start is being stopped must not skip the SIGKILL step."""
+    finished: list[int] = []
+
+    async def spawn(*args, **kwargs):
+        return _FakeProcess(exits=False)
+
+    async def no_serving():
+        return False
+
+    async def no_serves():
+        return False
+
+    async def never_ready():
+        return False
+
+    async def slow_stop(reason: str) -> bool:
+        await asyncio.sleep(0.2)
+        finished.append(1)
+        return True
+
+    async def no_op_async():
+        return None
+
+    monkeypatch.setattr(basalt_mod.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(basalt_mod, "_serving", no_serving)
+    monkeypatch.setattr(basalt_mod, "_port_serves", no_serves)
+    monkeypatch.setattr(basalt_mod, "_port_answers", no_serves)
+    monkeypatch.setattr(basalt_mod, "_validate_launch", lambda: None)
+    monkeypatch.setattr(basalt_mod, "_wait_until_ready", never_ready)
+    monkeypatch.setattr(basalt_mod, "_refuse_if_strata_warm", no_op_async)
+    monkeypatch.setattr(basalt_mod, "_unload_llama", no_op_async)
+    monkeypatch.setattr(basalt_mod, "_stop_tree", slow_stop)
+
+    task = asyncio.create_task(basalt_mod.ensure_basalt("qwen4-35b-a3b"))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError, basalt_mod.BasaltLifecycleError):
+        await task
+
+    assert finished == [1], "the cleanup must finish before the lock is handed back"
+
+
+async def test_a_config_without_a_port_is_refused_before_anything_is_unloaded(tmp_path, monkeypatch):
+    """A missing server.port must read as a configuration error, not as "never ready"."""
+    binary = tmp_path / "basalt"
+    binary.write_text("#!/bin/sh\n", encoding="utf-8")
+    binary.chmod(0o755)
+    model = tmp_path / "model.basalt"
+    model.write_text("", encoding="utf-8")
+    config = tmp_path / "basalt_config.json"
+    config.write_text(json.dumps({"models": [{"model": str(model)}]}), encoding="utf-8")
+    site_packages = tmp_path / "python3.14" / "site-packages"
+    site_packages.mkdir(parents=True)
+    monkeypatch.setenv("CARETAKER_BASALT_BIN", str(binary))
+    monkeypatch.setenv("CARETAKER_BASALT_CONFIG", str(config))
+    monkeypatch.setenv("CARETAKER_BASALT_PYTHONPATH", str(site_packages))
+    monkeypatch.delenv("CARETAKER_BASALT_BASE_URL", raising=False)
+    monkeypatch.setattr(basalt_mod, "base_url", _REAL_BASE_URL)
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        basalt_mod._validate_launch()
+
+    assert excinfo.value.code == basalt_mod.CODE_NOT_CONFIGURED
+    assert "server" in str(excinfo.value)
+
+
+async def test_an_unversioned_import_path_is_refused(tmp_path, monkeypatch):
+    """`/opt/packages` says nothing about which interpreter built its extensions."""
+    unversioned = tmp_path / "packages"
+    unversioned.mkdir()
+    monkeypatch.setenv("CARETAKER_BASALT_PYTHONPATH", str(unversioned))
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        basalt_mod._validate_python_path()
+
+    assert excinfo.value.code == basalt_mod.CODE_NOT_CONFIGURED
+    assert "versioned" in str(excinfo.value)
+
+
+async def test_release_refuses_when_a_listener_answers_without_a_basalt_body(monkeypatch):
+    """A 500 or a non-JSON body is still a listener: reporting a release would be a lie."""
+    _fake_client(monkeypatch, status=500, payload=None)
+    basalt_mod._owns_engine = False
+    basalt_mod._process = None
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        await basalt_mod.release_basalt()
+
+    assert excinfo.value.code == basalt_mod.CODE_FOREIGN_ENGINE
+
+
+# ── the sixth review round ───────────────────────────────────────────
+
+
+async def test_cancellation_while_cleaning_a_dead_launcher_still_escalates(monkeypatch):
+    """The dead-launcher branch is a stop too: cancel it and the VRAM stays held."""
+    finished: list[int] = []
+
+    async def no_serving():
+        return False
+
+    async def no_serves():
+        return False
+
+    async def slow_stop(reason: str) -> bool:
+        await asyncio.sleep(0.2)
+        finished.append(1)
+        return True
+
+    monkeypatch.setattr(basalt_mod, "_serving", no_serving)
+    monkeypatch.setattr(basalt_mod, "_port_answers", no_serves)
+    monkeypatch.setattr(basalt_mod, "_group_alive", lambda: True)
+    monkeypatch.setattr(basalt_mod, "_stop_tree", slow_stop)
+
+    dead = _FakeProcess(exits=True)
+    dead.returncode = 1
+    basalt_mod._process = dead
+    basalt_mod._pgid = 4242
+    basalt_mod._owns_engine = True
+
+    task = asyncio.create_task(basalt_mod.ensure_basalt("qwen4-35b-a3b"))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError, basalt_mod.BasaltLifecycleError):
+        await task
+
+    assert finished == [1], "the dead-launcher cleanup must finish before the lock returns"
+
+
+async def test_a_missing_working_directory_is_refused_before_unloading(tmp_path, monkeypatch):
+    """A bad cwd fails subprocess creation — after llama is already gone."""
+    binary = tmp_path / "basalt"
+    binary.write_text("#!/bin/sh\n", encoding="utf-8")
+    binary.chmod(0o755)
+    model = tmp_path / "model.basalt"
+    model.write_text("", encoding="utf-8")
+    config = tmp_path / "basalt_config.json"
+    config.write_text(
+        json.dumps({"models": [{"model": str(model)}], "server": {"port": 11470}}),
+        encoding="utf-8",
+    )
+    site_packages = tmp_path / "python3.14" / "site-packages"
+    site_packages.mkdir(parents=True)
+    monkeypatch.setenv("CARETAKER_BASALT_BIN", str(binary))
+    monkeypatch.setenv("CARETAKER_BASALT_CONFIG", str(config))
+    monkeypatch.setenv("CARETAKER_BASALT_PYTHONPATH", str(site_packages))
+    monkeypatch.setattr(basalt_mod, "base_url", _REAL_BASE_URL)
+    monkeypatch.delenv("CARETAKER_BASALT_BASE_URL", raising=False)
+
+    basalt_mod._validate_launch()  # a real directory works
+
+    monkeypatch.setenv("CARETAKER_BASALT_CWD", str(tmp_path / "absent"))
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        basalt_mod._validate_launch()
+    assert excinfo.value.code == basalt_mod.CODE_NOT_CONFIGURED
+    assert "CWD" in str(excinfo.value)
+
+
+# ── the seventh review round ─────────────────────────────────────────
+
+
+async def test_a_second_cancellation_does_not_escape_the_drain(monkeypatch):
+    """Cancel twice and the cleanup must still finish with the lock held."""
+    finished: list[int] = []
+
+    async def spawn(*args, **kwargs):
+        return _FakeProcess(exits=False)
+
+    async def no_serving():
+        return False
+
+    async def no_serves():
+        return False
+
+    async def never_ready():
+        await asyncio.sleep(3600)
+        return False
+
+    async def slow_stop(reason: str) -> bool:
+        await asyncio.sleep(0.25)
+        finished.append(1)
+        return True
+
+    async def no_op_async():
+        return None
+
+    monkeypatch.setattr(basalt_mod.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(basalt_mod, "_serving", no_serving)
+    monkeypatch.setattr(basalt_mod, "_port_serves", no_serves)
+    monkeypatch.setattr(basalt_mod, "_port_answers", no_serves)
+    monkeypatch.setattr(basalt_mod, "_validate_launch", lambda: None)
+    monkeypatch.setattr(basalt_mod, "_wait_until_ready", never_ready)
+    monkeypatch.setattr(basalt_mod, "_refuse_if_strata_warm", no_op_async)
+    monkeypatch.setattr(basalt_mod, "_unload_llama", no_op_async)
+    monkeypatch.setattr(basalt_mod, "_stop_tree", slow_stop)
+
+    task = asyncio.create_task(basalt_mod.ensure_basalt("qwen4-35b-a3b"))
+    await asyncio.sleep(0.05)
+    task.cancel()      # first: interrupts the readiness wait
+    await asyncio.sleep(0.05)
+    task.cancel()      # second: tries to interrupt the cleanup
+    with contextlib.suppress(asyncio.CancelledError, basalt_mod.BasaltLifecycleError):
+        await task
+
+    assert finished == [1], "the drain must survive repeated cancellation"
+
+
+def test_a_relative_binary_and_config_resolve_to_absolutes(monkeypatch, tmp_path):
+    """Preflight and launch must agree on which files they mean."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "bin").mkdir()
+    monkeypatch.setenv("CARETAKER_BASALT_BIN", "bin/basalt")
+    monkeypatch.setenv("CARETAKER_BASALT_CONFIG", "bin/basalt_config.json")
+
+    assert basalt_mod.binary_path().is_absolute()
+    assert basalt_mod.binary_path() == (tmp_path / "bin" / "basalt").resolve()
+    assert basalt_mod.config_path().is_absolute()
+    assert basalt_mod.config_path() == (tmp_path / "bin" / "basalt_config.json").resolve()
+
+
+async def test_a_config_that_is_not_utf8_reports_instead_of_raising(tmp_path, monkeypatch):
+    """Broken bytes are a configuration diagnosis, not an unhandled 500."""
+    config = tmp_path / "basalt_config.json"
+    config.write_bytes(b"\xff\xfe\x00not utf-8")
+    monkeypatch.setattr(basalt_mod, "base_url", _REAL_BASE_URL)
+    monkeypatch.delenv("CARETAKER_BASALT_BASE_URL", raising=False)
+    monkeypatch.setenv("CARETAKER_BASALT_CONFIG", str(config))
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        basalt_mod.base_url()
+    assert excinfo.value.code == basalt_mod.CODE_NOT_CONFIGURED
+    assert "UTF-8" in str(excinfo.value)
+
+    async def no_serves():
+        return False
+
+    monkeypatch.setattr(basalt_mod, "_port_serves", no_serves)
+    snapshot = await basalt_mod.status_basalt()
+    assert snapshot["base_url"] is None
+    assert "UTF-8" in (snapshot["config_error"] or "")
+
+
+# ── the eighth review round ──────────────────────────────────────────
+
+
+async def test_a_third_cancellation_during_recovery_still_finishes_the_cleanup(monkeypatch):
+    """Each extra cancellation must be absorbed, not passed into the running stop."""
+    finished: list[int] = []
+
+    async def slow_coro():
+        await asyncio.sleep(0.3)
+        finished.append(1)
+        return True
+
+    task = asyncio.create_task(basalt_mod._await_shielded(slow_coro()))
+    for _ in range(3):
+        await asyncio.sleep(0.05)
+        task.cancel()
+
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+    assert finished == [1], "repeated cancellation must not cut the cleanup short"
+
+
+def test_python_path_entries_become_absolute(monkeypatch, tmp_path):
+    """A relative entry would be validated here and imported in the engine's directory."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "python3.14" / "site-packages").mkdir(parents=True)
+    monkeypatch.setenv("CARETAKER_BASALT_PYTHONPATH", "python3.14/site-packages")
+
+    entries = basalt_mod.python_path().split(":")
+    assert entries and all(Path(entry).is_absolute() for entry in entries), entries
+
+
+async def test_status_does_not_let_a_dead_tree_vouch_for_a_stranger(monkeypatch):
+    """A crashed owner keeps its anchor; status must reconcile before using it."""
+
+    async def ready_payload():
+        return _payload("ready")
+
+    monkeypatch.setattr(basalt_mod, "_models_payload", ready_payload)
+    monkeypatch.setattr(basalt_mod, "_group_alive", lambda: False)
+    dead = _FakeProcess(exits=True)
+    dead.returncode = 1
+    basalt_mod._process = dead
+    basalt_mod._pgid = 4242
+    basalt_mod._owns_engine = True
+    basalt_mod._anchor_seen = True
+
+    snapshot = await basalt_mod.status_basalt()
+
+    assert snapshot["up"] is True        # something answers
+    assert snapshot["owned"] is False    # but it is not ours any more
+    assert snapshot["ready"] is False    # and a dead tree's anchor does not vouch for it
+
+
+# ── the ninth review round ───────────────────────────────────────────
+
+
+async def test_status_ignores_a_dead_trees_kv_line(monkeypatch):
+    """The latch is not the only leftover: the raw KV line must not vouch either."""
+
+    async def ready_payload():
+        return _payload("ready")
+
+    monkeypatch.setattr(basalt_mod, "_models_payload", ready_payload)
+    monkeypatch.setattr(basalt_mod, "_group_alive", lambda: False)
+    dead = _FakeProcess(exits=True)
+    dead.returncode = 1
+    basalt_mod._process = dead
+    basalt_mod._pgid = 4242
+    basalt_mod._owns_engine = True
+    basalt_mod._anchor_seen = True
+    basalt_mod._tail.append("[server] kv       0.1GiB cuda1 slots=1x262144")
+
+    snapshot = await basalt_mod.status_basalt()
+
+    assert snapshot["up"] is True
+    assert snapshot["ready"] is False, "a dead tree's output must not vouch for a stranger"
+    assert basalt_mod._tail_has(basalt_mod.SERVING_ANCHOR) is False
+
+
+def test_a_nested_versioned_path_with_the_wrong_inner_version_is_refused(tmp_path, monkeypatch):
+    """The nearest versioned directory decides: an outer match proves nothing."""
+    nested = tmp_path / "python3.14" / "archive" / "python3.13" / "site-packages"
+    nested.mkdir(parents=True)
+    monkeypatch.setenv("CARETAKER_BASALT_PYTHONPATH", str(nested))
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        basalt_mod._validate_python_path()
+
+    assert excinfo.value.code == basalt_mod.CODE_NOT_CONFIGURED
+    assert "python3.13" in str(excinfo.value)
+
+
+# ── the tenth review round ───────────────────────────────────────────
+
+
+class _FakeStream:
+    """A stream that yields the given lines and then EOF."""
+
+    def __init__(self, lines: list[bytes]) -> None:
+        self._lines = list(lines)
+
+    async def readline(self) -> bytes:
+        if self._lines:
+            return self._lines.pop(0)
+        return b""
+
+
+async def test_output_from_a_dropped_tree_does_not_restore_readiness(monkeypatch):
+    """Buffered output from a dead tree must not vouch for a replacement."""
+    stale = _FakeProcess()
+    stream = _FakeStream([b"[server] kv       0.1GiB cuda1 slots=1x262144\n"])
+    basalt_mod._process = _FakeProcess(pid=9999)  # a different, current process
+    basalt_mod._anchor_seen = False
+    basalt_mod._tail.clear()
+
+    await basalt_mod._capture_output(stream, stale)
+
+    assert basalt_mod._anchor_seen is False
+    assert basalt_mod._tail_has(basalt_mod.SERVING_ANCHOR) is False
+
+
+async def test_reconciliation_stops_the_reader(monkeypatch):
+    """A capture task left running after the tree is dropped can still write."""
+    started = asyncio.Event()
+
+    async def slow_reader():
+        started.set()
+        await asyncio.sleep(3600)
+
+    task = asyncio.create_task(slow_reader())
+    await started.wait()
+    basalt_mod._capture_task = task
+
+    monkeypatch.setattr(basalt_mod, "_group_alive", lambda: False)
+    dead = _FakeProcess(exits=True)
+    dead.returncode = 1
+    basalt_mod._process = dead
+    basalt_mod._pgid = 4242
+    basalt_mod._owns_engine = True
+
+    basalt_mod._reconcile_exited_tree()
+
+    assert basalt_mod._capture_task is None
+    assert task.cancelled() or task.cancelling()
+
+
+async def test_an_ipv6_host_becomes_a_valid_url(tmp_path, monkeypatch):
+    """`http://::1:11470` is not a URL; the bracket is what makes it one."""
+    config = tmp_path / "basalt_config.json"
+    config.write_text(
+        json.dumps({"models": [], "server": {"host": "::1", "port": 11470}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(basalt_mod, "base_url", _REAL_BASE_URL)
+    monkeypatch.delenv("CARETAKER_BASALT_BASE_URL", raising=False)
+    monkeypatch.setenv("CARETAKER_BASALT_CONFIG", str(config))
+
+    assert basalt_mod.base_url() == "http://[::1]:11470"
+
+
+# ── the eleventh review round ────────────────────────────────────────
+
+
+async def test_a_listener_that_stalls_counts_as_occupied(monkeypatch):
+    """Accepting and then not answering is still occupying the port."""
+    _fake_client(monkeypatch, exc=basalt_mod.httpx.ReadTimeout("read timed out"))
+
+    assert await basalt_mod._port_answers() is True
+
+
+async def test_a_refused_connection_counts_as_free(monkeypatch):
+    """The other half: a refused connection really does mean nothing is there."""
+    _fake_client(monkeypatch, exc=basalt_mod.httpx.ConnectError("refused"))
+
+    assert await basalt_mod._port_answers() is False
+
+
+async def test_release_reconciles_before_deciding_who_owns_the_port(monkeypatch):
+    """A dead handle plus a stranger must read as foreign, not as a failed stop."""
+
+    async def answers():
+        return True
+
+    monkeypatch.setattr(basalt_mod, "_port_answers", answers)
+    monkeypatch.setattr(basalt_mod, "_group_alive", lambda: False)
+    dead = _FakeProcess(exits=True)
+    dead.returncode = 1
+    basalt_mod._process = dead
+    basalt_mod._pgid = 4242
+    basalt_mod._owns_engine = True
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        await basalt_mod.release_basalt()
+
+    assert excinfo.value.code == basalt_mod.CODE_FOREIGN_ENGINE

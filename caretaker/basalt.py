@@ -1,0 +1,1067 @@
+"""Basalt engine lifecycle — the third engine kind, behind its own ``/basalt`` surface.
+
+This module owns exactly one thing: the process tree of a ``basalt`` engine and the
+question whether it may be started, is ready, and is gone again. It deliberately
+does **not** know about model routing, the catalogue or the gateway — one controller
+per engine, and the HTTP layer decides which request reaches which surface.
+
+Ground truth, measured on this host (2026-12-10) — each fact below shapes the code,
+so it is recorded here rather than rediscovered:
+
+* ``basalt serve --config <json>`` starts a **supervisor** that spawns the **engine**
+  as its child. The supervisor is ~88 MB; the child is ~14 GB RSS and holds the
+  ~14.4 GiB of VRAM. The VRAM therefore lives in a descendant, which is why every
+  signal here goes to the process *group* and never to a single pid.
+* **The listening port lies.** It accepts connections long before the engine can
+  answer, and ``GET /v1/models`` replies with ``status.value == "loading"`` while
+  the weights load. Readiness therefore requires the engine's own status *and* the
+  ``kv`` allocation line in its output; a port probe would hand the gateway a dead
+  endpoint, which is the exact failure the strata adapter exists to avoid.
+* **A stop during placement is not a prompt stop (E7).** After ``SIGTERM`` the
+  supervisor logs ``stopping`` and the child *keeps loading*: RSS rises 14.7 -> 31.3
+  GB, VRAM stays pinned at 14.4 GB, and everything is released at once at t~=22 s.
+  So a cancel must **wait for the pid to end with a budget that covers the
+  remaining load**, and no other engine may start in that window: a second engine
+  would compete with a dying one that is at its peak of allocation.
+* **A stop in steady state is <= 3 s (E8).** The same generous budget costs nothing
+  when the engine is not mid-start.
+
+Residual bound, stated rather than hidden: a ``SIGKILL`` of caretaker itself runs no
+hook here, so the tree survives and keeps its VRAM. Reclaiming that needs an
+ownership witness that outlives this process, not a handle; until then a foreign
+engine is refused (never adopted, never killed), which is at least honest.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import math
+import os
+import signal
+import time
+from collections import deque
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+logger = logging.getLogger("caretaker.basalt")
+
+#: Typed codes: the HTTP layer branches on these instead of on message text.
+CODE_NOT_CONFIGURED = "basalt_not_configured"
+CODE_START_FAILED = "basalt_start_failed"
+CODE_START_CONFLICT = "basalt_start_conflict"
+CODE_STOP_FAILED = "basalt_stop_failed"
+CODE_FOREIGN_ENGINE = "basalt_foreign_engine"
+CODE_NOT_READY = "basalt_not_ready"
+
+#: Supervisor output anchors. ``ready`` means "the HTTP server is up", which is
+#: *not* readiness; ``kv`` is printed after the weights are resident and the KV
+#: cache is allocated, so it is the last thing that happens before serving.
+READY_ANCHOR = "[server] ready"
+SERVING_ANCHOR = "[server] kv"
+
+#: Statuses that positively mean "serving". A status outside these sets is *not*
+#: readiness: an allowlist is the only form that cannot mistake ``failed``, a new
+#: engine's private wording, or a missing field for success.
+_READY_STATUSES = frozenset({"ready", "loaded", "serving", "idle"})
+
+#: Statuses that mean "not yet" — useful only for the message, never for a verdict.
+_NOT_READY_STATUSES = frozenset({"loading", "starting", "initializing", "placing"})
+
+TAIL_LINES = 200
+
+
+class BasaltLifecycleError(RuntimeError):
+    """A refusal or a failure with a machine-readable ``code``.
+
+    The HTTP layer maps this to a flat ``{"error": code, "message": ...}`` body, so
+    a caller can branch on the code instead of matching prose.
+    """
+
+    def __init__(self, message: str, *, code: str = CODE_START_FAILED) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+# ── configuration ────────────────────────────────────────────────────
+#
+# Every path, port and timeout is resolved from the environment with a documented
+# default: this host's layout is a default, not a fact baked into the code, and a
+# second basalt installation must be configurable without editing this module.
+
+
+def _env(name: str, default: str = "") -> str:
+    value = os.environ.get(name)
+    return default if value is None or not value.strip() else value.strip()
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise BasaltLifecycleError(
+            f"{name} must be a number, got {raw!r}", code=CODE_NOT_CONFIGURED
+        ) from exc
+    if not math.isfinite(value):
+        raise BasaltLifecycleError(
+            f"{name} must be a finite number, got {raw!r}", code=CODE_NOT_CONFIGURED
+        )
+    if value < 0:
+        raise BasaltLifecycleError(
+            f"{name} must not be negative, got {raw!r}", code=CODE_NOT_CONFIGURED
+        )
+    return value
+
+
+def binary_path() -> Path:
+    """The ``basalt`` executable, resolved.
+
+    Absolute on purpose: the subprocess runs in the engine's working directory, so a
+    relative value would be validated against caretaker's cwd and then executed relative
+    to a different one — preflight and launch would be looking at two different files.
+    """
+    return Path(_env("CARETAKER_BASALT_BIN", "/home/flip/basalt/bin/basalt")).expanduser().resolve()
+
+
+def config_path() -> Path:
+    """The JSON config the supervisor reads; its ``server`` block decides the port."""
+    return Path(
+        _env("CARETAKER_BASALT_CONFIG", str(binary_path().parent / "basalt_config.json"))
+    ).expanduser().resolve()
+
+
+def working_dir() -> Path:
+    """The supervisor's cwd: ``basalt serve`` resolves relative paths against it."""
+    return Path(_env("CARETAKER_BASALT_CWD", str(binary_path().parent))).expanduser().resolve()
+
+
+def python_path() -> str:
+    """The embedded-interpreter site-packages the supervisor needs on ``PYTHONPATH``.
+
+    The engine binary embeds its own CPython and imports ``serve.server``; without
+    this it cannot start at all (measured: an immediate ``ModuleNotFoundError``).
+    """
+    default = str(working_dir() / ".venv" / "lib" / "python3.14" / "site-packages")
+    raw = _env("CARETAKER_BASALT_PYTHONPATH", default)
+    # Absolute entries only: the subprocess runs in the engine's directory, so a relative
+    # entry would be validated here and imported there — two different trees.
+    entries = [
+        str(Path(entry).expanduser().resolve())
+        for entry in raw.split(os.pathsep)
+        if entry.strip()
+    ]
+    return os.pathsep.join(entries)
+
+
+def _config_document() -> dict[str, Any]:
+    """Parse the config JSON; an unreadable one is a configuration error, not a crash."""
+    path = config_path()
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise BasaltLifecycleError(
+            f"basalt config {path} is not readable ({exc})", code=CODE_NOT_CONFIGURED
+        ) from exc
+    except UnicodeDecodeError as exc:
+        # Bytes that are not UTF-8 still have to reach the operator as a typed
+        # configuration refusal: /basalt/status is where they go to find out why.
+        raise BasaltLifecycleError(
+            f"basalt config {path} is not valid UTF-8 ({exc})", code=CODE_NOT_CONFIGURED
+        ) from exc
+    try:
+        document = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise BasaltLifecycleError(
+            f"basalt config {path} is not valid JSON ({exc})", code=CODE_NOT_CONFIGURED
+        ) from exc
+    if not isinstance(document, dict):
+        raise BasaltLifecycleError(
+            f"basalt config {path} must hold an object", code=CODE_NOT_CONFIGURED
+        )
+    return document
+
+
+def base_url() -> str:
+    """The engine's OpenAI-compatible base URL.
+
+    Derived from the config's own ``server`` block so there is one source of truth
+    for the port; the env override exists for a test listener and for a host that
+    fronts the engine differently. No ``/v1`` suffix: callers append their path.
+    """
+    explicit = os.environ.get("CARETAKER_BASALT_BASE_URL")
+    if explicit is not None and explicit.strip():
+        return explicit.strip().rstrip("/")
+    document = _config_document()
+    server = document.get("server")
+    if not isinstance(server, dict):
+        raise BasaltLifecycleError(
+            "basalt config has no 'server' block, so the port is unknown",
+            code=CODE_NOT_CONFIGURED,
+        )
+    host = str(server.get("host") or "127.0.0.1")
+    if ":" in host and not host.startswith("["):
+        # `http://::1:11470` is not a URL: an IPv6 literal needs its brackets.
+        host = f"[{host}]"
+    port = server.get("port")
+    if not isinstance(port, int) or not 1 <= port <= 65535:
+        raise BasaltLifecycleError(
+            f"basalt config 'server.port' must be a port number, got {port!r}",
+            code=CODE_NOT_CONFIGURED,
+        )
+    return f"http://{host}:{port}"
+
+
+def idle_seconds() -> float:
+    """Release the engine after this long without an ensure; ``0`` disables it."""
+    return _env_float("CARETAKER_BASALT_IDLE_SECONDS", 900.0)
+
+
+def ready_timeout() -> float:
+    """How long a start may take to become ready (measured: ~30 s for a cold load)."""
+    return _env_float("CARETAKER_BASALT_READY_TIMEOUT", 240.0)
+
+
+def stop_timeout() -> float:
+    """Budget for a stop to end the tree on its own.
+
+    Deliberately generous: E7 measured a cancelled start taking ~22 s to release its
+    memory, so a shorter budget would escalate to ``SIGKILL`` exactly in the window
+    where the engine is at its allocation peak. In steady state the tree is gone in
+    <= 3 s, so this never costs anything when it is not needed.
+    """
+    return _env_float("CARETAKER_BASALT_STOP_TIMEOUT", 30.0)
+
+
+def kill_timeout() -> float:
+    """Budget for the tree to disappear after ``SIGKILL``."""
+    return _env_float("CARETAKER_BASALT_KILL_TIMEOUT", 10.0)
+
+
+def probe_timeout() -> float:
+    """Per-request timeout for the readiness probe."""
+    return _env_float("CARETAKER_BASALT_PROBE_TIMEOUT", 5.0)
+
+
+# ── state ────────────────────────────────────────────────────────────
+
+_process: asyncio.subprocess.Process | None = None
+#: The process group established at spawn. Kept separately from ``_process`` because
+#: the launcher can exit while its engine descendant is still alive — and that
+#: descendant is the one holding the VRAM, so the group must outlive the handle.
+_pgid: int | None = None
+#: Latched readiness evidence. The diagnostic tail is bounded and evicts old lines, so
+#: "the KV line was printed" cannot be answered by the tail alone once a long-running
+#: engine has written 200 more lines: a healthy engine would then be reported as
+#: starting. Reset on every start and stop.
+_anchor_seen = False
+_owns_engine = False
+_ready = False
+_served_model: str | None = None
+_last_use: float | None = None
+_watcher_task: asyncio.Task[None] | None = None
+_capture_task: asyncio.Task[None] | None = None
+_tail: deque[str] = deque(maxlen=TAIL_LINES)
+_lock = asyncio.Lock()
+_manager_getter: Callable[[], Any] | None = None
+
+
+def init(manager_getter: Callable[[], Any]) -> None:
+    """Inject the manager getter (llama exclusivity + unload), as ``strata.init`` does."""
+    global _manager_getter
+    _manager_getter = manager_getter
+
+
+def _manager() -> Any:
+    if _manager_getter is None:
+        raise BasaltLifecycleError(
+            "basalt surface is not initialised (no manager getter)",
+            code=CODE_NOT_CONFIGURED,
+        )
+    return _manager_getter()
+
+
+def _tail_has(anchor: str) -> bool:
+    return any(anchor in line for line in _tail)
+
+
+# ── probing ──────────────────────────────────────────────────────────
+
+
+def _status_verdict(payload: Any) -> bool | None:
+    """Read the engine's own "am I ready" answer.
+
+    ``True`` only for a status that positively says serving, ``False`` for one that
+    says it is still working, and ``None`` when it says something we do not recognise
+    or nothing at all. ``None`` is deliberately *not* success: an allowlist cannot be
+    talked into "ready" by a status this code has never seen, which is how a failed
+    load used to read as a healthy one.
+    """
+    entries = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(entries, list) or not entries:
+        return None
+    first = entries[0]
+    if not isinstance(first, dict):
+        return None
+    status = first.get("status")
+    value = status.get("value") if isinstance(status, dict) else status
+    if not isinstance(value, str):
+        return None
+    normalised = value.strip().lower()
+    if normalised in _READY_STATUSES:
+        return True
+    if normalised in _NOT_READY_STATUSES:
+        return False
+    return None
+
+
+async def _models_payload() -> Any | None:
+    """``GET /v1/models``, or ``None`` when the endpoint does not answer."""
+    try:
+        async with httpx.AsyncClient(timeout=probe_timeout()) as client:
+            response = await client.get(f"{base_url()}/v1/models")
+    except Exception:  # noqa: BLE001 — every transport failure means "no answer"
+        return None
+    if response.status_code != 200:
+        return None
+    try:
+        return response.json()
+    except Exception:  # noqa: BLE001 — a non-JSON body is not a readiness claim
+        return None
+
+
+def _is_serving(payload: Any) -> bool:
+    """Judge one ``/v1/models`` answer: positively loaded **and** the KV stage ran.
+
+    Both halves are required, and both are positive evidence: an allowlisted status and
+    a latched anchor. Neither alone may be read as ready.
+    """
+    if payload is None or _status_verdict(payload) is not True:
+        return False
+    return _anchor_seen or _tail_has(SERVING_ANCHOR)
+
+
+async def _serving() -> bool:
+    """Probe the engine and judge it."""
+    return _is_serving(await _models_payload())
+
+
+async def _port_serves() -> bool:
+    """Whether a *basalt-shaped* answer comes back on the engine port."""
+    return await _models_payload() is not None
+
+
+async def _port_answers() -> bool:
+    """Whether *anything* speaks HTTP on the engine port, whatever it says.
+
+    Deliberately independent of the readiness payload: a foreign service that answers
+    404, or 200 with a body that is not JSON, still occupies the port. Treating that as
+    "free" would unload llama and then fail the launch against an occupied address —
+    the most expensive order in which to discover it.
+    """
+    try:
+        async with httpx.AsyncClient(timeout=probe_timeout()) as client:
+            await client.get(f"{base_url()}/v1/models")
+    except (httpx.ConnectError, httpx.ConnectTimeout, OSError):
+        # Nothing accepted the connection: the port really is free.
+        return False
+    except Exception:  # noqa: BLE001 — accepted but stalled or garbage
+        # A read timeout means something *accepted* and did not answer; a protocol error
+        # means something answered nonsense. Both are an occupied endpoint, and launching
+        # here would fail after llama had been unloaded.
+        return True
+    return True
+
+
+# ── the tree ─────────────────────────────────────────────────────────
+
+
+def _argv() -> list[str]:
+    """Supervisor command line.
+
+    ``serve`` (not ``--serve``) is the documented launcher: it starts the python
+    supervisor that then spawns the engine child. Driving the launcher keeps the
+    engine's own CLI contract in one place instead of reimplementing it here.
+    """
+    return [
+        str(binary_path()),
+        "serve",
+        "--config",
+        str(config_path()),
+    ]
+
+
+def _spawn_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env["PYTHONPATH"] = python_path()
+    return env
+
+
+def _validate_python_path() -> None:
+    """Reject an import path that cannot belong to the interpreter the engine embeds.
+
+    The binary embeds CPython and imports ``serve.server`` from ``PYTHONPATH``, so a
+    path for a different minor version passes every other check and then fails *inside*
+    the engine — after llama-server has already been unloaded for the start. Catching it
+    here costs one ``isdir`` and keeps a misconfiguration from becoming an outage.
+    """
+    expected = _env("CARETAKER_BASALT_PYTHON_VERSION", "3.14")
+    for entry in python_path().split(os.pathsep):
+        candidate = Path(entry)
+        if not entry or not candidate.is_dir():
+            raise BasaltLifecycleError(
+                f"CARETAKER_BASALT_PYTHONPATH entry {entry!r} is not a directory",
+                code=CODE_NOT_CONFIGURED,
+            )
+        wanted = f"python{expected}"
+        versions = [part for part in candidate.parts if part.startswith("python3.")]
+        if not versions:
+            # An unversioned directory can hold extensions built for any minor version,
+            # so "it exists" proves nothing; the versioned layout is the evidence.
+            raise BasaltLifecycleError(
+                f"CARETAKER_BASALT_PYTHONPATH entry {entry!r} is not a versioned "
+                f"site-packages path; expected .../{wanted}/site-packages",
+                code=CODE_NOT_CONFIGURED,
+            )
+        # `versions[-1]` is the nearest versioned directory in the path, and that is the
+        # one the packages belong to: `/opt/python3.14/archive/python3.13/site-packages`
+        # contains both names, and only the inner one says what was compiled.
+        if versions[-1] != wanted:
+            raise BasaltLifecycleError(
+                f"CARETAKER_BASALT_PYTHONPATH points at {versions[-1]} packages but the "
+                f"engine runs {wanted}",
+                code=CODE_NOT_CONFIGURED,
+            )
+
+
+def _validate_launch() -> None:
+    path = binary_path()
+    if not path.is_file() or not os.access(path, os.X_OK):
+        raise BasaltLifecycleError(
+            f"basalt binary {path} is missing or not executable",
+            code=CODE_NOT_CONFIGURED,
+        )
+    cwd = working_dir()
+    if not cwd.is_dir():
+        # Every relative path inside the engine config resolves here, and subprocess
+        # creation fails on a bad cwd — but only *after* llama has been unloaded.
+        raise BasaltLifecycleError(
+            f"CARETAKER_BASALT_CWD {cwd} is not a directory",
+            code=CODE_NOT_CONFIGURED,
+        )
+    _validate_python_path()
+    # Every timeout is resolved *before* anything is unloaded or spawned: an invalid
+    # budget discovered during the readiness wait would surface after the tree exists,
+    # leaving an engine nobody asked to keep.
+    for resolve in (ready_timeout, stop_timeout, kill_timeout, probe_timeout):
+        resolve()
+    # The base URL decides where every readiness probe goes; resolving it here surfaces a
+    # missing or unusable server.port as basalt_not_configured *before* llama is unloaded,
+    # instead of as a bare "not ready" after the tree has already been spawned.
+    base_url()
+    document = _config_document()
+    models = document.get("models")
+    if not isinstance(models, list) or not models:
+        raise BasaltLifecycleError(
+            f"basalt config {config_path()} declares no models",
+            code=CODE_NOT_CONFIGURED,
+        )
+    for entry in models:
+        if not isinstance(entry, dict):
+            continue
+        model = entry.get("model")
+        if isinstance(model, str) and model:
+            # Resolve against the directory the engine runs in, not caretaker's cwd: a
+            # relative path in the config is relative to *basalt*, so checking it here
+            # would either reject a valid model or bless an unrelated file.
+            candidate = Path(model)
+            if not candidate.is_absolute():
+                candidate = working_dir() / candidate
+            if not candidate.exists():
+                raise BasaltLifecycleError(
+                    f"basalt model {model} from {config_path()} does not exist "
+                    f"(resolved to {candidate})",
+                    code=CODE_NOT_CONFIGURED,
+                )
+
+
+async def _capture_output(
+    stream: asyncio.StreamReader, proc: asyncio.subprocess.Process
+) -> None:
+    """Keep the supervisor's recent output, and latch the one line readiness needs.
+
+    The tail is diagnostics and is bounded; the anchor is evidence and must survive the
+    eviction of the line that carried it.
+    """
+    global _anchor_seen
+    try:
+        while True:
+            line = await stream.readline()
+            if not line:
+                return
+            text = line.decode("utf-8", "replace").rstrip()
+            if _process is not proc:
+                # Buffered output from a tree we have already dropped: it belongs to a
+                # dead engine, and its KV line must not vouch for whatever answers next.
+                continue
+            _tail.append(text)
+            if SERVING_ANCHOR in text:
+                _anchor_seen = True
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.debug("basalt output capture ended", exc_info=True)
+
+
+def _group_alive() -> bool:
+    """Whether anything in the spawned group still exists.
+
+    The launcher can exit while its engine descendant lives on, and *that* descendant
+    holds the VRAM — so "is it gone" has to be asked of the group, not of the handle.
+    """
+    if _pgid is None:
+        return False
+    try:
+        os.killpg(_pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # it exists; we simply may not signal it
+    return True
+
+
+def _signal_group(sig: int) -> None:
+    """Signal the whole tree, never one pid.
+
+    ``start_new_session=True`` at spawn makes the group id equal to the launcher pid,
+    so ``killpg`` reaches the engine descendant too — including after the launcher has
+    exited, which is precisely the case that used to leak its memory.
+    """
+    if _pgid is None:
+        return
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(_pgid, sig)
+
+
+async def _wait_group_gone(budget: float) -> bool:
+    """Wait for the entire group to disappear, up to ``budget``.
+
+    Waiting on the launcher alone is not enough: it is a member of the group, so group
+    disappearance implies the launcher ended *and* nothing of the engine survived.
+    """
+    if _pgid is None:
+        proc = _process
+        if proc is None:
+            return True
+        with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
+            await asyncio.wait_for(proc.wait(), timeout=budget)
+            return proc.returncode is not None
+        return False
+    deadline = time.monotonic() + budget
+    while _group_alive():
+        if time.monotonic() >= deadline:
+            return False
+        await asyncio.sleep(0.1)
+    return True
+
+
+async def _await_shielded(coro: Any) -> Any:
+    """Await a cleanup to completion even when the caller is cancelled, then re-raise.
+
+    A cancellation arriving mid-escalation (SIGTERM sent, SIGKILL not yet reached) would
+    otherwise hand the lifecycle lock back while the tree still holds its VRAM — and with
+    the idle release disabled nothing comes back for it.
+
+    Cancellations are absorbed in a loop rather than once: a caller that is cancelled
+    again while the cleanup is finishing would otherwise cut the *recovery* await short,
+    which is the same leak one step later.
+    """
+    task = asyncio.create_task(coro)
+    current = asyncio.current_task()
+    interrupted = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            interrupted = True
+            if current is not None:
+                current.uncancel()
+    if interrupted:
+        raise asyncio.CancelledError()
+    return task.result()
+
+
+async def _stop_tree(reason: str) -> bool:
+    """Stop the owned tree and report whether its **group** is really gone.
+
+    The escalation is deliberately shaped by the measurements: one ``SIGTERM``, then
+    the full ``stop_timeout`` budget for a *cancelled start* to finish its load and
+    release its own memory (the E7 window), then ``SIGKILL``. A second ``SIGTERM`` is
+    not sent early — the supervisor documents ``Ctrl+C again to force``, and forcing
+    during placement is exactly what the budget exists to avoid.
+
+    Two things this must not get wrong, because both are silent VRAM leaks:
+
+    * the launcher exiting is not the tree exiting — its engine child is what holds the
+      memory, so the signal goes to the group even when the handle already ended;
+    * a group that still exists after ``SIGKILL`` is a failed stop, never a release.
+    """
+    global _process, _capture_task, _ready, _pgid, _anchor_seen, _owns_engine
+    if _process is None and _pgid is None:
+        _ready = False
+        return True
+    logger.info("basalt: stopping the engine (%s)", reason)
+    _signal_group(signal.SIGTERM)
+    if not await _wait_group_gone(stop_timeout()):
+        logger.warning(
+            "basalt: the tree outlived its %ss budget after SIGTERM — forcing",
+            stop_timeout(),
+        )
+        _signal_group(signal.SIGKILL)
+        if not await _wait_group_gone(kill_timeout()):
+            raise BasaltLifecycleError(
+                "basalt did not stop: its process group survived SIGKILL, so its "
+                "VRAM is still held",
+                code=CODE_STOP_FAILED,
+            )
+    proc, _process = _process, None
+    if proc is not None and proc.returncode is None:
+        # Reap the launcher so it does not linger as a zombie now that the group is
+        # gone; a failure here cannot hold VRAM, so it is not worth raising.
+        with contextlib.suppress(TimeoutError, asyncio.TimeoutError, ProcessLookupError):
+            await asyncio.wait_for(proc.wait(), timeout=kill_timeout())
+    if _capture_task is not None:
+        _capture_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await _capture_task
+        _capture_task = None
+    _pgid = None
+    _anchor_seen = False
+    _ready = False
+    _owns_engine = False
+    # Drop the dead tree's output as well: it is diagnostics for a human, and a KV line
+    # left behind would read as evidence that whatever answers on the port next is ready.
+    _tail.clear()
+    return True
+
+
+# ── exclusivity ──────────────────────────────────────────────────────
+
+
+async def _refuse_if_strata_warm() -> None:
+    """Refuse to start next to a warm Strata engine.
+
+    Strata needs both cards; a basalt start would either fail to allocate or evict
+    it. This is a *refusal*, not arbitration: the caller releases Strata explicitly,
+    so the decision stays visible in one place instead of being taken by whichever
+    engine was asked last.
+    """
+    from . import strata as _strata
+
+    snapshot = await _strata.status_strata()
+    if not snapshot.get("up"):
+        return
+    raise BasaltLifecycleError(
+        "a Strata engine is serving and needs both cards; release it "
+        "(POST /strata/release) before starting basalt",
+        code=CODE_START_CONFLICT,
+    )
+
+
+async def _unload_llama() -> None:
+    """Unload llama-server before a start: the overlap does not fit."""
+    manager = _manager()
+    try:
+        await manager.unload()
+    except Exception as exc:
+        raise BasaltLifecycleError(
+            f"llama-server did not unload ({exc}) — refusing to start basalt next to it",
+            code=CODE_STOP_FAILED,
+        ) from exc
+
+
+# ── public surface ───────────────────────────────────────────────────
+
+
+def _snapshot(*, up: bool, ready: bool | None = None) -> dict[str, Any]:
+    """Report the surface without ever raising on an unusable knob.
+
+    ``/basalt/status`` is the route an operator uses to find out *why* the engine
+    does not release; a 503 caused by the very setting under investigation would hide
+    the answer, so an invalid knob is reported as text.
+    """
+    try:
+        idle = idle_seconds()
+        idle_error = None
+    except BasaltLifecycleError as exc:
+        idle, idle_error = None, str(exc)
+    pid = _process.pid if _process is not None and _process.returncode is None else None
+    try:
+        resolved_url: str | None = base_url()
+        config_error: str | None = None
+    except BasaltLifecycleError as exc:
+        # Basalt is an optional third engine: a host without its config must still be
+        # able to ask /basalt/status *why* it is unusable, instead of getting a 500.
+        resolved_url, config_error = None, str(exc)
+    return {
+        "up": bool(up),
+        "ready": _ready if ready is None else ready,
+        "owned": _owns_engine,
+        "pid": pid,
+        "model": _served_model,
+        "idle_seconds": idle,
+        "idle_error": idle_error,
+        "idle_remaining_seconds": (
+            None
+            if _last_use is None or idle is None or idle <= 0
+            else max(0.0, idle - (time.monotonic() - _last_use))
+        ),
+        "base_url": resolved_url,
+        "config_error": config_error,
+        "binary": str(binary_path()),
+        "config": str(config_path()),
+        "tail": list(_tail)[-10:],
+    }
+
+
+async def status_basalt() -> dict[str, Any]:
+    """Readiness plus the idle timer, from a **live** probe.
+
+    Reporting the cached ``_ready`` would keep saying "ready" after the engine crashed
+    or began reporting a failure — which is exactly when an operator reads this route.
+    """
+    # Reconcile before reporting: a crashed tree keeps its handle and its latched anchor,
+    # and both would vouch for whatever answers on the port next.
+    _reconcile_exited_tree()
+    payload = await _models_payload()
+    return _snapshot(up=payload is not None, ready=_is_serving(payload))
+
+
+def _reconcile_exited_tree() -> None:
+    """Forget an owned tree whose launcher exited and whose group is gone.
+
+    A crash after a successful start leaves a dead handle behind. Treating that as
+    "still starting" would refuse every later ensure until something else cleaned it
+    up — and nothing else owns it. The group check keeps the dangerous case honest: if
+    the group survives, the engine still holds VRAM and the stop path must run instead.
+    """
+    global _process, _owns_engine, _ready, _pgid, _anchor_seen
+    if not _owns_engine or _process is None or _process.returncode is None:
+        return
+    if _group_alive():
+        return
+    logger.warning(
+        "basalt: the engine exited on its own (code %s); dropping the handle",
+        _process.returncode,
+    )
+    _process = None
+    _pgid = None
+    _anchor_seen = False
+    _ready = False
+    _owns_engine = False
+    # The output belongs to the tree that died: stop reading it and drop what it left,
+    # or a buffered KV line would vouch for a replacement we did not start.
+    global _capture_task
+    if _capture_task is not None:
+        _capture_task.cancel()
+        _capture_task = None
+    _tail.clear()
+
+
+async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
+    """Start the engine if it is not serving; idempotent.
+
+    Serialised by a module lock so two concurrent callers cannot both spawn a tree —
+    the failure mode that leaves one orphaned group holding the VRAM.
+    """
+    global _owns_engine, _served_model, _last_use, _ready, _process, _capture_task
+    global _pgid, _anchor_seen
+    async with _lock:
+        # Reconcile *before* the readiness branch: a dead tree whose group is gone must
+        # not lend its ownership, and its latched anchor must not vouch for whatever
+        # answers on the port next.
+        _reconcile_exited_tree()
+        if await _serving():
+            if not _owns_engine:
+                # Serving, but we hold no handle: its model cannot be proven and it is
+                # not ours to keep, claim or kill.
+                raise BasaltLifecycleError(
+                    "a basalt engine is already serving on "
+                    f"{base_url()} but this caretaker did not start it; refusing to "
+                    "adopt or replace a foreign engine",
+                    code=CODE_FOREIGN_ENGINE,
+                )
+            _last_use = time.monotonic()
+            _served_model = model or _served_model
+            _ready = True
+            return {"ok": True, **_snapshot(up=True)}
+
+        if _owns_engine and _process is not None and _process.returncode is not None:
+            # The launcher ended but its group survives: a descendant is holding VRAM
+            # with nobody left to reap it. Clean that up instead of refusing forever.
+            await _await_shielded(
+                _stop_tree("launcher exited while its engine survived")
+            )
+
+        if _owns_engine and _process is not None:
+            # We hold a tree that is not ready (still loading, or wedged). Starting a
+            # second one is the one thing E7 says must never happen: the dying tree is
+            # at its allocation peak.
+            raise BasaltLifecycleError(
+                "this caretaker already owns a basalt tree that is not ready yet; "
+                "wait for it or release it — starting a second engine now would compete "
+                "with one that is still allocating",
+                code=CODE_START_CONFLICT,
+            )
+
+        if await _port_answers():
+            # Something answers but we did not start it: never adopt it (its model is
+            # unprovable) and never kill it (it is not ours).
+            raise BasaltLifecycleError(
+                "a basalt engine is already serving on "
+                f"{base_url()} but this caretaker did not start it; refusing to adopt "
+                "or replace a foreign engine",
+                code=CODE_FOREIGN_ENGINE,
+            )
+
+        _validate_launch()
+        await _refuse_if_strata_warm()
+        await _unload_llama()
+
+        _tail.clear()
+        logger.info("basalt: starting %s", " ".join(_argv()))
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *_argv(),
+                cwd=str(working_dir()),
+                env=_spawn_env(),
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            raise BasaltLifecycleError(
+                f"basalt could not be started: {exc}", code=CODE_START_FAILED
+            ) from exc
+
+        _process = proc
+        _owns_engine = True
+        _ready = False
+        # start_new_session makes the launcher the process-group leader, so its pid *is*
+        # the group id we signal later — including after the launcher itself has exited.
+        _pgid = proc.pid
+        _anchor_seen = False
+        if proc.stdout is not None:
+            _capture_task = asyncio.create_task(
+                _capture_output(proc.stdout, proc), name="basalt-output"
+            )
+
+        try:
+            became_ready = await _wait_until_ready()
+        except asyncio.CancelledError:
+            # A cancelled ensure must not leave an owned tree behind: no caller is left
+            # to release it, and the idle watcher only ages a tree that saw an ensure.
+            # Shield the cleanup so the cancellation cannot cut it off half-way.
+            with contextlib.suppress(Exception):
+                await _await_shielded(_stop_tree("ensure was cancelled"))
+            raise
+
+        if became_ready:
+            _last_use = time.monotonic()
+            _served_model = model
+            _ready = True
+            logger.info("basalt: ready on %s", base_url())
+            return {"ok": True, **_snapshot(up=True)}
+
+        # A start that never becomes ready must not leave a tree behind: stop what we
+        # spawned, then report the failure with the last output lines as evidence.
+        detail = " | ".join(list(_tail)[-3:]) or "no output"
+        try:
+            await _await_shielded(_stop_tree("start did not become ready"))
+        except BasaltLifecycleError as exc:
+            # The cleanup is the part the caller needs to hear about: the tree is still
+            # owned and still holding VRAM, so reporting "not ready" alone would hide
+            # the leak behind a milder error. `_last_use` is unset on this path, so the
+            # idle watcher will not retry either.
+            raise BasaltLifecycleError(
+                f"basalt did not become ready within {ready_timeout():g}s and could not "
+                f"be stopped ({exc}) — its VRAM is still held; last output: {detail}",
+                code=CODE_STOP_FAILED,
+            ) from exc
+        raise BasaltLifecycleError(
+            f"basalt did not become ready within {ready_timeout():g}s; last output: {detail}",
+            code=CODE_NOT_READY,
+        )
+
+
+async def _wait_until_ready() -> bool:
+    """Poll until the engine is serving, the tree exits, or the budget runs out."""
+    deadline = time.monotonic() + ready_timeout()
+    while time.monotonic() < deadline:
+        proc = _process
+        if proc is not None and proc.returncode is not None:
+            # It died while starting (bad config, OOM, missing model): no point in
+            # waiting out the rest of the budget.
+            return False
+        if await _serving():
+            return True
+        await asyncio.sleep(0.5)
+    return False
+
+
+async def release_basalt() -> dict[str, Any]:
+    """Stop the engine this caretaker owns; refuse to touch a foreign one.
+
+    The stop runs as a shielded task and is waited for even when the *caller* is
+    cancelled. A half-finished escalation (SIGTERM sent, SIGKILL never reached) would
+    hand the lock back while a wedged engine still holds its VRAM, and with the idle
+    release disabled nothing would ever come back for it.
+    """
+    async with _lock:
+        return await _await_shielded(_release_locked())
+
+
+async def _release_if_idle() -> dict[str, Any] | None:
+    """Release only if the engine is *still* idle once the lock is held.
+
+    The watcher decides from a snapshot taken without the lock, and an ensure can
+    refresh the clock while that decision waits to be acted on. Without this re-check
+    the queued release tears down an engine a caller has just asked for — a fresh start
+    killed by a stale timer.
+    """
+    async with _lock:
+        if not _owns_engine or _process is None or _last_use is None:
+            return None
+        idle = idle_seconds()
+        if idle <= 0 or (time.monotonic() - _last_use) <= idle:
+            return None
+        return await _release_locked()
+
+
+async def _release_locked() -> dict[str, Any]:
+    """The release itself; the caller holds the lifecycle lock."""
+    global _owns_engine, _last_use, _served_model
+    # A dead handle must not send a release down the owned path: with a replacement on
+    # the port that would report a stop failure for an engine we never owned.
+    _reconcile_exited_tree()
+    if not _owns_engine or _process is None:
+        if await _port_answers():
+            raise BasaltLifecycleError(
+                "a basalt engine is serving on "
+                f"{base_url()} but this caretaker has no handle on it (started by "
+                "hand or by a predecessor); its VRAM was not released",
+                code=CODE_FOREIGN_ENGINE,
+            )
+        # Nothing running and nothing owned: an idempotent success.
+        return {"ok": True, **_snapshot(up=False)}
+    await _stop_tree("release requested")
+    if await _port_answers():
+        raise BasaltLifecycleError(
+            "basalt still answers after the stop — the port is served by "
+            "something this caretaker cannot see",
+            code=CODE_STOP_FAILED,
+        )
+    _owns_engine = False
+    _last_use = None
+    _served_model = None
+    return {"ok": True, **_snapshot(up=False)}
+
+
+# ── idle watcher + shutdown ──────────────────────────────────────────
+
+
+def _watch_interval(idle: float) -> float:
+    """Tick often enough to honour the budget, rarely enough to be free."""
+    if idle <= 0:
+        return 30.0
+    return max(1.0, min(30.0, idle / 4.0))
+
+
+def _idle_expired(idle: float) -> bool:
+    """Whether the owned engine has been unused past its budget.
+
+    A *snapshot*, never the decision: the release re-checks under the lock, because by
+    the time this answer is acted on an ensure may have reset the clock.
+    """
+    return (
+        idle > 0
+        and _owns_engine
+        and _last_use is not None
+        and (time.monotonic() - _last_use) > idle
+    )
+
+
+async def _idle_watcher_loop() -> None:
+    """Release the engine once it has been unused for ``idle_seconds``.
+
+    Nothing here touches the GPU while nothing of this caretaker runs: a foreign
+    engine has no timer (``_last_use`` stays ``None``) and is never stopped.
+    """
+    warned: set[str] = set()
+    while True:
+        interval = 30.0
+        try:
+            idle = idle_seconds()
+            interval = _watch_interval(idle)
+            # The decision is a snapshot taken outside the lock; an ensure may have
+            # refreshed the clock while this tick waited for it, so the re-check happens
+            # inside _release_if_idle, under the stop's own lock.
+            if _idle_expired(idle) and await _release_if_idle() is not None:
+                logger.info("basalt: released after %ss without an ensure", idle)
+        except BasaltLifecycleError as exc:
+            if exc.code not in warned:
+                warned.add(exc.code)
+                logger.warning("basalt idle watcher: %s", exc)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("basalt idle watcher tick failed")
+        await asyncio.sleep(interval)
+
+
+async def init_async() -> None:
+    """Arm the idle watcher (called from the API startup event)."""
+    global _watcher_task
+    if _watcher_task is not None and not _watcher_task.done():
+        return
+    _watcher_task = asyncio.create_task(
+        _idle_watcher_loop(), name="basalt-idle-watcher"
+    )
+    # Deliberately not resolving the budget here: a bad value belongs in the watcher's
+    # own warning and in /basalt/status. Raising while logging would turn an optional
+    # third engine's misconfiguration into a failed caretaker startup, taking the other
+    # two engines down with it.
+    logger.info("basalt lifecycle armed")
+
+
+async def shutdown_async() -> None:
+    """Cancel the watcher, then drain an engine this caretaker started.
+
+    The watcher goes first so a release it is running cannot race the drain. A
+    shutdown must never be blocked by an engine that will not stop: the drain is
+    bounded and its failure is logged, not raised.
+    """
+    global _watcher_task, _owns_engine, _last_use, _served_model
+    task, _watcher_task = _watcher_task, None
+    if task is not None:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await task
+    if not _owns_engine or _process is None:
+        return
+    try:
+        await _stop_tree("caretaker shutdown")
+    except BasaltLifecycleError as exc:
+        logger.warning("basalt: shutdown could not release the engine: %s", exc)
+        return
+    _owns_engine = False
+    _last_use = None
+    _served_model = None

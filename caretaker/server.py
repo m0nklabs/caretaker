@@ -32,6 +32,7 @@ from typing import Annotated
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 
+from . import basalt as _basalt
 from . import comfy as _comfy
 from . import strata as _strata
 from .manager_llamacpp import (
@@ -133,6 +134,9 @@ async def _lifespan(app: FastAPI):
     # The Strata idle watcher: without it a started engine keeps its 11-15 GB
     # until something else stops it (no Strata setting hands VRAM back).
     await _strata.init_async()
+    # The basalt idle watcher: a started engine keeps ~14 GB of VRAM until something
+    # stops it, and no basalt setting hands memory back on its own.
+    await _basalt.init_async()
     armed: Caretaker | None = None
     watchdog_settings = _watchdog_settings()
     if watchdog_settings is not None:
@@ -169,6 +173,7 @@ async def _lifespan(app: FastAPI):
                 # failing watchdog-stop must not skip the Comfy cleanup below.
                 logger.exception("watchdog stop failed at shutdown")
         await _strata.shutdown_async()
+        await _basalt.shutdown_async()
         await _comfy.shutdown_async()
 
 
@@ -248,6 +253,10 @@ def _manager() -> Caretaker:
 _tts_init(lambda: _manager())
 _stt_init(lambda: _manager())
 _strata.init(lambda: _manager())
+# The basalt surface needs the same accessor for the same reason: its start unloads
+# llama-server first and refuses to run next to a warm Strata engine, so it cannot
+# arbitrate without a manager to ask.
+_basalt.init(lambda: _manager())
 
 
 def _invalid_request(message: str) -> JSONResponse:
@@ -439,6 +448,61 @@ async def strata_release_route() -> JSONResponse:
     try:
         return JSONResponse(content=await _strata.release_strata())
     except _strata.StrataLifecycleError as exc:
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"error": exc.code, "message": str(exc)},
+        )
+
+
+@app.get("/basalt/status", dependencies=[Depends(require_caretaker_key)])
+async def basalt_status_route() -> dict:
+    """Readiness of the basalt engine plus its idle timer.
+
+    Never a refusal: this is the route an operator uses to find out why the engine
+    does not release, so a broken knob is reported as text instead of a 503.
+    """
+    return await _basalt.status_basalt()
+
+
+@app.post("/basalt/ensure", dependencies=[Depends(require_caretaker_key)])
+async def basalt_ensure_route(request: Request) -> JSONResponse:
+    """Start the basalt engine on demand; llama-server is unloaded first (exclusive).
+
+    The body is optional: ``{"model": "<name>"}`` is recorded for the status surface
+    only. The engine serves what its own config declares, so the name cannot select
+    something else here — that would be a second controller for one process.
+    """
+    raw = await request.body()
+    model: str | None = None
+    if raw.strip():
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            return _invalid_request("request body must be valid JSON")
+        if not isinstance(body, dict):
+            return _invalid_request("body must be a JSON object")
+        requested = body.get("model")
+        if requested is not None and not isinstance(requested, str):
+            return _invalid_request("'model' must be a string or null")
+        model = requested
+    try:
+        return JSONResponse(content=await _basalt.ensure_basalt(model))
+    except _basalt.BasaltLifecycleError as exc:
+        # Flat machine-readable body — the repo contract, no "detail" wrapper. A start
+        # that was refused, timed out or could not unload llama-server is not a 200
+        # with ok=false: the engine is not serving.
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"error": exc.code, "message": str(exc)},
+        )
+
+
+@app.post("/basalt/release", dependencies=[Depends(require_caretaker_key)])
+async def basalt_release_route() -> JSONResponse:
+    """Stop the basalt engine (frees its ~14 GB of VRAM)."""
+    try:
+        return JSONResponse(content=await _basalt.release_basalt())
+    except _basalt.BasaltLifecycleError as exc:
         return JSONResponse(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             content={"error": exc.code, "message": str(exc)},
