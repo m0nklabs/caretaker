@@ -32,6 +32,7 @@ import yaml
 from caretaker.manager_llamacpp import (
     Caretaker,
     LlamaLaunchConfigError,
+    ModelMismatchError,
     UnsupportedModelEngineError,
 )
 from caretaker.server import app, init
@@ -288,6 +289,49 @@ def test_api_ensure_launches_the_llama_variant_of_an_engines_entry(
     assert resp.status_code == 200, resp.text
     assert process.events, "the llama engine was not started"
     assert LLAMA_PATH in mgr._build_args_string(mgr.build_runtime_config(NAME))[0]
+
+
+async def test_the_identity_check_verifies_against_the_variant_path(
+    tmp_path: Path,
+    isolated_paths: None,
+) -> None:
+    """The real `/props` verifier must accept a backend serving the variant's GGUF.
+
+    The launch tests mock this check, so without this one the variant-path change in
+    ``_verify_loaded_model`` could be reverted unnoticed: the expected path would come
+    from the entry (empty for an `engines` entry), and every successful launch would be
+    rejected as a mismatch after the model was already running.
+    """
+    variant_entry = {
+        "default_engine": "strata",
+        "engines": {
+            "strata": {"engine": "strata", "strata": {"data_dir": STRATA_DATA_DIR}},
+            "llama": {"path": LLAMA_PATH},
+        },
+    }
+    mgr, _process = _manager(tmp_path, {NAME: variant_entry})
+    mgr._fetch_props = AsyncMock(return_value={"model_path": LLAMA_PATH})
+
+    assert await mgr._verify_loaded_model(NAME) == LLAMA_PATH
+
+
+async def test_the_identity_check_still_rejects_a_different_backend_model(
+    tmp_path: Path,
+    isolated_paths: None,
+) -> None:
+    """A backend serving another GGUF is still a mismatch — the check did not go soft."""
+    variant_entry = {
+        "default_engine": "strata",
+        "engines": {
+            "strata": {"engine": "strata", "strata": {"data_dir": STRATA_DATA_DIR}},
+            "llama": {"path": LLAMA_PATH},
+        },
+    }
+    mgr, _process = _manager(tmp_path, {NAME: variant_entry})
+    mgr._fetch_props = AsyncMock(return_value={"model_path": "/home/flip/models/other.gguf"})
+
+    with pytest.raises(ModelMismatchError):
+        await mgr._verify_loaded_model(NAME)
 
 
 def test_the_llama_variant_args_carry_the_profiles_load_critical_flags(
