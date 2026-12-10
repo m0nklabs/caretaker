@@ -38,6 +38,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import os
 import signal
 import time
@@ -109,6 +110,10 @@ def _env_float(name: str, default: float) -> float:
         raise BasaltLifecycleError(
             f"{name} must be a number, got {raw!r}", code=CODE_NOT_CONFIGURED
         ) from exc
+    if not math.isfinite(value):
+        raise BasaltLifecycleError(
+            f"{name} must be a finite number, got {raw!r}", code=CODE_NOT_CONFIGURED
+        )
     if value < 0:
         raise BasaltLifecycleError(
             f"{name} must not be negative, got {raw!r}", code=CODE_NOT_CONFIGURED
@@ -533,6 +538,9 @@ async def _stop_tree(reason: str) -> bool:
     _anchor_seen = False
     _ready = False
     _owns_engine = False
+    # Drop the dead tree's output as well: it is diagnostics for a human, and a KV line
+    # left behind would read as evidence that whatever answers on the port next is ready.
+    _tail.clear()
     return True
 
 
@@ -659,6 +667,15 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
     global _pgid, _anchor_seen
     async with _lock:
         if await _serving():
+            if not _owns_engine:
+                # Serving, but we hold no handle: its model cannot be proven and it is
+                # not ours to keep, claim or kill.
+                raise BasaltLifecycleError(
+                    "a basalt engine is already serving on "
+                    f"{base_url()} but this caretaker did not start it; refusing to "
+                    "adopt or replace a foreign engine",
+                    code=CODE_FOREIGN_ENGINE,
+                )
             _last_use = time.monotonic()
             _served_model = model or _served_model
             _ready = True
@@ -876,7 +893,11 @@ async def init_async() -> None:
     _watcher_task = asyncio.create_task(
         _idle_watcher_loop(), name="basalt-idle-watcher"
     )
-    logger.info("basalt lifecycle armed (idle %ss)", idle_seconds())
+    # Deliberately not resolving the budget here: a bad value belongs in the watcher's
+    # own warning and in /basalt/status. Raising while logging would turn an optional
+    # third engine's misconfiguration into a failed caretaker startup, taking the other
+    # two engines down with it.
+    logger.info("basalt lifecycle armed")
 
 
 async def shutdown_async() -> None:

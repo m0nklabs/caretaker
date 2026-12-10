@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 
 import pytest
 from caretaker import basalt as basalt_mod
@@ -293,9 +294,12 @@ async def test_idle_watch_is_inert_without_ownership(monkeypatch):
         return {"ok": True}
 
     monkeypatch.setattr(basalt_mod, "idle_seconds", lambda: 0.2)
-    monkeypatch.setattr(basalt_mod, "release_basalt", record_release)
+    # Patch what the watcher *calls* (the re-checking variant), and give it an expired
+    # clock so only the ownership check can refuse: a regression that lets a foreign
+    # engine through would then record a release and fail this test.
+    monkeypatch.setattr(basalt_mod, "_release_if_idle", record_release)
     basalt_mod._owns_engine = False
-    basalt_mod._last_use = None
+    basalt_mod._last_use = basalt_mod.time.monotonic() - 10
 
     with contextlib.suppress(asyncio.TimeoutError):
         await asyncio.wait_for(basalt_mod._idle_watcher_loop(), timeout=1.0)
@@ -515,8 +519,30 @@ async def test_an_import_path_for_another_interpreter_is_refused(tmp_path, monke
 # ── the second review round: an invalid knob, a stale timer, a stale verdict ──
 
 
-async def test_an_invalid_timeout_is_refused_before_anything_is_spawned(monkeypatch):
-    """A bad budget must be found before llama is unloaded, not after the tree exists."""
+async def test_an_invalid_timeout_is_refused_before_anything_is_spawned(tmp_path, monkeypatch):
+    """A bad budget must be found before llama is unloaded, not after the tree exists.
+
+    Everything else about this launch is deliberately *valid* — a real executable, an
+    import path for the right interpreter, a config whose model exists — so the budget is
+    the only thing that can fail. A test that passed because the binary was missing would
+    still pass after the budget check was deleted.
+    """
+    binary = tmp_path / "basalt"
+    binary.write_text("#!/bin/sh\n", encoding="utf-8")
+    binary.chmod(0o755)
+    model = tmp_path / "model.basalt"
+    model.write_text("", encoding="utf-8")
+    config = tmp_path / "basalt_config.json"
+    config.write_text(
+        json.dumps({"models": [{"model": str(model)}], "server": {"host": "127.0.0.1", "port": 11470}}),
+        encoding="utf-8",
+    )
+    site_packages = tmp_path / "python3.14" / "site-packages"
+    site_packages.mkdir(parents=True)
+    monkeypatch.setenv("CARETAKER_BASALT_BIN", str(binary))
+    monkeypatch.setenv("CARETAKER_BASALT_CONFIG", str(config))
+    monkeypatch.setenv("CARETAKER_BASALT_PYTHONPATH", str(site_packages))
+
     spawned: list[int] = []
 
     async def spawn(*args, **kwargs):
@@ -537,16 +563,24 @@ async def test_an_invalid_timeout_is_refused_before_anything_is_spawned(monkeypa
     monkeypatch.setattr(basalt_mod, "_port_serves", no_serves)
     monkeypatch.setattr(basalt_mod, "_refuse_if_strata_warm", no_op_async)
     monkeypatch.setattr(basalt_mod, "_unload_llama", no_op_async)
-    monkeypatch.setattr(basalt_mod, "ready_timeout", _raising_timeout)
 
+    # Everything about this launch is valid, so this must not raise.
+    basalt_mod._validate_launch()
+
+    # Now the budget alone is broken. Synchronous, because _validate_launch resolves the
+    # budgets without awaiting them.
+    monkeypatch.setattr(basalt_mod, "ready_timeout", _raising_timeout_sync)
     with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
-        await basalt_mod.ensure_basalt("qwen4-35b-a3b")
-
+        basalt_mod._validate_launch()
     assert excinfo.value.code == basalt_mod.CODE_NOT_CONFIGURED
+
+    # And the ensure path refuses without ever spawning a tree.
+    with pytest.raises(basalt_mod.BasaltLifecycleError):
+        await basalt_mod.ensure_basalt("qwen4-35b-a3b")
     assert spawned == [], "an invalid budget must not leave a tree behind"
 
 
-async def _raising_timeout() -> float:
+def _raising_timeout_sync() -> float:
     raise basalt_mod.BasaltLifecycleError(
         "CARETAKER_BASALT_READY_TIMEOUT must be a number",
         code=basalt_mod.CODE_NOT_CONFIGURED,
