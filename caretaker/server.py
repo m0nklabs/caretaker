@@ -612,6 +612,10 @@ async def ensure(request: Request) -> dict:
         # — authoritative over any gateway-side probe.
         "fresh_load": bool(fresh_load),
         "vision_enabled": bool(mgr.current_vision_enabled),
+        # The context window the RUNNING process was launched with, after the client
+        # hint was clamped. Typed so no consumer parses our argument string: a regex
+        # against another component's render format is a coupling with no owner.
+        "launched_context": mgr.launched_context,
         "needs_reload": False,
     }
 

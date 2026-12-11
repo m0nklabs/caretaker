@@ -677,3 +677,74 @@ async def test_caretaker_stop_clears_bookkeeping(tmp_path):
     assert mgr.current_model is None
     assert mgr.current_vision_enabled is False
     assert mgr.is_unloaded is True
+
+# ── launched_context: the window the running process was started with ──
+
+
+def test_the_reported_context_is_the_clamped_value_not_the_hint(tmp_path, patch_paths):
+    """A consumer must not receive the raw request echoed back as if it were the truth.
+
+    The clamp is `max(4096, min(hint, configured))`, so a hint far above the configured
+    ceiling is squeezed down — and the squeezed value is what the renderer puts in `-c`.
+    `launched_context` is sourced from that same key, after the clamp.
+    """
+    model = {"path": "/home/flip/models/sq.gguf", "context": 8192}
+    mgr = _make_manager(tmp_path, models={"sq": model})
+
+    config = mgr.build_runtime_config("sq", context_hint=262144)
+
+    assert config["context"] == 8192, "clamped to the configured ceiling, not the hint"
+    args_str, _ = mgr._build_args_string(config)
+    assert "-c 8192" in args_str, "the number the launcher receives is the clamped one"
+
+
+def test_status_reports_launched_context_while_unloaded(tmp_path):
+    mgr = _make_manager(tmp_path)
+    mgr.is_unloaded = True
+    mgr.launched_context = None
+
+    health = mgr.health()
+
+    assert "launched_context" in health, "the field is part of the status contract"
+    assert health["launched_context"] is None
+
+
+def test_status_reports_the_context_of_the_loaded_process(tmp_path):
+    mgr = _make_manager(tmp_path)
+    mgr.is_unloaded = False
+    mgr.current_model = "minimal"
+    mgr.launched_context = 65536
+
+    health = mgr.health()
+
+    assert health["launched_context"] == 65536
+
+
+def test_every_reset_of_the_vision_flag_also_clears_the_context():
+    """Shape, not behaviour: a new failure path must not leave a stale context behind.
+
+    Seven paths clear `current_vision_enabled` when the process is gone. Each must clear
+    `launched_context` too — a number describing a process that is not running is exactly
+    the kind of stale-but-plausible value that makes a consumer trust the wrong thing.
+    Behavioural tests cannot cover the eighth path somebody adds next month, so the
+    invariant is asserted over the source.
+    """
+    import inspect
+    import re
+
+    source = inspect.getsource(Caretaker)
+    lines = source.splitlines()
+    resets = [i for i, line in enumerate(lines) if "self.current_vision_enabled = False" in line]
+    clears = [i for i, line in enumerate(lines) if "self.launched_context = None" in line]
+
+    assert resets, "the invariant below is meaningless if nothing resets the flag"
+    unpaired = [
+        line_number + 1
+        for line_number in resets
+        if not any(abs(clear - line_number) <= 3 for clear in clears)
+    ]
+    assert not unpaired, f"reset paths without a context clear, near source lines {unpaired}"
+
+    assert re.search(r"self\.launched_context = target_config\.get\(\"context\"", source), (
+        "the success path must take the value the renderer uses, not the request"
+    )
