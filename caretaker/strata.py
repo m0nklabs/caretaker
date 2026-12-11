@@ -784,6 +784,48 @@ async def _unload_llama() -> None:
         ) from exc
 
 
+async def _release_basalt() -> None:
+    """Release a warm Basalt engine before a Strata start.
+
+    The mirror direction of basalt's own exclusivity rule, and deliberately not the
+    same mechanism. Basalt *refuses* to start next to a warm Strata because it cannot
+    allocate there at all (measured: CUDA0 allocation failure); Strata *evicts* a
+    resident basalt because it can start next to one — measured at 15.4 GiB instead of
+    24.2 and ~66 tok/s instead of ~127 — and a caller who asked for Strata asked for the
+    engine that needs both cards, not for half of it.
+
+    Refusing here would be worse than evicting: a typed "release it first" sends the
+    caller walking to another engine, and that walk is how a llama-server ended up on
+    both cards and killed the Strata instance the requests needed (measured 2026-12-11:
+    basalt 503 at 11:38:51, a llama load 19 s later, strata died mid-load).
+
+    So: the engine that cannot share refuses; the engine that can share is evicted when
+    something that needs the whole card is asked for.
+    """
+    from . import basalt as _basalt
+
+    try:
+        await _basalt.release_basalt()
+    except _basalt.BasaltLifecycleError as exc:
+        if exc.code == _basalt.CODE_NOT_CONFIGURED:
+            # A host that has never run basalt must still be able to run Strata.
+            # "Not configured" is not a failure to release; there is nothing to evict.
+            return
+        raise StrataLifecycleError(
+            f"the Basalt engine did not release ({exc}) — refusing to start Strata next to it",
+            code=CODE_UNLOAD_FAILED,
+        ) from exc
+    except FileNotFoundError:
+        # The same absent-configuration case reached through the port resolution,
+        # which resolves base_url() before it can report the typed error.
+        return
+    except Exception as exc:  # a half-stopped engine racing Strata for the memory
+        raise StrataLifecycleError(
+            f"the Basalt engine did not release ({exc}) — refusing to start Strata next to it",
+            code=CODE_UNLOAD_FAILED,
+        ) from exc
+
+
 async def _wait_until_ready(proc, timeout_s: float) -> bool:
     """Poll readiness until it says ready or the budget runs out.
 
@@ -932,6 +974,7 @@ async def _ensure_locked(model: str | None = None) -> dict:
         raise StrataLifecycleError(str(exc), code=CODE_NOT_CONFIGURED) from exc
 
     await _unload_llama()
+    await _release_basalt()
 
     try:
         await proc.start()

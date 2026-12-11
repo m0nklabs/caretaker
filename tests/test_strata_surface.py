@@ -275,6 +275,10 @@ async def _run_watcher(seconds: float) -> None:
 # ------------------------------------------------------- exclusivity (hard rule)
 
 
+async def _noop() -> None:
+    """Await-free stand-in for a lifecycle call the test is not about."""
+
+
 async def test_ensure_unloads_llama_before_starting_strata(monkeypatch):
     """A cold start unloads llama-server first — always, and before the spawn."""
     order: list[str] = []
@@ -532,6 +536,9 @@ async def test_ensure_serializes_two_concurrent_cold_starts(monkeypatch):
     fake_engine = _FakeEngine(health=(False, True), start_gate=gate)
     monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
     monkeypatch.setattr(strata, "_manager_getter", lambda: _FakeManager())
+    # This test is about lock serialisation, not eviction: a real release probe would
+    # insert an await before start() and change the interleaving under test.
+    monkeypatch.setattr(strata, "_release_basalt", _noop)
 
     first = asyncio.create_task(strata.ensure_strata())
     await asyncio.sleep(0)  # first holds the lock, blocked inside start()
@@ -1273,3 +1280,76 @@ async def test_a_typed_error_from_the_manager_accessor_passes_through(monkeypatc
 
     assert info.value is original
     assert fake_engine.starts == 0
+
+async def test_ensure_releases_basalt_before_starting_strata(monkeypatch):
+    """Switching @basalt -> @strata must evict basalt, not leave it resident.
+
+    Strata can start next to a warm basalt, so this is the silent-degradation case:
+    measured, strata then allocates 15.4 GiB instead of 24.2 and serves ~66 tok/s
+    instead of ~127. Nothing fails, so nothing tells the caller it paid half price
+    for a model nobody is routing to.
+    """
+    order: list[str] = []
+    fake_engine = _FakeEngine(health=(False, True), events=order)
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
+    monkeypatch.setattr(strata, "_manager_getter", lambda: _FakeManager(events=order))
+
+    from caretaker import basalt as basalt_mod
+
+    async def _release() -> dict:
+        order.append("basalt_release")
+        return {"ok": True}
+
+    monkeypatch.setattr(basalt_mod, "release_basalt", _release)
+
+    await strata.ensure_strata()
+
+    assert "basalt_release" in order, "basalt was left resident next to strata"
+    assert order.index("basalt_release") < order.index("start")
+    # llama goes first: it is the engine that cannot share at all.
+    assert order.index("unload") < order.index("basalt_release")
+
+
+async def test_ensure_refuses_to_start_when_the_basalt_release_fails(monkeypatch):
+    """A basalt engine that will not stop is worse than a refused start."""
+    fake_engine = _FakeEngine(health=(False, True))
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
+    monkeypatch.setattr(strata, "_manager_getter", lambda: _FakeManager())
+
+    from caretaker import basalt as basalt_mod
+
+    async def _release() -> dict:
+        raise RuntimeError("SIGKILL never reached the tree")
+
+    monkeypatch.setattr(basalt_mod, "release_basalt", _release)
+
+    with pytest.raises(StrataLifecycleError) as info:
+        await strata.ensure_strata()
+
+    assert info.value.code == strata.CODE_UNLOAD_FAILED
+    assert "Basalt" in str(info.value)
+    assert fake_engine.starts == 0, "a doomed start must not be attempted"
+
+
+async def test_a_host_without_basalt_still_starts_strata(monkeypatch):
+    """Absent configuration is not a failed release.
+
+    Every test in this file runs without a basalt installation, so this is also the
+    case that keeps the rest of the suite honest: if an unconfigured basalt could
+    block a strata start, no host in that state could ever run strata.
+    """
+    fake_engine = _FakeEngine(health=(False, True))
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
+    monkeypatch.setattr(strata, "_manager_getter", lambda: _FakeManager())
+
+    from caretaker import basalt as basalt_mod
+
+    async def _release() -> dict:
+        raise basalt_mod.BasaltLifecycleError("no config", code=basalt_mod.CODE_NOT_CONFIGURED)
+
+    monkeypatch.setattr(basalt_mod, "release_basalt", _release)
+
+    result = await strata.ensure_strata()
+
+    assert result["ok"] is True
+    assert fake_engine.starts == 1
