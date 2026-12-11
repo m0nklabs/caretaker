@@ -3112,17 +3112,21 @@ async def test_a_serving_engine_that_dies_records_why(clean_strata_env):
     await process.start()
     # Pretend it had reached readiness: that is the branch the record is about.
     process._ready_proc = process._proc
+
+    # The reader's own finalizer completes the record as soon as the tail is in hand —
+    # no health probe needed, and no chance of checkpointing an empty reason that a
+    # later probe could not improve.
     await _drain_capture(process)
-
-    assert process.last_exit is None, "nothing is recorded while the handle is alive"
-
-    child.returncode = 1  # the child exits without anyone asking it to
-    assert await process.health_ok() is False
 
     assert process.last_exit is not None
     assert process.last_exit["returncode"] == 1
     assert reason in (process.last_exit["detail"] or "")
     assert process.last_exit["at"].endswith("Z")
+
+    # A probe afterwards must neither clear it nor append a second record.
+    before = dict(process.last_exit)
+    assert await process.health_ok() is False
+    assert process.last_exit == before
 
 
 async def test_a_deliberate_stop_is_not_recorded_as_a_death(clean_strata_env):
@@ -3177,3 +3181,41 @@ async def test_the_exit_is_recorded_once_per_generation(clean_strata_env):
         await process.health_ok()
 
     assert process.last_exit == first
+
+
+async def test_the_reason_is_not_checkpointed_before_the_streams_drain(clean_strata_env):
+    """The review finding on #78, pinned: a probe before the drain must not seal an empty reason.
+
+    The child writes its refusal and exits; a status probe can arrive before the reader
+    has consumed those bytes. Recording at that moment would store ``detail: null`` and
+    mark the generation done, so the real reason could never be folded in — the engine
+    would die for a reason nobody could read, which is the defect this feature exists to
+    end.
+    """
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    reason = "[strata] Qwen4-35B-A3B needs a newer engine than the one installed."
+    gate = asyncio.Event()
+
+    class _GatedChild(_ScriptedChild):
+        """Writes its output, then waits to be released before the reader can finish."""
+
+        async def wait(self) -> int:  # type: ignore[override]
+            await gate.wait()
+            return self.returncode
+
+    child = _GatedChild(stdout=f"{reason}\n", returncode=1)
+    _capture_spawn(clean_strata_env, child)
+
+    process = StrataServerProcess()
+    await process.start()
+    process._ready_proc = process._proc
+
+    # A probe lands while the reader is still holding the pipe: nothing is sealed.
+    assert await process.health_ok() is False
+    assert process.last_exit is None, "an undrained tail must not be checkpointed"
+
+    gate.set()
+    await _drain_capture(process)
+
+    assert process.last_exit is not None, "the finalizer completes the record"
+    assert reason in (process.last_exit["detail"] or "")

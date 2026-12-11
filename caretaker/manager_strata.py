@@ -750,6 +750,10 @@ class StrataServerProcess(ServerProcess):
             # clears the handle. ``reader`` excludes this task, which is not
             # finished until this block returns.
             self._report_exited_child(reader=asyncio.current_task())  # type: ignore[arg-type]
+            # The same deferral applies to a *death*: a probe that lands between the
+            # exit and the last flush would otherwise record an empty reason and
+            # checkpoint it, so the final output could never be folded in.
+            self._record_unexpected_exit(reader=asyncio.current_task())  # type: ignore[arg-type]
 
     def _record_line(self, name: str, raw: bytes) -> None:
         """Keep one non-empty line, capped at ``OUTPUT_LINE_LIMIT`` bytes.
@@ -837,7 +841,9 @@ class StrataServerProcess(ServerProcess):
             if pipe is not None:
                 pipe.close()
 
-    def _record_unexpected_exit(self) -> None:
+    def _record_unexpected_exit(
+        self, *, reader: asyncio.Task[None] | None = None
+    ) -> None:
         """Record a process that had reached readiness and then went away unasked.
 
         ``_report_exited_child`` deliberately skips a process that had become ready —
@@ -865,6 +871,16 @@ class StrataServerProcess(ServerProcess):
             return
         if self._unexpected_exit is proc:
             return
+        if any(not task.done() for task in self._readers if task is not reader):
+            # A probe can land between "the child exited" and "its streams drained the
+            # last bytes". Recording now would checkpoint an empty reason that no later
+            # probe could improve — the reader finalizer calls this again when it
+            # finishes. Bounded, because a surviving worker can hold the pipe open
+            # indefinitely and a record that never comes is worse than a short one.
+            if self._exit_drain_deadline is None:
+                self._exit_drain_deadline = time.monotonic() + OUTPUT_DRAIN_GRACE
+            if time.monotonic() < self._exit_drain_deadline:
+                return
         self._unexpected_exit = proc
         detail = self.last_output_detail()
         self.last_exit = {
