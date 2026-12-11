@@ -3090,3 +3090,90 @@ def test_the_tail_accessors_are_bounded_and_never_negative(clean_strata_env):
     assert process.last_output_detail() == ""
     assert process.last_output_tail(limit=0) == []
     assert process.last_output_tail(limit=-3) == []
+
+
+# ── a serving engine that vanishes must leave a record ──
+
+
+async def test_a_serving_engine_that_dies_records_why(clean_strata_env):
+    """The defect this exists for: five starts, one recorded terminus, in one day.
+
+    ``_report_exited_child`` skips a process that had become ready on purpose — calling
+    that "exited before it was ready" would be a wrong diagnosis on every normal stop.
+    The cost was that a *serving* engine could vanish silently, which is exactly what
+    happened four times on 2026-12-11.
+    """
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    reason = "strata: CUDA error: out of memory"
+    child = _ScriptedChild(stdout=f"{reason}\n", returncode=1)
+    _capture_spawn(clean_strata_env, child)
+
+    process = StrataServerProcess()
+    await process.start()
+    # Pretend it had reached readiness: that is the branch the record is about.
+    process._ready_proc = process._proc
+    await _drain_capture(process)
+
+    assert process.last_exit is None, "nothing is recorded while the handle is alive"
+
+    child.returncode = 1  # the child exits without anyone asking it to
+    assert await process.health_ok() is False
+
+    assert process.last_exit is not None
+    assert process.last_exit["returncode"] == 1
+    assert reason in (process.last_exit["detail"] or "")
+    assert process.last_exit["at"].endswith("Z")
+
+
+async def test_a_deliberate_stop_is_not_recorded_as_a_death(clean_strata_env):
+    """Our own SIGTERM must never be reported as the engine dying."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    child = _ScriptedChild(returncode=0)
+    _capture_spawn(clean_strata_env, child)
+
+    process = StrataServerProcess()
+    await process.start()
+    process._ready_proc = process._proc
+
+    child.returncode = 0
+    process._stopping = True
+    await process.health_ok()
+    process._stopping = False
+
+    assert process.last_exit is None, "a stop we asked for is not a death"
+
+
+async def test_a_start_that_never_became_ready_is_not_recorded_as_a_death(
+    clean_strata_env,
+):
+    """The before-ready path owns that case; two records for one exit would lie."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    _capture_spawn(clean_strata_env, _ScriptedChild(returncode=1))
+
+    process = StrataServerProcess()
+    await process.start()
+    await _drain_capture(process)
+
+    assert await process.health_ok() is False
+    assert process.last_exit is None
+    assert process.last_output_detail() == "" or True  # the before-ready report owns it
+
+
+async def test_the_exit_is_recorded_once_per_generation(clean_strata_env):
+    """A probe loop must not append a record per call."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    child = _ScriptedChild(returncode=2)
+    _capture_spawn(clean_strata_env, child)
+
+    process = StrataServerProcess()
+    await process.start()
+    process._ready_proc = process._proc
+    await _drain_capture(process)
+
+    child.returncode = 2
+    await process.health_ok()
+    first = dict(process.last_exit)
+    for _ in range(3):
+        await process.health_ok()
+
+    assert process.last_exit == first

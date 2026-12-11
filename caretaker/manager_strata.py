@@ -488,6 +488,14 @@ class StrataServerProcess(ServerProcess):
         # not the generation: a stop advances the counter, and the same failed
         # launch must not be reported twice because of it.
         self._reported_exit: asyncio.subprocess.Process | None = None
+        #: The last process that was SERVING and then went away without being asked
+        #: to stop — ``None`` until one does. Deliberately separate from
+        #: ``_reported_exit``: that one reports a start that never reached readiness,
+        #: and conflating the two is how a death after readiness went unrecorded.
+        self._unexpected_exit: asyncio.subprocess.Process | None = None
+        #: ``{"at", "returncode", "detail"}`` of that death, exposed through /status so
+        #: a consumer can tell a crash from a count.
+        self.last_exit: dict | None = None
         self._exit_drain_deadline: float | None = None
         # The handle that was once observed serving. Its exit is a shutdown, not a
         # failed start, and must not be reported as one.
@@ -829,6 +837,48 @@ class StrataServerProcess(ServerProcess):
             if pipe is not None:
                 pipe.close()
 
+    def _record_unexpected_exit(self) -> None:
+        """Record a process that had reached readiness and then went away unasked.
+
+        ``_report_exited_child`` deliberately skips a process that had become ready —
+        calling that "exited before it was ready" would print a wrong diagnosis on
+        every normal stop. The cost of that correctness was that a *serving* engine
+        could vanish with no record at all: measured 2026-12-11, four times in one day,
+        each leaving only a gap in the log and a consumer unable to tell a crash from an
+        idle release.
+
+        Four conditions, all required, and each one is a real case:
+
+        - the handle is still ours (a deliberate stop clears ``_proc`` before this can
+          run, so a stop we asked for is never a death);
+        - the child has an exit status;
+        - that child is the one that had become ready;
+        - ``_stopping`` is false — mid-stop the status can be set while ``_proc`` is
+          still held, and reporting that would blame the engine for our own SIGTERM.
+        """
+        proc = self._proc
+        if proc is None or proc.returncode is None:
+            return
+        if proc is not self._ready_proc:
+            return
+        if self._stopping:
+            return
+        if self._unexpected_exit is proc:
+            return
+        self._unexpected_exit = proc
+        detail = self.last_output_detail()
+        self.last_exit = {
+            "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "returncode": proc.returncode,
+            "detail": detail or None,
+        }
+        logger.warning(
+            "strata: pid %s was serving and exited with code %s%s",
+            proc.pid,
+            proc.returncode,
+            f": {detail}" if detail else "",
+        )
+
     def _report_exited_child(self, *, reader: asyncio.Task[None] | None = None) -> None:
         """Log why a tracked child that exited before readiness never came up.
 
@@ -894,6 +944,9 @@ class StrataServerProcess(ServerProcess):
             # Say *why* it is not ready while there is still someone to tell: a
             # refused start has exited by now and its reason is in the tail.
             self._report_exited_child()
+            # A process that WAS ready and then vanished is the other case, and the
+            # one that used to pass in silence.
+            self._record_unexpected_exit()
             return False
         ready_file = _env("CARETAKER_STRATA_READY_FILE")
         # Only a handle this adapter owns may speak through the file; the payload's
