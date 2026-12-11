@@ -493,6 +493,9 @@ class StrataServerProcess(ServerProcess):
         #: ``_reported_exit``: that one reports a start that never reached readiness,
         #: and conflating the two is how a death after readiness went unrecorded.
         self._unexpected_exit: asyncio.subprocess.Process | None = None
+        #: The pending "record this death after the drain grace" callback, cancelled as
+        #: soon as the record lands.
+        self._exit_record_handle: asyncio.TimerHandle | None = None
         #: ``{"at", "returncode", "detail"}`` of that death, exposed through /status so
         #: a consumer can tell a crash from a count.
         self.last_exit: dict | None = None
@@ -879,9 +882,19 @@ class StrataServerProcess(ServerProcess):
             # indefinitely and a record that never comes is worse than a short one.
             if self._exit_drain_deadline is None:
                 self._exit_drain_deadline = time.monotonic() + OUTPUT_DRAIN_GRACE
+                # The deadline must *act*, not only be compared: a surviving worker can
+                # keep a pipe open past the grace, in which case no reader finalizer
+                # will ever complete this record and no further probe may come either.
+                # Scheduling the retry makes the record land within the grace regardless.
+                self._exit_record_handle = asyncio.get_running_loop().call_later(
+                    OUTPUT_DRAIN_GRACE, self._record_unexpected_exit
+                )
             if time.monotonic() < self._exit_drain_deadline:
                 return
         self._unexpected_exit = proc
+        if self._exit_record_handle is not None:
+            self._exit_record_handle.cancel()
+            self._exit_record_handle = None
         detail = self.last_output_detail()
         self.last_exit = {
             "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),

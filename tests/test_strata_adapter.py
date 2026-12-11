@@ -3156,11 +3156,17 @@ async def test_a_start_that_never_became_ready_is_not_recorded_as_a_death(
 
     process = StrataServerProcess()
     await process.start()
-    await _drain_capture(process)
 
-    assert await process.health_ok() is False
+    # The report can land at drain time or at the probe; the window has to cover both.
+    with caplog_at_warning() as records:
+        await _drain_capture(process)
+        assert await process.health_ok() is False
+
     assert process.last_exit is None
-    assert process.last_output_detail() == "" or True  # the before-ready report owns it
+    # The before-ready reporter owns this branch, and it must actually have spoken:
+    # an assertion that only says "no death record" would pass on a silent implementation.
+    reported = [r for r in records if "before it was ready" in r.getMessage()]
+    assert len(reported) == 1, "the before-ready path must report the exit it owns"
 
 
 async def test_the_exit_is_recorded_once_per_generation(clean_strata_env):
@@ -3219,3 +3225,37 @@ async def test_the_reason_is_not_checkpointed_before_the_streams_drain(clean_str
 
     assert process.last_exit is not None, "the finalizer completes the record"
     assert reason in (process.last_exit["detail"] or "")
+
+
+async def test_a_pipe_held_open_still_produces_the_record(clean_strata_env):
+    """Review finding on #78: the grace must ACT, not only be compared.
+
+    A surviving worker can hold an output pipe open past `OUTPUT_DRAIN_GRACE`: no reader
+    finalizer will ever complete the record, and no further status probe may arrive. A
+    deadline that is only compared in the probe therefore leaves `last_exit` absent
+    forever — the silent death this feature exists to end, one level down.
+    """
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    reason = "strata: CUDA error: out of memory"
+    child = _ScriptedChild(stdout=f"{reason}\n", returncode=1)
+    _capture_spawn(clean_strata_env, child)
+
+    process = StrataServerProcess()
+    await process.start()
+    process._ready_proc = process._proc
+    # A reader that never finishes: the pipe stays open, exactly like a surviving worker.
+    stuck = asyncio.get_running_loop().create_future()
+    process._readers.append(type("_T", (), {"done": lambda self: False})()) if False else None
+    process._readers.append(stuck)  # type: ignore[arg-type]
+
+    assert await process.health_ok() is False
+    assert process.last_exit is None, "deferred while the grace runs"
+
+    # The scheduled callback must fire on its own, with no further probe or finalizer.
+    for _ in range(60):
+        if process.last_exit is not None:
+            break
+        await asyncio.sleep(0.05)
+
+    assert process.last_exit is not None, "the grace expired without producing a record"
+    assert process.last_exit["returncode"] == 1
