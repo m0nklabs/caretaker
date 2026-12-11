@@ -973,7 +973,22 @@ async def _ensure_locked(model: str | None = None) -> dict:
     except StrataConfigError as exc:
         raise StrataLifecycleError(str(exc), code=CODE_NOT_CONFIGURED) from exc
 
+    # Both evictions run here, after the launch spec is validated and while
+    # ``_lifecycle_lock`` is held — deliberately, because getting this wrong costs
+    # the host a working engine for a start that was never going to happen.
     await _unload_llama()
+    # ⚠ ONE LEG OF A CYCLE. This call holds ``_lifecycle_lock`` and takes basalt's
+    # ``_lock``. Do NOT make basalt evict strata in return until the ordering lock
+    # agreed in caretaker#74 exists: basalt's ensure would then hold its lock and ask
+    # for this one, and two concurrent ensures would deadlock the control API.
+    # The reverse direction is safe today only because basalt *refuses* to start next
+    # to a warm strata (a typed refusal that takes no lock).
+    #
+    # Known cost while that lock change is pending: a basalt engine mid-load holds its
+    # own ``_lock`` for ~30 s, and this call waits for it with the strata lifecycle
+    # lock held. That is caretaker#65 bounded by basalt's load rather than unbounded —
+    # smaller, same family, and it disappears when the eviction moves under the
+    # ordering lock.
     await _release_basalt()
 
     try:
