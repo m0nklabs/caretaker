@@ -1233,3 +1233,124 @@ async def test_release_reconciles_before_deciding_who_owns_the_port(monkeypatch)
         await basalt_mod.release_basalt()
 
     assert excinfo.value.code == basalt_mod.CODE_FOREIGN_ENGINE
+
+# ── sibling eviction: strata goes when basalt is asked for ──
+
+
+def _patch_a_start(monkeypatch, order):
+    """Make a full cold start succeed with the real helper names this file uses."""
+    proc = _FakeProcess()
+
+    async def spawn(*a, **kw):
+        order.append("start")
+        return proc
+
+    async def serves(_url=None):
+        return False
+
+    async def answers(_url=None):
+        return False
+
+    async def ready(*a, **kw):
+        return True
+
+    async def noop(*a, **kw):
+        return None
+
+    # `_serving` is what both this eviction and the in-lock readiness branch call, and
+    # it performs a live probe the IO guard forbids.
+    monkeypatch.setattr(basalt_mod, "_serving", serves)
+    monkeypatch.setattr(basalt_mod, "_port_serves", serves)
+    monkeypatch.setattr(basalt_mod, "_port_answers", answers)
+    monkeypatch.setattr(basalt_mod, "_validate_launch", lambda: None)
+    monkeypatch.setattr(basalt_mod, "_wait_until_ready", ready)
+    monkeypatch.setattr(basalt_mod, "_refuse_if_strata_warm", noop)
+    monkeypatch.setattr(basalt_mod, "_unload_llama", noop)
+    monkeypatch.setattr(basalt_mod.asyncio, "create_subprocess_exec", spawn)
+
+
+def _strata(monkeypatch, order, *, up=True, fail=False, probe=None):
+    from caretaker import strata as strata_mod
+
+    async def status_strata():
+        return {"up": up}
+
+    async def release_strata():
+        if probe is not None:
+            probe()
+        if fail:
+            raise RuntimeError("strata will not stop")
+        order.append("strata_release")
+        return {"ok": True}
+
+    monkeypatch.setattr(strata_mod, "status_strata", status_strata)
+    monkeypatch.setattr(strata_mod, "release_strata", release_strata)
+
+
+async def test_ensure_releases_strata_before_starting_basalt(monkeypatch):
+    """The operator's direction: after a strata session, @basalt must work again.
+
+    Strata answers `ensure` while warm, so without this the basalt ensure refuses with
+    a conflict and the route stays 503 until strata idles out (ten minutes).
+    """
+    order: list[str] = []
+    _patch_a_start(monkeypatch, order)
+    _strata(monkeypatch, order)
+
+    await basalt_mod.ensure_basalt("qwen4-35b-a3b")
+
+    assert "strata_release" in order
+    assert order.index("strata_release") < order.index("start")
+
+
+async def test_the_strata_release_runs_with_no_basalt_lock_held(monkeypatch):
+    """The anti-deadlock property, asserted instead of written in a comment.
+
+    Strata's ensure holds ITS lifecycle lock and takes this module's lock. If this
+    eviction ran under `_lock`, the two engines would hold the opposite order and a
+    concurrent pair would deadlock the control API.
+    """
+    order: list[str] = []
+    seen: list[bool] = []
+    _patch_a_start(monkeypatch, order)
+    _strata(monkeypatch, order, probe=lambda: seen.append(basalt_mod._lock.locked()))
+
+    await basalt_mod.ensure_basalt("qwen4-35b-a3b")
+
+    assert seen == [False], "the sibling must be released with no basalt lock held"
+
+
+async def test_a_serving_basalt_does_not_evict_strata(monkeypatch):
+    """A no-op request must not cost production its other engine."""
+    order: list[str] = []
+    _patch_a_start(monkeypatch, order)
+    _strata(monkeypatch, order)
+
+    async def serves(_url=None):
+        return True
+
+    monkeypatch.setattr(basalt_mod, "_serving", serves)
+    monkeypatch.setattr(basalt_mod, "_port_serves", serves)
+    monkeypatch.setattr(basalt_mod, "_port_answers", serves)
+    monkeypatch.setattr(basalt_mod, "_owns_engine", True, raising=False)
+
+    await basalt_mod.ensure_basalt("qwen4-35b-a3b")
+
+    assert "strata_release" not in order
+
+
+async def test_an_invalid_launch_spec_does_not_evict_strata(monkeypatch):
+    """A config error must not destroy a working engine for a start that cannot happen."""
+    order: list[str] = []
+    _patch_a_start(monkeypatch, order)
+    _strata(monkeypatch, order)
+
+    def bad():
+        raise basalt_mod.BasaltLifecycleError("no model", code=basalt_mod.CODE_NOT_CONFIGURED)
+
+    monkeypatch.setattr(basalt_mod, "_validate_launch", bad)
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError):
+        await basalt_mod.ensure_basalt("qwen4-35b-a3b")
+
+    assert "strata_release" not in order
