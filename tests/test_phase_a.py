@@ -720,31 +720,59 @@ def test_status_reports_the_context_of_the_loaded_process(tmp_path):
     assert health["launched_context"] == 65536
 
 
-def test_every_reset_of_the_vision_flag_also_clears_the_context():
-    """Shape, not behaviour: a new failure path must not leave a stale context behind.
+def test_launch_state_is_cleared_through_one_transition():
+    """No bare `current_vision_enabled = False` outside `_clear_launch_state`.
 
-    Seven paths clear `current_vision_enabled` when the process is gone. Each must clear
-    `launched_context` too — a number describing a process that is not running is exactly
-    the kind of stale-but-plausible value that makes a consumer trust the wrong thing.
-    Behavioural tests cannot cover the eighth path somebody adds next month, so the
-    invariant is asserted over the source.
+    Seven sites needed the same three values with a different follow-up each. A proximity
+    check (the first version of this test) is a convention check, not an invariant: a blank
+    line breaks it and a decoy satisfies it. With one call site the assertion is sharper and
+    the habit it polices — "remember to write both lines" — is gone.
     """
     import inspect
-    import re
 
     source = inspect.getsource(Caretaker)
-    lines = source.splitlines()
-    resets = [i for i, line in enumerate(lines) if "self.current_vision_enabled = False" in line]
-    clears = [i for i, line in enumerate(lines) if "self.launched_context = None" in line]
-
-    assert resets, "the invariant below is meaningless if nothing resets the flag"
-    unpaired = [
-        line_number + 1
-        for line_number in resets
-        if not any(abs(clear - line_number) <= 3 for clear in clears)
+    bare = [
+        line.strip()
+        for line in source.splitlines()
+        if "self.current_vision_enabled = False" in line
     ]
-    assert not unpaired, f"reset paths without a context clear, near source lines {unpaired}"
 
-    assert re.search(r"self\.launched_context = target_config\.get\(\"context\"", source), (
-        "the success path must take the value the renderer uses, not the request"
+    assert bare == ["self.current_vision_enabled = False"], (
+        f"exactly one assignment, inside _clear_launch_state; found: {bare!r}"
     )
+
+    helper = inspect.getsource(Caretaker._clear_launch_state)
+    assert "self.current_model = None" in helper
+    assert "self.current_vision_enabled = False" in helper
+    assert "self.launched_context = None" in helper
+
+
+async def test_a_load_reports_the_clamped_context_it_launched_with(tmp_path, patch_paths):
+    """The connection the reviewer asked for: load, then read the reported value.
+
+    The earlier tests pinned the clamp and the reporting separately, which means an
+    assignment like `target_config.get("context", 4096) + 1` would satisfy all of them while
+    reporting a number the launcher never received. This drives the real lifecycle with an
+    oversized hint and asserts what `/status` then answers.
+    """
+    model = {"path": "/home/flip/models/ctx.gguf", "context": 8192}
+    mgr = _make_manager(tmp_path, process=FakeServerProcess(), models={"ctx": model})
+
+    await mgr.switch_model("ctx", context_hint=262144)
+
+    assert mgr.current_model == "ctx"
+    assert mgr.launched_context == 8192, "the clamped value, as rendered into -c"
+    assert mgr.health()["launched_context"] == 8192
+
+
+async def test_an_unload_stops_reporting_a_context(tmp_path, patch_paths):
+    """After an unload there is no process, so the number must not survive it."""
+    model = {"path": "/home/flip/models/ctx2.gguf", "context": 16384}
+    mgr = _make_manager(tmp_path, process=FakeServerProcess(), models={"ctx2": model})
+    await mgr.switch_model("ctx2")
+    assert mgr.launched_context == 16384
+
+    await mgr.unload()
+
+    assert mgr.launched_context is None
+    assert mgr.health()["launched_context"] is None
