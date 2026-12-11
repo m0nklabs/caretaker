@@ -1268,6 +1268,16 @@ class Caretaker:
 
         self.current_model: str | None = None
         self.current_vision_enabled: bool = False
+        #: The context window the RUNNING process was launched with, as rendered into
+        #: the args the launcher consumed — ``None`` when nothing is loaded. Reported so a
+        #: consumer does not have to parse another component's argument string: it carries
+        #: the value AFTER the client hint was clamped between the 4096 floor and the
+        #: configured ceiling, so it can never echo the raw request.
+        #:
+        #: Honest limit: this is what the RENDERER wrote, not what the process read back.
+        #: A process started by hand with different flags makes this field lie; real
+        #: read-back is a separate decision, deliberately not smuggled in here.
+        self.launched_context: int | None = None
         self.is_unloaded: bool = False
         # Unix-epoch of the last successful model load (None when unloaded /
         # never loaded). The caretaker sees no request traffic, so this is a
@@ -2079,8 +2089,7 @@ class Caretaker:
         try:
             await self.server_process.start()
         except Exception as exc:  # converted below, never swallowed
-            self.current_model = None
-            self.current_vision_enabled = False
+            self._clear_launch_state()
             crash = await self._detect_crash(
                 model_name,
                 config_snapshot=self._build_crash_config_snapshot(
@@ -2126,8 +2135,7 @@ class Caretaker:
             # bookkeeping so a later same-model ensure/switch actually
             # restarts llama-server instead of short-circuiting as
             # "already active" (same contract as the primary load path).
-            self.current_model = None
-            self.current_vision_enabled = False
+            self._clear_launch_state()
             crash = await self._detect_crash(
                 model_name,
                 config_snapshot=self._build_crash_config_snapshot(
@@ -2147,8 +2155,7 @@ class Caretaker:
             # target model even after the bounded retry. Clear the active-model
             # bookkeeping so /status reports needs_reload instead of a model
             # the backend is not actually serving.
-            self.current_model = None
-            self.current_vision_enabled = False
+            self._clear_launch_state()
             raise
 
     # ---------------------------------------------------- engine exclusivity
@@ -2582,8 +2589,7 @@ class Caretaker:
             # 2. Stop llama-server. The old model is no longer running: clear the
             #    active-model bookkeeping NOW, so a later exception (args write,
             #    GPU free, start) cannot leave a stale "old model active" state.
-            self.current_model = None
-            self.current_vision_enabled = False
+            self._clear_launch_state()
             self.is_unloaded = False
             await self.server_process.stop()
 
@@ -2618,8 +2624,7 @@ class Caretaker:
                 # bookkeeping so a later same-model ensure/switch actually
                 # restarts llama-server instead of short-circuiting as
                 # "already active".
-                self.current_model = None
-                self.current_vision_enabled = False
+                self._clear_launch_state()
                 crash = await self._detect_crash(
                     model_name,
                     config_snapshot=self._build_crash_config_snapshot(
@@ -2635,6 +2640,10 @@ class Caretaker:
 
             self.current_model = model_name
             self.current_vision_enabled = desired_vision
+            # Same dict `_write_server_args` renders, read AFTER the hint was clamped:
+            # `ctx = config.get("context", 4096)` feeds `-c {ctx}`, so this is the number
+            # the launcher was given.
+            self.launched_context = target_config.get("context", 4096)
             self.is_unloaded = False
             self._loaded_at = time.time()
             # Persist the launch signature so future same-model requests can
@@ -2837,6 +2846,19 @@ class Caretaker:
         """Reset caretaker-local vision-validation bookkeeping after a load/switch."""
         self._vision_validations.pop(model_name, None)
 
+    def _clear_launch_state(self) -> None:
+        """The "nothing is running" transition: model, vision and context, always together.
+
+        Every failure, unload and pre-switch path needs the same three values, and the
+        follow-up differs per site (detect the crash, re-raise, stop the process, stamp
+        ``is_unloaded``). One named helper instead of seven copies: the axe forgets, the
+        tree remembers — and a fourth field added to this state later would otherwise need
+        seven correct edits, which is the class of bug this codebase spent a night fixing.
+        """
+        self.current_model = None
+        self.current_vision_enabled = False
+        self.launched_context = None
+
     async def unload(self) -> None:
         """Stop llama-server to free all VRAM. Guard against double-unload."""
         async with self._lifecycle_lock:
@@ -2856,8 +2878,7 @@ class Caretaker:
             logger.info(f"🔌 Unloading model '{previous_model}' to free VRAM...")
             await self.server_process.stop()
             self.is_unloaded = True
-            self.current_model = None
-            self.current_vision_enabled = False
+            self._clear_launch_state()
             self._loaded_at = None
             # Release the VRAM slot held by the just-stopped model (skip when
             # there was no active model, e.g. none was ever loaded).
@@ -2893,8 +2914,7 @@ class Caretaker:
             # Release the VRAM slot held by the just-stopped model, like unload().
             if self.vram is not None and previous_model is not None:
                 await self.vram.release(previous_model)
-            self.current_model = None
-            self.current_vision_enabled = False
+            self._clear_launch_state()
             self.is_unloaded = True
             self._loaded_at = None
         finally:
@@ -2927,6 +2947,7 @@ class Caretaker:
             return {
                 "loaded_model": None,
                 "vision_enabled": False,
+                "launched_context": None,
                 "is_unloaded": True,
                 "needs_reload": True,
                 "loaded_at": None,
@@ -2957,6 +2978,7 @@ class Caretaker:
                 )
         return {
             "loaded_model": self.current_model,
+            "launched_context": self.launched_context,
             "vision_enabled": self.current_vision_enabled,
             "is_unloaded": False,
             # load-age proxy: the caretaker sees no request traffic; the

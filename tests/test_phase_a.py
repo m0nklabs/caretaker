@@ -677,3 +677,102 @@ async def test_caretaker_stop_clears_bookkeeping(tmp_path):
     assert mgr.current_model is None
     assert mgr.current_vision_enabled is False
     assert mgr.is_unloaded is True
+
+# ── launched_context: the window the running process was started with ──
+
+
+def test_the_reported_context_is_the_clamped_value_not_the_hint(tmp_path, patch_paths):
+    """A consumer must not receive the raw request echoed back as if it were the truth.
+
+    The clamp is `max(4096, min(hint, configured))`, so a hint far above the configured
+    ceiling is squeezed down — and the squeezed value is what the renderer puts in `-c`.
+    `launched_context` is sourced from that same key, after the clamp.
+    """
+    model = {"path": "/home/flip/models/sq.gguf", "context": 8192}
+    mgr = _make_manager(tmp_path, models={"sq": model})
+
+    config = mgr.build_runtime_config("sq", context_hint=262144)
+
+    assert config["context"] == 8192, "clamped to the configured ceiling, not the hint"
+    args_str, _ = mgr._build_args_string(config)
+    assert "-c 8192" in args_str, "the number the launcher receives is the clamped one"
+
+
+def test_status_reports_launched_context_while_unloaded(tmp_path):
+    mgr = _make_manager(tmp_path)
+    mgr.is_unloaded = True
+    mgr.launched_context = None
+
+    health = mgr.health()
+
+    assert "launched_context" in health, "the field is part of the status contract"
+    assert health["launched_context"] is None
+
+
+def test_status_reports_the_context_of_the_loaded_process(tmp_path):
+    mgr = _make_manager(tmp_path)
+    mgr.is_unloaded = False
+    mgr.current_model = "minimal"
+    mgr.launched_context = 65536
+
+    health = mgr.health()
+
+    assert health["launched_context"] == 65536
+
+
+def test_launch_state_is_cleared_through_one_transition():
+    """No bare `current_vision_enabled = False` outside `_clear_launch_state`.
+
+    Seven sites needed the same three values with a different follow-up each. A proximity
+    check (the first version of this test) is a convention check, not an invariant: a blank
+    line breaks it and a decoy satisfies it. With one call site the assertion is sharper and
+    the habit it polices — "remember to write both lines" — is gone.
+    """
+    import inspect
+
+    source = inspect.getsource(Caretaker)
+    bare = [
+        line.strip()
+        for line in source.splitlines()
+        if "self.current_vision_enabled = False" in line
+    ]
+
+    assert bare == ["self.current_vision_enabled = False"], (
+        f"exactly one assignment, inside _clear_launch_state; found: {bare!r}"
+    )
+
+    helper = inspect.getsource(Caretaker._clear_launch_state)
+    assert "self.current_model = None" in helper
+    assert "self.current_vision_enabled = False" in helper
+    assert "self.launched_context = None" in helper
+
+
+async def test_a_load_reports_the_clamped_context_it_launched_with(tmp_path, patch_paths):
+    """The connection the reviewer asked for: load, then read the reported value.
+
+    The earlier tests pinned the clamp and the reporting separately, which means an
+    assignment like `target_config.get("context", 4096) + 1` would satisfy all of them while
+    reporting a number the launcher never received. This drives the real lifecycle with an
+    oversized hint and asserts what `/status` then answers.
+    """
+    model = {"path": "/home/flip/models/ctx.gguf", "context": 8192}
+    mgr = _make_manager(tmp_path, process=FakeServerProcess(), models={"ctx": model})
+
+    await mgr.switch_model("ctx", context_hint=262144)
+
+    assert mgr.current_model == "ctx"
+    assert mgr.launched_context == 8192, "the clamped value, as rendered into -c"
+    assert mgr.health()["launched_context"] == 8192
+
+
+async def test_an_unload_stops_reporting_a_context(tmp_path, patch_paths):
+    """After an unload there is no process, so the number must not survive it."""
+    model = {"path": "/home/flip/models/ctx2.gguf", "context": 16384}
+    mgr = _make_manager(tmp_path, process=FakeServerProcess(), models={"ctx2": model})
+    await mgr.switch_model("ctx2")
+    assert mgr.launched_context == 16384
+
+    await mgr.unload()
+
+    assert mgr.launched_context is None
+    assert mgr.health()["launched_context"] is None
