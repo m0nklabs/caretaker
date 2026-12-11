@@ -675,6 +675,55 @@ async def _refuse_if_strata_warm() -> None:
     )
 
 
+async def _release_strata_before_start() -> None:
+    """Release a warm Strata engine before this start — outside the module lock.
+
+    Strata needs both cards, so it cannot stay while basalt allocates. But the release
+    takes *strata's* lifecycle lock, and strata's own ensure holds that lock while it
+    takes **this module's** lock (`_release_basalt`). Doing this eviction under `_lock`
+    would therefore give the two engines the opposite lock order, and a concurrent pair
+    would deadlock the control API.
+
+    Called BEFORE `_lock` is acquired, so the order is always
+    ``(no lock) → strata lifecycle → basalt module lock`` and no cycle is expressible.
+    The in-lock ``_refuse_if_strata_warm`` stays as the backstop for the race this
+    opens: a strata that reappears between this call and the start still refuses, typed.
+
+    Three cases where nothing is released, each deliberate:
+
+    - basalt already serves: the caller asked for something that is already there, and
+      evicting the other engine would cost production for a no-op;
+    - the launch spec is invalid: a config error must not take the host's other engine
+      down for a start that was never going to happen;
+    - strata is not reachable or not up: nothing to release.
+    """
+    from . import strata as _strata
+
+    try:
+        if await _serving():
+            return
+    except Exception:  # noqa: BLE001 — an unprovable probe must not block a start
+        return
+    try:
+        _validate_launch()
+    except BasaltLifecycleError:
+        # The in-lock path raises the typed error; destroying another engine first
+        # would be the expensive way to report a config mistake.
+        return
+    try:
+        snapshot = await _strata.status_strata()
+    except _strata.StrataLifecycleError:
+        return
+    if not snapshot.get("up"):
+        return
+    try:
+        await _strata.release_strata()
+    except _strata.StrataLifecycleError:
+        # A strata that will not release is the in-lock refusal's problem: it answers
+        # with the typed conflict instead of this function guessing a second message.
+        return
+
+
 async def _unload_llama() -> None:
     """Unload llama-server before a start: the overlap does not fit."""
     manager = _manager()
@@ -783,6 +832,7 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
     """
     global _owns_engine, _served_model, _last_use, _ready, _process, _capture_task
     global _pgid, _anchor_seen
+    await _release_strata_before_start()
     async with _lock:
         # Reconcile *before* the readiness branch: a dead tree whose group is gone must
         # not lend its ownership, and its latched anchor must not vouch for whatever
