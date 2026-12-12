@@ -746,6 +746,10 @@ def _snapshot(*, up: bool) -> dict:
         "last_use_epoch": (
             round(time.time() - (time.monotonic() - last), 1) if last is not None else None
         ),
+        # Why the last serving process went away, when it went away unasked. A bare
+        # "down" cannot tell a crash from an idle release, and on 2026-12-11 that
+        # ambiguity cost two consumers a morning of forensics.
+        "last_exit": getattr(_process, "last_exit", None),
     }
 
 

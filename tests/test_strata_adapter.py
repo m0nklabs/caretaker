@@ -3090,3 +3090,172 @@ def test_the_tail_accessors_are_bounded_and_never_negative(clean_strata_env):
     assert process.last_output_detail() == ""
     assert process.last_output_tail(limit=0) == []
     assert process.last_output_tail(limit=-3) == []
+
+
+# ── a serving engine that vanishes must leave a record ──
+
+
+async def test_a_serving_engine_that_dies_records_why(clean_strata_env):
+    """The defect this exists for: five starts, one recorded terminus, in one day.
+
+    ``_report_exited_child`` skips a process that had become ready on purpose — calling
+    that "exited before it was ready" would be a wrong diagnosis on every normal stop.
+    The cost was that a *serving* engine could vanish silently, which is exactly what
+    happened four times on 2026-12-11.
+    """
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    reason = "strata: CUDA error: out of memory"
+    child = _ScriptedChild(stdout=f"{reason}\n", returncode=1)
+    _capture_spawn(clean_strata_env, child)
+
+    process = StrataServerProcess()
+    await process.start()
+    # Pretend it had reached readiness: that is the branch the record is about.
+    process._ready_proc = process._proc
+
+    # The reader's own finalizer completes the record as soon as the tail is in hand —
+    # no health probe needed, and no chance of checkpointing an empty reason that a
+    # later probe could not improve.
+    await _drain_capture(process)
+
+    assert process.last_exit is not None
+    assert process.last_exit["returncode"] == 1
+    assert reason in (process.last_exit["detail"] or "")
+    assert process.last_exit["at"].endswith("Z")
+
+    # A probe afterwards must neither clear it nor append a second record.
+    before = dict(process.last_exit)
+    assert await process.health_ok() is False
+    assert process.last_exit == before
+
+
+async def test_a_deliberate_stop_is_not_recorded_as_a_death(clean_strata_env):
+    """Our own SIGTERM must never be reported as the engine dying."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    child = _ScriptedChild(returncode=0)
+    _capture_spawn(clean_strata_env, child)
+
+    process = StrataServerProcess()
+    await process.start()
+    process._ready_proc = process._proc
+
+    child.returncode = 0
+    process._stopping = True
+    await process.health_ok()
+    process._stopping = False
+
+    assert process.last_exit is None, "a stop we asked for is not a death"
+
+
+async def test_a_start_that_never_became_ready_is_not_recorded_as_a_death(
+    clean_strata_env,
+):
+    """The before-ready path owns that case; two records for one exit would lie."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    _capture_spawn(clean_strata_env, _ScriptedChild(returncode=1))
+
+    process = StrataServerProcess()
+    await process.start()
+
+    # The report can land at drain time or at the probe; the window has to cover both.
+    with caplog_at_warning() as records:
+        await _drain_capture(process)
+        assert await process.health_ok() is False
+
+    assert process.last_exit is None
+    # The before-ready reporter owns this branch, and it must actually have spoken:
+    # an assertion that only says "no death record" would pass on a silent implementation.
+    reported = [r for r in records if "before it was ready" in r.getMessage()]
+    assert len(reported) == 1, "the before-ready path must report the exit it owns"
+
+
+async def test_the_exit_is_recorded_once_per_generation(clean_strata_env):
+    """A probe loop must not append a record per call."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    child = _ScriptedChild(returncode=2)
+    _capture_spawn(clean_strata_env, child)
+
+    process = StrataServerProcess()
+    await process.start()
+    process._ready_proc = process._proc
+    await _drain_capture(process)
+
+    child.returncode = 2
+    await process.health_ok()
+    first = dict(process.last_exit)
+    for _ in range(3):
+        await process.health_ok()
+
+    assert process.last_exit == first
+
+
+async def test_the_reason_is_not_checkpointed_before_the_streams_drain(clean_strata_env):
+    """The review finding on #78, pinned: a probe before the drain must not seal an empty reason.
+
+    The child writes its refusal and exits; a status probe can arrive before the reader
+    has consumed those bytes. Recording at that moment would store ``detail: null`` and
+    mark the generation done, so the real reason could never be folded in — the engine
+    would die for a reason nobody could read, which is the defect this feature exists to
+    end.
+    """
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    reason = "[strata] Qwen4-35B-A3B needs a newer engine than the one installed."
+    gate = asyncio.Event()
+
+    class _GatedChild(_ScriptedChild):
+        """Writes its output, then waits to be released before the reader can finish."""
+
+        async def wait(self) -> int:  # type: ignore[override]
+            await gate.wait()
+            return self.returncode
+
+    child = _GatedChild(stdout=f"{reason}\n", returncode=1)
+    _capture_spawn(clean_strata_env, child)
+
+    process = StrataServerProcess()
+    await process.start()
+    process._ready_proc = process._proc
+
+    # A probe lands while the reader is still holding the pipe: nothing is sealed.
+    assert await process.health_ok() is False
+    assert process.last_exit is None, "an undrained tail must not be checkpointed"
+
+    gate.set()
+    await _drain_capture(process)
+
+    assert process.last_exit is not None, "the finalizer completes the record"
+    assert reason in (process.last_exit["detail"] or "")
+
+
+async def test_a_pipe_held_open_still_produces_the_record(clean_strata_env):
+    """Review finding on #78: the grace must ACT, not only be compared.
+
+    A surviving worker can hold an output pipe open past `OUTPUT_DRAIN_GRACE`: no reader
+    finalizer will ever complete the record, and no further status probe may arrive. A
+    deadline that is only compared in the probe therefore leaves `last_exit` absent
+    forever — the silent death this feature exists to end, one level down.
+    """
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    reason = "strata: CUDA error: out of memory"
+    child = _ScriptedChild(stdout=f"{reason}\n", returncode=1)
+    _capture_spawn(clean_strata_env, child)
+
+    process = StrataServerProcess()
+    await process.start()
+    process._ready_proc = process._proc
+    # A reader that never finishes: the pipe stays open, exactly like a surviving worker.
+    stuck = asyncio.get_running_loop().create_future()
+    process._readers.append(type("_T", (), {"done": lambda self: False})()) if False else None
+    process._readers.append(stuck)  # type: ignore[arg-type]
+
+    assert await process.health_ok() is False
+    assert process.last_exit is None, "deferred while the grace runs"
+
+    # The scheduled callback must fire on its own, with no further probe or finalizer.
+    for _ in range(60):
+        if process.last_exit is not None:
+            break
+        await asyncio.sleep(0.05)
+
+    assert process.last_exit is not None, "the grace expired without producing a record"
+    assert process.last_exit["returncode"] == 1

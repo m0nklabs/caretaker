@@ -488,6 +488,17 @@ class StrataServerProcess(ServerProcess):
         # not the generation: a stop advances the counter, and the same failed
         # launch must not be reported twice because of it.
         self._reported_exit: asyncio.subprocess.Process | None = None
+        #: The last process that was SERVING and then went away without being asked
+        #: to stop — ``None`` until one does. Deliberately separate from
+        #: ``_reported_exit``: that one reports a start that never reached readiness,
+        #: and conflating the two is how a death after readiness went unrecorded.
+        self._unexpected_exit: asyncio.subprocess.Process | None = None
+        #: The pending "record this death after the drain grace" callback, cancelled as
+        #: soon as the record lands.
+        self._exit_record_handle: asyncio.TimerHandle | None = None
+        #: ``{"at", "returncode", "detail"}`` of that death, exposed through /status so
+        #: a consumer can tell a crash from a count.
+        self.last_exit: dict | None = None
         self._exit_drain_deadline: float | None = None
         # The handle that was once observed serving. Its exit is a shutdown, not a
         # failed start, and must not be reported as one.
@@ -742,6 +753,10 @@ class StrataServerProcess(ServerProcess):
             # clears the handle. ``reader`` excludes this task, which is not
             # finished until this block returns.
             self._report_exited_child(reader=asyncio.current_task())  # type: ignore[arg-type]
+            # The same deferral applies to a *death*: a probe that lands between the
+            # exit and the last flush would otherwise record an empty reason and
+            # checkpoint it, so the final output could never be folded in.
+            self._record_unexpected_exit(reader=asyncio.current_task())  # type: ignore[arg-type]
 
     def _record_line(self, name: str, raw: bytes) -> None:
         """Keep one non-empty line, capped at ``OUTPUT_LINE_LIMIT`` bytes.
@@ -829,6 +844,70 @@ class StrataServerProcess(ServerProcess):
             if pipe is not None:
                 pipe.close()
 
+    def _record_unexpected_exit(
+        self, *, reader: asyncio.Task[None] | None = None
+    ) -> None:
+        """Record a process that had reached readiness and then went away unasked.
+
+        ``_report_exited_child`` deliberately skips a process that had become ready —
+        calling that "exited before it was ready" would print a wrong diagnosis on
+        every normal stop. The cost of that correctness was that a *serving* engine
+        could vanish with no record at all: measured 2026-12-11, four times in one day,
+        each leaving only a gap in the log and a consumer unable to tell a crash from an
+        idle release.
+
+        Four conditions, all required, and each one is a real case:
+
+        - the handle is still ours (a deliberate stop clears ``_proc`` before this can
+          run, so a stop we asked for is never a death);
+        - the child has an exit status;
+        - that child is the one that had become ready;
+        - ``_stopping`` is false — mid-stop the status can be set while ``_proc`` is
+          still held, and reporting that would blame the engine for our own SIGTERM.
+        """
+        proc = self._proc
+        if proc is None or proc.returncode is None:
+            return
+        if proc is not self._ready_proc:
+            return
+        if self._stopping:
+            return
+        if self._unexpected_exit is proc:
+            return
+        if any(not task.done() for task in self._readers if task is not reader):
+            # A probe can land between "the child exited" and "its streams drained the
+            # last bytes". Recording now would checkpoint an empty reason that no later
+            # probe could improve — the reader finalizer calls this again when it
+            # finishes. Bounded, because a surviving worker can hold the pipe open
+            # indefinitely and a record that never comes is worse than a short one.
+            if self._exit_drain_deadline is None:
+                self._exit_drain_deadline = time.monotonic() + OUTPUT_DRAIN_GRACE
+                # The deadline must *act*, not only be compared: a surviving worker can
+                # keep a pipe open past the grace, in which case no reader finalizer
+                # will ever complete this record and no further probe may come either.
+                # Scheduling the retry makes the record land within the grace regardless.
+                self._exit_record_handle = asyncio.get_running_loop().call_later(
+                    OUTPUT_DRAIN_GRACE, self._record_unexpected_exit
+                )
+            if time.monotonic() < self._exit_drain_deadline:
+                return
+        self._unexpected_exit = proc
+        if self._exit_record_handle is not None:
+            self._exit_record_handle.cancel()
+            self._exit_record_handle = None
+        detail = self.last_output_detail()
+        self.last_exit = {
+            "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "returncode": proc.returncode,
+            "detail": detail or None,
+        }
+        logger.warning(
+            "strata: pid %s was serving and exited with code %s%s",
+            proc.pid,
+            proc.returncode,
+            f": {detail}" if detail else "",
+        )
+
     def _report_exited_child(self, *, reader: asyncio.Task[None] | None = None) -> None:
         """Log why a tracked child that exited before readiness never came up.
 
@@ -894,6 +973,9 @@ class StrataServerProcess(ServerProcess):
             # Say *why* it is not ready while there is still someone to tell: a
             # refused start has exited by now and its reason is in the tail.
             self._report_exited_child()
+            # A process that WAS ready and then vanished is the other case, and the
+            # one that used to pass in silence.
+            self._record_unexpected_exit()
             return False
         ready_file = _env("CARETAKER_STRATA_READY_FILE")
         # Only a handle this adapter owns may speak through the file; the payload's
