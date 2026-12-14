@@ -37,3 +37,11 @@ dist/
 
 # caretaker runtime deployment files (written by the manager on launch)
 config/current_model.*
+
+# Backups of secrets and local settings. The deploy and tuning procedures write
+# `.env.bak-<reason>-<ts>` and `models.local.settings.yaml.bak-<reason>-<ts>`; `.env` and
+# `*.env` alone do not cover them, so one `git add -A` would put `CARETAKER_KEY` into
+# history where it cannot be removed cleanly (reported 2026-12-12, verified with
+# check-ignore before and after).
+.env.bak-*
+*.bak-*
