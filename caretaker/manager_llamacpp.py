@@ -1353,6 +1353,22 @@ class Caretaker:
             return None
         return (st.st_mtime_ns, st.st_size)
 
+    def refresh_models_config(self, *, defer_if_locked: bool = False) -> bool:
+        """Public face of :meth:`_maybe_reload_config` for the strata surface.
+
+        ``/strata/ensure`` generates its launch profile from ``self.models``
+        through ``caretaker.strata._catalog``, and nothing on that path used to
+        touch the models file: an edit stayed invisible to it until some
+        llama-side call (or ``/status``) happened to reload it. Measured
+        2026-12-15 (caretaker#81): an adopted ``layer_split`` answered a 200
+        ensure from the OLD profile, and only a ``/status`` in between made the
+        next ensure generate the new one.
+
+        Same fail-open contract as the hook it wraps: a broken edit keeps the
+        working config and warns once, never breaks the status route.
+        """
+        return self._maybe_reload_config(defer_if_locked=defer_if_locked)
+
     def _maybe_reload_config(self, *, defer_if_locked: bool = False) -> bool:
         """Hot-reload the models config when its file changed on disk.
 
