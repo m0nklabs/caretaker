@@ -404,6 +404,7 @@ def test_health_detects_vision_default_config_change(
     )
     mgr2.current_model = "X"
     mgr2.current_vision_enabled = False  # loaded vision mode (old load)
+    mgr2.is_unloaded = False
     # **The reviewer's exact bug:** health() folded the *loaded* vision mode
     # into check_drift — for the ACTIVE model, _resolve_runtime_vision_flag
     # resolves None to current_vision_enabled (False), so a config change that

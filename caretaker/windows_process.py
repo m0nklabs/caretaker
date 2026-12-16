@@ -125,3 +125,10 @@ class WindowsDirectServerProcess(ServerProcess):
                 except TimeoutError:
                     pass
         self._proc = None
+
+    async def is_running(self) -> bool | None:
+        """A direct child is live while its handle exists and has not exited."""
+        proc = self._proc
+        if proc is None:
+            return None  # no handle: nothing this process owns is provable either way
+        return proc.returncode is None

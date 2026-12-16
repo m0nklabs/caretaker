@@ -334,11 +334,13 @@ class FakeServerProcess(ServerProcess):
         health_ok: bool = True,
         restart_count: int = 0,
         is_failed: bool = False,
+        running: bool | None = None,
     ) -> None:
         self.events: list[str] = []
         self._health_ok = health_ok
         self._restart_count = restart_count
         self._is_failed = is_failed
+        self._running = running
         self.stop_calls = 0
 
     async def start(self) -> None:
@@ -351,6 +353,9 @@ class FakeServerProcess(ServerProcess):
     async def health_ok(self, url: str = "") -> bool:
         return self._health_ok
 
+    async def is_running(self) -> bool | None:
+        return self._running
+
     async def restart_count(self) -> int:
         return self._restart_count
 
@@ -362,6 +367,23 @@ class FakeServerProcess(ServerProcess):
 
     async def service_exit_code(self) -> int | None:
         return 1
+
+
+class _BackendStateFake(FakeServerProcess):
+    """FakeServerProcess whose health/liveness reflect start/stop, like a real backend."""
+
+    def __init__(self) -> None:
+        super().__init__(running=True)
+
+    async def start(self) -> None:
+        await super().start()
+        self._health_ok = True
+        self._running = True
+
+    async def stop(self) -> None:
+        await super().stop()
+        self._health_ok = False
+        self._running = False
 
 
 async def test_switch_model_noop_when_already_active(tmp_path: Path, patch_paths: None) -> None:
@@ -417,7 +439,7 @@ async def test_switch_unknown_model_raises_ValueError(tmp_path: Path, patch_path
 
 async def test_unload_guards_against_double(tmp_path: Path, patch_paths: None) -> None:
     """Two unload calls stop the backend only once and clear the model state."""
-    process = FakeServerProcess()
+    process = _BackendStateFake()
     mgr = _make_manager(tmp_path, process=process)
     await mgr.switch_model("minimal")
     assert process.stop_calls == 1
@@ -622,12 +644,13 @@ async def test_switch_exception_between_stop_and_start_clears_state(
 class _FakeProc:
     """Minimal stand-in for asyncio.subprocess.Process."""
 
-    def __init__(self, returncode: int, stderr: bytes = b"") -> None:
+    def __init__(self, returncode: int, stderr: bytes = b"", stdout: bytes = b"") -> None:
         self.returncode = returncode
+        self._stdout = stdout
         self._stderr = stderr
 
     async def communicate(self):
-        return b"", self._stderr
+        return self._stdout, self._stderr
 
 
 async def test_systemd_start_failure_raises(monkeypatch):

@@ -480,6 +480,18 @@ class ServerProcess(ABC):
         except Exception:  # noqa: BLE001
             return False
 
+    async def is_running(self) -> bool | None:
+        """Return whether the backend's process/service is actually running.
+
+        ``True`` on positive evidence, ``False`` only when the process or
+        service is provably absent, and ``None`` when liveness cannot be
+        determined. HTTP ``/health`` is NOT process liveness: a hung or
+        still-loading backend fails that probe while its process still holds
+        GPU memory, so callers must treat ``None`` as "may be running" and
+        attempt a stop rather than assume nothing is there.
+        """
+        return None
+
     async def restart_count(self) -> int:
         """Return the service's restart counter (systemd NRestarts)."""
         return 0
@@ -507,6 +519,34 @@ class ServerProcess(ABC):
         return None
 
 
+_SYSTEMCTL_UNIT_NOT_LOADED = re.compile(r"\bUnit\b.*\bnot loaded\b", re.IGNORECASE)
+_SYSTEMCTL_FAILURE_RC = re.compile(r"\brc=(-?\d+)\b")
+_SYSTEMD_RUNNING_STATES = frozenset({"active", "activating", "reloading", "deactivating"})
+_SYSTEMD_ABSENT_STATES = frozenset({"inactive"})
+
+
+def _is_unit_not_loaded_message(detail: str) -> bool:
+    """Return True for systemd's ``Unit <name> not loaded`` stop error text."""
+    return bool(_SYSTEMCTL_UNIT_NOT_LOADED.search(detail))
+
+
+def _is_unit_not_loaded_error(exc: BaseException) -> bool:
+    """Return True when a stop failure really means the unit is already stopped.
+
+    ``systemctl stop`` on a unit that is not loaded exits rc=5 with
+    ``Failed to stop ...: Unit ... not loaded.`` — nothing is running, so the
+    stop succeeded in effect. Keep every other ``RuntimeError``/``OSError``
+    (another rc, another stderr) as the genuine failure it is, message intact.
+    """
+    if not isinstance(exc, (RuntimeError, OSError)):
+        return False
+    text = str(exc)
+    if not _is_unit_not_loaded_message(text):
+        return False
+    match = _SYSTEMCTL_FAILURE_RC.search(text)
+    return match is None or int(match.group(1)) == 5
+
+
 class SystemdServerProcess(ServerProcess):
     """Linux systemd backend: ``sudo systemctl start|stop llama-server``.
 
@@ -524,7 +564,10 @@ class SystemdServerProcess(ServerProcess):
 
         A non-zero exit (unit missing, sudo denied, …) must not be swallowed
         silently: the caller (switch_model / unload / stop) needs to know the
-        backend did not actually start or stop.
+        backend did not actually start or stop. One exception is the
+        already-stopped state: ``systemctl stop`` on a unit that is not loaded
+        (rc=5, "Unit ... not loaded") means there is nothing to stop, so it is
+        treated as success rather than as a failed stop.
         """
         proc = await asyncio.create_subprocess_exec(
             "sudo", "systemctl", action, self.service,
@@ -534,6 +577,13 @@ class SystemdServerProcess(ServerProcess):
         _, stderr = await proc.communicate()
         if proc.returncode != 0:
             detail = stderr.decode(errors="replace").strip() or "(no stderr)"
+            if action == "stop" and proc.returncode == 5 and _is_unit_not_loaded_message(detail):
+                logger.info(
+                    "systemctl stop %s: unit not loaded (already stopped): %s",
+                    self.service,
+                    detail,
+                )
+                return
             raise RuntimeError(
                 f"systemctl {action} {self.service} failed "
                 f"(rc={proc.returncode}): {detail}"
@@ -544,6 +594,31 @@ class SystemdServerProcess(ServerProcess):
 
     async def stop(self) -> None:
         await self._run_systemctl("stop")
+
+    async def is_running(self) -> bool | None:
+        """Ask systemd whether the unit has a live process (``is-active``).
+
+        ``active``/``activating``/``reloading``/``deactivating`` mean a process
+        may still be alive; ``inactive`` (including a not-found or masked unit,
+        which reports ``inactive``) proves there is none. Anything else —
+        including ``failed`` and a probe failure — is unknown and
+        conservatively treated as "may be running" by the caller.
+        """
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "systemctl", "is-active", self.service,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, _ = await proc.communicate()
+        except Exception:  # noqa: BLE001 - introspection is best-effort
+            return None
+        state = stdout.decode(errors="replace").strip()
+        if state in _SYSTEMD_RUNNING_STATES:
+            return True
+        if state in _SYSTEMD_ABSENT_STATES:
+            return False
+        return None
 
     async def restart_count(self) -> int:
         """Read ``NRestarts`` from systemd for the llama-server unit."""
@@ -756,6 +831,13 @@ class DirectServerProcess(ServerProcess):
                 except TimeoutError:
                     pass
         self._proc = None
+
+    async def is_running(self) -> bool | None:
+        """A direct child is live while its handle exists and has not exited."""
+        proc = self._proc
+        if proc is None:
+            return None  # no handle: nothing this process owns is provable either way
+        return proc.returncode is None
 
 
 def _default_server_process() -> ServerProcess:
@@ -1278,7 +1360,13 @@ class Caretaker:
         #: A process started by hand with different flags makes this field lie; real
         #: read-back is a separate decision, deliberately not smuggled in here.
         self.launched_context: int | None = None
-        self.is_unloaded: bool = False
+        # True until a model is actually loaded/verified active: a fresh daemon
+        # has nothing running, so /status reports is_unloaded=True (and
+        # backend_alive=False) instead of contradicting itself. A deliberate
+        # unload/stop sets it back to True; an unattended death leaves it False
+        # with backend_alive=False so Guardian does not misread a death as an
+        # intentional unload.
+        self.is_unloaded: bool = True
         # Unix-epoch of the last successful model load (None when unloaded /
         # never loaded). The caretaker sees no request traffic, so this is a
         # load-age proxy: the gateway's own ``last_request_time`` is the
@@ -2883,23 +2971,69 @@ class Caretaker:
             self._watchdog_retry_model = None
             await self._unload_locked()
 
+    async def _settle_unloaded(self, previous_model: str | None) -> None:
+        """Converge bookkeeping to "nothing loaded" (lifecycle lock held)."""
+        self.is_unloaded = True
+        self._clear_launch_state()
+        self._loaded_at = None
+        # Release the VRAM slot held by the model that is no longer running
+        # (skip when nothing was tracked, e.g. none was ever loaded).
+        if self.vram is not None and previous_model is not None:
+            await self.vram.release(previous_model)
+
+    async def _process_running(self) -> bool | None:
+        """Ask the ServerProcess seam whether a process/service is still there.
+
+        A duck-typed test double may omit ``is_running``; treat that and any
+        probe failure as unknown (``None``), which the caller conservatively
+        handles by attempting the stop instead of skipping it.
+        """
+        probe = getattr(self.server_process, "is_running", None)
+        if probe is None:
+            return None
+        try:
+            verdict = await probe()
+        except Exception:  # unreadable probe is unknown, not proof of absence
+            logger.debug("ServerProcess liveness probe failed", exc_info=True)
+            return None
+        return verdict if isinstance(verdict, bool) else None
+
     async def _unload_locked(self) -> None:
         """Execute unload with the lifecycle lock already held."""
-        if self.is_unloaded:
-            logger.info("⚡ Already unloaded — nothing to do")
+        previous_model = self.current_model
+        # Health is not process liveness: a hung or still-loading backend can
+        # fail /health while its process still holds GPU memory. Only a
+        # healthy answer is positive evidence by itself; on failure ask the
+        # ServerProcess seam whether the process/service is provably absent.
+        # Only confirmed absence takes the no-op path — unknown liveness or a
+        # live-but-unhealthy backend still attempts the stop (and surfaces its
+        # failure instead of silently declaring success).
+        if not await self.server_process.health_ok(self.server_url):
+            running = await self._process_running()
+        else:
+            running = True
+        if running is False:
+            if self.is_unloaded and previous_model is None and self._loaded_at is None:
+                logger.info("⚡ Already unloaded — nothing to do")
+            else:
+                logger.info("⚡ Backend is not running — converging to unloaded")
+            await self._settle_unloaded(previous_model)
             return
         self._switch_in_progress = True
-        previous_model = self.current_model
         try:
             logger.info(f"🔌 Unloading model '{previous_model}' to free VRAM...")
-            await self.server_process.stop()
-            self.is_unloaded = True
-            self._clear_launch_state()
-            self._loaded_at = None
-            # Release the VRAM slot held by the just-stopped model (skip when
-            # there was no active model, e.g. none was ever loaded).
-            if self.vram is not None and previous_model is not None:
-                await self.vram.release(previous_model)
+            try:
+                await self.server_process.stop()
+            except (RuntimeError, OSError) as exc:
+                if not _is_unit_not_loaded_error(exc):
+                    raise
+                # Race: the unit vanished between the state probe and the stop.
+                # A unit that is not loaded is already stopped, not a failure.
+                logger.info(
+                    "⚡ systemctl reported the llama-server unit is not loaded — "
+                    "treating it as already stopped"
+                )
+            await self._settle_unloaded(previous_model)
             logger.info("✅ llama-server stopped — VRAM is free")
         finally:
             self._switch_in_progress = False
