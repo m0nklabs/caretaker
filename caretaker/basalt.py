@@ -40,6 +40,7 @@ import json
 import logging
 import math
 import os
+import re
 import signal
 import time
 from collections import deque
@@ -250,6 +251,16 @@ def probe_timeout() -> float:
     return _env_float("CARETAKER_BASALT_PROBE_TIMEOUT", 5.0)
 
 
+def version_timeout() -> float:
+    """How long ``basalt --version`` may take before the status reports no version.
+
+    The probe exists so a benchmark row can name the engine build (caretaker#80);
+    three seconds is generous for a local ``--version`` and short enough that a
+    wedged binary cannot hold the status route open.
+    """
+    return _env_float("CARETAKER_BASALT_VERSION_TIMEOUT", 3.0)
+
+
 # ── state ────────────────────────────────────────────────────────────
 
 _process: asyncio.subprocess.Process | None = None
@@ -378,6 +389,88 @@ async def _port_answers() -> bool:
         # here would fail after llama had been unloaded.
         return True
     return True
+
+
+# ── which build is installed ─────────────────────────────────────────
+#
+# ``/basalt/status`` names the binary but not its build, so a benchmark row could
+# not tell v0.7.2 from v0.7.3 under the same ``"engine": "basalt"`` label
+# (caretaker#80). The binary is the authority on its own version (``basalt
+# --version`` prints ``v0.7.3``), and there is no marker file beside it, so the
+# status route asks it — once per read, off the event loop, with a short budget.
+# A missing, failing, silent or wedged binary is ``version: null``; this field
+# may never turn the status route into an error.
+
+#: ``v0.7.3``, ``0.7.3`` and ``basalt v0.7.3 (abc123)`` all name build ``v0.7.3``.
+_VERSION_RE = re.compile(r"v?(\d+(?:\.\d+)+)")
+
+
+def _parse_version(text: str | None) -> str | None:
+    """The build the binary reports, normalised to one leading ``v`` (``v0.7.3``).
+
+    ``--version`` output is a human line, not a stable format: the first
+    ``v<number>``/``<number>`` token of its first non-empty line is the version,
+    and any text around it (a program name, a git suffix) is dropped. No version
+    token at all is ``None``, never a guess.
+    """
+    if not text:
+        return None
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        match = _VERSION_RE.search(line)
+        return f"v{match.group(1)}" if match else None
+    return None
+
+
+async def _version_probe(binary: Path, timeout: float) -> str | None:
+    """Run ``<binary> --version`` and return its stdout, or ``None`` when it fails.
+
+    Deliberately low-level: this is the seam a test replaces (the suite's autouse
+    I/O guard forbids a real subprocess) and the one place a non-zero exit, a
+    missing binary or a process that outlives ``timeout`` becomes "no answer".
+    The caller adds the parsing and the fail-open contract.
+    """
+    proc = await asyncio.create_subprocess_exec(
+        str(binary),
+        "--version",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        stdout, _stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except TimeoutError:
+        # The budget is the whole point: kill the probe instead of letting a
+        # wedged ``--version`` (a damaged binary, a hung loader) hold the route.
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        with contextlib.suppress(Exception):
+            await proc.wait()
+        logger.warning(
+            "basalt: %s --version exceeded %.1fs; reporting no version", binary, timeout
+        )
+        return None
+    if proc.returncode:
+        logger.debug("basalt: %s --version exited %s", binary, proc.returncode)
+        return None
+    return stdout.decode("utf-8", "replace") if stdout else ""
+
+
+async def _engine_version() -> str | None:
+    """The build of the configured basalt binary, or ``None`` when it cannot be read.
+
+    Fail-open on purpose: no binary, a permission error, an unusable timeout knob,
+    a non-zero exit or a probe that outlives its budget all mean "unknown", and
+    ``/basalt/status`` still answers. Asked on every read rather than cached: an
+    upgrade replaces the binary in place, and a stale version is worse than a
+    probe.
+    """
+    try:
+        stdout = await _version_probe(binary_path(), version_timeout())
+    except Exception as exc:  # noqa: BLE001 — an unknown build, never a raised route
+        logger.debug("basalt: version probe failed: %r", exc)
+        return None
+    return _parse_version(stdout)
 
 
 # ── the tree ─────────────────────────────────────────────────────────
@@ -781,16 +874,23 @@ def _snapshot(*, up: bool, ready: bool | None = None) -> dict[str, Any]:
 
 
 async def status_basalt() -> dict[str, Any]:
-    """Readiness plus the idle timer, from a **live** probe.
+    """Readiness plus the idle timer from a **live** probe, and the binary's own build.
 
     Reporting the cached ``_ready`` would keep saying "ready" after the engine crashed
     or began reporting a failure — which is exactly when an operator reads this route.
+
+    ``version`` comes from ``basalt --version`` (caretaker#80) so a benchmark row
+    can copy ``{engine, version}`` at generation time and stay interpretable
+    across an upgrade. It is ``None`` when the binary cannot be read, and the two
+    probes run together so the route waits for the slower one, not their sum.
     """
     # Reconcile before reporting: a crashed tree keeps its handle and its latched anchor,
     # and both would vouch for whatever answers on the port next.
     _reconcile_exited_tree()
-    payload = await _models_payload()
-    return _snapshot(up=payload is not None, ready=_is_serving(payload))
+    payload, version = await asyncio.gather(_models_payload(), _engine_version())
+    snapshot = _snapshot(up=payload is not None, ready=_is_serving(payload))
+    snapshot["version"] = version
+    return snapshot
 
 
 def _reconcile_exited_tree() -> None:

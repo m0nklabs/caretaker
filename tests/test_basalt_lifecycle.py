@@ -19,13 +19,21 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import signal
 from pathlib import Path
 
 import pytest
 from caretaker import basalt as basalt_mod
+from caretaker import server
+from fastapi.testclient import TestClient
 
 #: The undecorated resolver, captured before the fixture replaces it with a constant.
 _REAL_BASE_URL = basalt_mod.base_url
+
+#: The real version probe, captured before the conftest stub replaces it: one test
+#: exercises the timeout/kill path itself instead of faking its result. ``getattr``
+#: keeps this module importable on a checkout that predates the seam.
+_REAL_VERSION_PROBE = getattr(basalt_mod, "_version_probe", None)
 
 
 class _FakeProcess:
@@ -1354,3 +1362,123 @@ async def test_an_invalid_launch_spec_does_not_evict_strata(monkeypatch):
         await basalt_mod.ensure_basalt("qwen4-35b-a3b")
 
     assert "strata_release" not in order
+
+
+# ── which build serves (caretaker #80) ───────────────────────────────
+#
+# ``/basalt/status`` named the binary but not its build, so a benchmark row could
+# not tell v0.7.2 from v0.7.3 under the same ``"engine": "basalt"`` label. The
+# binary is the only authority on its own version, so the route asks it — with a
+# short budget, off the event loop, and fail-open: an unreadable build is
+# ``version: null``, never an error on the diagnostic route.
+
+
+async def _no_payload():
+    """``/v1/models`` that answers nothing: the engine is down in these tests."""
+
+
+async def test_status_reports_the_binary_version(monkeypatch):
+    """The report carries the build the binary names for itself."""
+    probed: list[tuple[Path, float]] = []
+
+    async def version_probe(binary, timeout):
+        probed.append((binary, timeout))
+        return "v0.7.3\n"
+
+    monkeypatch.setattr(basalt_mod, "_version_probe", version_probe)
+    monkeypatch.setattr(basalt_mod, "_models_payload", _no_payload)
+
+    snapshot = await basalt_mod.status_basalt()
+
+    assert snapshot["version"] == "v0.7.3"
+    assert probed == [(basalt_mod.binary_path(), basalt_mod.version_timeout())]
+    assert 2.0 <= probed[0][1] <= 3.0, "the probe must have a short budget"
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [OSError("no such binary"), TimeoutError("the probe never answered")],
+    ids=["missing-binary", "timeout"],
+)
+async def test_a_failing_version_probe_reports_none(monkeypatch, failure):
+    """A probe failure is an unknown build, not a broken status route."""
+
+    async def version_probe(binary, timeout):
+        raise failure
+
+    monkeypatch.setattr(basalt_mod, "_version_probe", version_probe)
+    monkeypatch.setattr(basalt_mod, "_models_payload", _no_payload)
+
+    snapshot = await basalt_mod.status_basalt()
+
+    assert snapshot["version"] is None
+    assert snapshot["up"] is False
+    assert snapshot["binary"] == str(basalt_mod.binary_path())
+
+
+async def test_a_wedged_version_probe_is_killed_and_reported_as_unknown(monkeypatch):
+    """The route may not wait on a binary whose ``--version`` never returns."""
+    killed: list[int] = []
+
+    class _Wedged:
+        returncode: int | None = None
+
+        async def communicate(self):
+            await asyncio.Event().wait()  # never completes
+
+        def kill(self) -> None:
+            killed.append(1)
+
+        async def wait(self) -> int:
+            self.returncode = -signal.SIGKILL
+            return self.returncode
+
+    async def spawn(*args, **kwargs):
+        return _Wedged()
+
+    monkeypatch.setattr(basalt_mod, "_version_probe", _REAL_VERSION_PROBE)
+    monkeypatch.setattr(basalt_mod.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(basalt_mod, "version_timeout", lambda: 0.02)
+    monkeypatch.setattr(basalt_mod, "_models_payload", _no_payload)
+
+    snapshot = await basalt_mod.status_basalt()
+
+    assert snapshot["version"] is None
+    assert killed == [1], "the timed-out probe must be killed, not abandoned"
+
+
+@pytest.mark.parametrize(
+    ("output", "expected"),
+    [
+        ("v0.7.3\n", "v0.7.3"),
+        ("0.7.3", "v0.7.3"),
+        ("basalt v0.7.3 (abc1234)\n", "v0.7.3"),
+        ("\n\n  v0.7.3  \n", "v0.7.3"),
+        ("", None),
+        ("no version here", None),
+        (None, None),
+    ],
+)
+def test_version_output_is_normalised_to_one_leading_v(output, expected):
+    """Documented normalisation: the first version token of the first non-empty line."""
+    assert basalt_mod._parse_version(output) == expected
+
+
+def test_the_status_route_carries_the_build(monkeypatch):
+    """``/basalt/status`` stays 200 and exposes the build over HTTP."""
+
+    async def version_probe(binary, timeout):
+        return "v0.7.3\n"
+
+    monkeypatch.setenv("CARETAKER_KEY", "test-secret")
+    monkeypatch.setattr(basalt_mod, "_version_probe", version_probe)
+    monkeypatch.setattr(basalt_mod, "_models_payload", _no_payload)
+
+    response = TestClient(server.app).get(
+        "/basalt/status", headers={"Authorization": "Bearer test-secret"}
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["version"] == "v0.7.3"
+    assert body["binary"] == str(basalt_mod.binary_path())
