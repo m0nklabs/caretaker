@@ -624,8 +624,11 @@ async def ensure(request: Request) -> dict:
 async def unload() -> dict:
     """Unload the current model: stop llama-server and free VRAM (idempotent).
 
-    ``unload()`` is guarded against double-unload, so a second ``/unload`` is a
-    no-op 200 — the gateway may call it freely when the queue is empty (Phase D).
+    ``unload()`` decides from the backend's real state: when nothing is running
+    it converges the bookkeeping to unloaded and returns 200 without touching
+    the service, so repeated calls (and a fresh start) are no-op 200 — the
+    gateway may call it freely when the queue is empty (Phase D). A systemd
+    unit that is not loaded is treated as already stopped.
     """
     try:
         await _manager().unload()

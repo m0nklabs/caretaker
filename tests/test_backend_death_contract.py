@@ -172,6 +172,8 @@ async def test_an_unload_keeps_the_last_death_and_reports_not_alive(
     """
     mgr = _make_manager(tmp_path)
     mgr.current_model = "minimal"
+    mgr.is_unloaded = False
+    mgr.server_process.health_ok = AsyncMock(return_value=True)
     mgr.server_process.stop = AsyncMock(return_value=None)
     mgr._publish_last_death(_crash(exit_code=137))
     published = dict(mgr.health()["last_death"])

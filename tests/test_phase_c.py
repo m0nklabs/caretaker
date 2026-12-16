@@ -410,6 +410,7 @@ async def test_watchdog_tick_backoff_doubles_on_load_failure(
     mgr._watchdog_backoff = 0.25  # short sleep; doubling is what we assert
     mgr._watchdog_max_backoff = 2.0
     mgr.current_model = "minimal"  # pretend a model is loaded
+    mgr.is_unloaded = False
     with pytest.raises(ModelLoadError):
         await mgr._watchdog_tick()
     assert mgr._watchdog_backoff == 0.5, "backoff doubles on failed restart"
@@ -428,6 +429,7 @@ async def test_watchdog_tick_retries_after_failed_restart(
     mgr = _make_manager(tmp_path, process=proc, health_polls=2, health_interval=0.01)
     mgr._watchdog_backoff = 0.01
     mgr.current_model = "minimal"  # pretend a model is loaded
+    mgr.is_unloaded = False
     starts_before = proc.events.count("start")
 
     with pytest.raises(ModelLoadError):

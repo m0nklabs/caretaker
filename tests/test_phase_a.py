@@ -364,6 +364,18 @@ class FakeServerProcess(ServerProcess):
         return 1
 
 
+class _BackendStateFake(FakeServerProcess):
+    """FakeServerProcess whose health reflects start/stop, like a real backend."""
+
+    async def start(self) -> None:
+        await super().start()
+        self._health_ok = True
+
+    async def stop(self) -> None:
+        await super().stop()
+        self._health_ok = False
+
+
 async def test_switch_model_noop_when_already_active(tmp_path: Path, patch_paths: None) -> None:
     """Same model + vision + no drift → no stop/start is issued."""
     process = FakeServerProcess()
@@ -417,7 +429,7 @@ async def test_switch_unknown_model_raises_ValueError(tmp_path: Path, patch_path
 
 async def test_unload_guards_against_double(tmp_path: Path, patch_paths: None) -> None:
     """Two unload calls stop the backend only once and clear the model state."""
-    process = FakeServerProcess()
+    process = _BackendStateFake()
     mgr = _make_manager(tmp_path, process=process)
     await mgr.switch_model("minimal")
     assert process.stop_calls == 1
