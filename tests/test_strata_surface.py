@@ -1668,6 +1668,97 @@ async def test_an_upgrade_does_not_relabel_a_running_engine(tmp_path, monkeypatc
     assert (await strata.status_strata())["version"] == "0.1.81"
 
 
+async def test_a_failed_readiness_probe_does_not_swap_in_a_newer_build(
+    tmp_path, monkeypatch
+):
+    """Ownership, not readiness, decides which identity is reported.
+
+    A probe failure is not a restart: the process this caretaker launched may
+    still be loading or briefly unreachable. Falling back to the installed set
+    there would report the package an upgrade just staged for the old process.
+    """
+    components = tmp_path / "components"
+    _write_component(
+        components,
+        "0.1.76-linux-x86_64-cuda-cuda13",
+        version="0.1.76",
+        build_id="release-0.1.76-cuda13-13.0",
+    )
+    monkeypatch.setenv("STRATA_COMPONENTS_DIR", str(components))
+    entry = {
+        **_CATALOG["qwen4-35b-a3b"],
+        "strata": {
+            **_CATALOG["qwen4-35b-a3b"]["strata"],
+            "exe": "component:strata-q4-lite/strata",
+        },
+    }
+    fake_engine = _FakeEngine(health=(False, True))
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
+    monkeypatch.setattr(
+        strata, "_manager_getter", lambda: _FakeManager(models={"qwen4-35b-a3b": entry})
+    )
+    await strata.ensure_strata()
+    _write_component(components, "0.1.81-linux-x86_64-cuda-cuda13")
+
+    fake_engine.set_health(False)  # a temporary probe failure, not a restart
+    status = await strata.status_strata()
+
+    assert status["up"] is False
+    assert status["version"] == "0.1.76"
+    assert status["build_id"] == "release-0.1.76-cuda13-13.0"
+
+
+async def test_an_upgrade_during_the_start_is_not_frozen_onto_it(tmp_path, monkeypatch):
+    """The identity is read before the spawn, not after the (slow) readiness wait.
+
+    A cold start takes a minute here. If the capture ran after readiness, the
+    package an upgrade installed *during that wait* would be frozen onto the
+    process that is already starting from the old one.
+    """
+    components = tmp_path / "components"
+    _write_component(
+        components,
+        "0.1.76-linux-x86_64-cuda-cuda13",
+        version="0.1.76",
+        build_id="release-0.1.76-cuda13-13.0",
+    )
+    monkeypatch.setenv("STRATA_COMPONENTS_DIR", str(components))
+    entry = {
+        **_CATALOG["qwen4-35b-a3b"],
+        "strata": {
+            **_CATALOG["qwen4-35b-a3b"]["strata"],
+            "exe": "component:strata-q4-lite/strata",
+        },
+    }
+    gate = asyncio.Event()
+    fake_engine = _FakeEngine(health=(False, True), health_gate=gate, health_gate_from=2)
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
+    monkeypatch.setattr(
+        strata, "_manager_getter", lambda: _FakeManager(models={"qwen4-35b-a3b": entry})
+    )
+
+    ensure = asyncio.create_task(strata.ensure_strata())
+    try:
+        # Wait until the start is parked on its readiness probe; a start that
+        # fails or finishes early must fail this test, not hang it.
+        for _ in range(5000):
+            if fake_engine.health_calls >= 2 or ensure.done():
+                break
+            await asyncio.sleep(0)
+        assert fake_engine.health_calls >= 2, "the start never reached its readiness probe"
+        _write_component(components, "0.1.81-linux-x86_64-cuda-cuda13")
+        gate.set()
+        await ensure
+    finally:
+        if not ensure.done():
+            ensure.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await ensure
+
+    assert strata._launch_build["version"] == "0.1.76"
+    assert (await strata.status_strata())["version"] == "0.1.76"
+
+
 def test_the_route_reports_the_build_and_keeps_its_status_contract(
     api, tmp_path, monkeypatch
 ):

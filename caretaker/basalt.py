@@ -501,17 +501,16 @@ async def _engine_version() -> str | None:
     return _parse_version(stdout)
 
 
-async def _capture_launch_version() -> None:
-    """Freeze the build of the binary that is running now, for its lifetime.
+async def _launch_identity() -> str | None:
+    """The build of the binary this start is about to run (caretaker#80).
 
-    Called once a start is ready (caretaker#80). Resolving the version on every
-    status read would run the *new* binary after an upgrade had replaced it, while
-    the engine that serves is still the old one — the report would then describe
-    the folder instead of the process.
+    Asked before the spawn, not after startup: the readiness wait can take minutes
+    (measured ~30 s), and an upgrade that replaces the binary in that window must
+    not be frozen onto the process that is already starting. Asking again on every
+    status read would have the same defect one step later — it would run the
+    replacement under a still-serving engine. A probe failure is frozen as unknown.
     """
-    global _launch_version, _launch_version_known
-    _launch_version = await _engine_version()
-    _launch_version_known = True
+    return await _engine_version()
 
 
 def _forget_launch_version() -> None:
@@ -524,16 +523,20 @@ def _forget_launch_version() -> None:
 async def _reported_version(*, up: bool) -> str | None:
     """The build to report: the running engine's, or the next start's while it is down.
 
-    A running engine keeps the build it was launched with (``_launch_version``):
-    replacing the binary during an upgrade must not relabel the process that still
-    serves. A down engine asks the configured binary — that is what the next start
-    would run. A running engine this caretaker did not start has no launch record,
-    so its build is unknown rather than guessed (the same rule the strata surface
-    applies to an adopted engine's model).
+    **Ownership, not readiness, decides.** While this caretaker owns the tree it
+    keeps the build it was launched with (``_launch_version``), even when the
+    readiness probe returns nothing: an unreachable or still-loading engine is not
+    a restart, and asking the configured binary there would report the replacement
+    the upgrade just put in place. A tree this caretaker does not own has no launch
+    record, so while something serves its build is unknown rather than guessed (the
+    same rule the strata surface applies to an adopted engine's model). Once
+    nothing serves, the configured binary's build is what the next start would run.
     """
-    if not up:
-        return await _engine_version()
-    return _launch_version if (_owns_engine and _launch_version_known) else None
+    if _owns_engine and _launch_version_known:
+        return _launch_version
+    if up:
+        return None
+    return await _engine_version()
 
 
 # ── the tree ─────────────────────────────────────────────────────────
@@ -1000,7 +1003,7 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
     the failure mode that leaves one orphaned group holding the VRAM.
     """
     global _owns_engine, _served_model, _last_use, _ready, _process, _capture_task
-    global _pgid, _anchor_seen
+    global _pgid, _anchor_seen, _launch_version, _launch_version_known
     await _release_strata_before_start()
     async with _lock:
         # Reconcile *before* the readiness branch: a dead tree whose group is gone must
@@ -1054,6 +1057,11 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
         await _refuse_if_strata_warm()
         await _unload_llama()
 
+        # Which build this start runs is decided now, before the spawn: the readiness
+        # wait below can take minutes, and an upgrade landing in it must not be frozen
+        # onto the process that is already starting.
+        launch_version = await _launch_identity()
+
         _tail.clear()
         logger.info("basalt: starting %s", " ".join(_argv()))
         try:
@@ -1073,6 +1081,8 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
 
         _process = proc
         _owns_engine = True
+        _launch_version = launch_version
+        _launch_version_known = True
         _ready = False
         # start_new_session makes the launcher the process-group leader, so its pid *is*
         # the group id we signal later — including after the launcher itself has exited.
@@ -1097,9 +1107,6 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
             _last_use = time.monotonic()
             _served_model = model
             _ready = True
-            # Frozen after the state above, so a cancellation during the probe
-            # leaves an owned, idle-timed engine the watcher can still release.
-            await _capture_launch_version()
             logger.info("basalt: ready on %s", base_url())
             return {"ok": True, **_snapshot(up=True)}
 

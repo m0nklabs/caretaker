@@ -929,35 +929,41 @@ def _engine_build(profile: str | None, model: str | None) -> dict:
     return report
 
 
-def _capture_launch_build(target: _StartTarget) -> None:
-    """Freeze the build this start launched, for the engine's lifetime (caretaker#80).
+def _launch_identity(target: _StartTarget) -> dict:
+    """The build this start is about to run, resolved before the spawn (caretaker#80).
 
-    Reading the installed packages on every status call would follow an upgrade
-    that staged a newer package under a still-running engine, relabelling a
-    process that keeps serving the old build. An unresolvable launch is frozen as
-    unknown too: asking later would answer for a different set of packages.
+    Asked *before* ``start()`` and not after readiness: a cold start waits in the
+    dozens of seconds (measured ~64 s on this host), and an upgrade that stages a
+    newer package in that window must not be frozen onto the process that is
+    already starting. Reading the installed packages on every status call would
+    have the same defect one step later — it would follow the upgrade under a
+    still-running engine. An unresolvable launch is frozen as unknown too: asking
+    again later would answer for a different set of packages.
     """
-    global _launch_build
-    _launch_build = _engine_build(str(target.profile), target.model)
+    return _engine_build(str(target.profile), target.model)
 
 
 def _reported_engine_build(snapshot: dict) -> dict:
     """The build to report: the running engine's, or the next start's while it is down.
 
-    A running engine keeps the build it was launched with (:data:`_launch_build`):
-    an upgrade installs the new package before the engine restarts, so
-    re-resolving here would describe the folder instead of the process. A down
-    engine reports what its next start would use, which is what a caller about to
-    ensure needs. A running engine this caretaker did not start has no launch
-    record (the same reason its model is ``None`` — see :func:`_running_target`),
-    so its build is unknown: the installed newest is the next start's build, not
-    this process's.
+    **Ownership, not readiness, decides.** While this caretaker holds the child
+    handle the engine keeps the build it was launched with (:data:`_launch_build`),
+    even if a readiness probe currently fails: a probe failure is not a restart,
+    and the process may still be loading or briefly unreachable. Re-resolving
+    there would report the newer package for the old process — the defect this
+    whole distinction exists to prevent.
+
+    An engine this caretaker does not own has no launch record (the same reason
+    its model is ``None`` — see :func:`_running_target`): while it serves, its
+    build is unknown, because the installed newest is what the *next* start would
+    run, not what this process runs. Once nothing serves, the next start's build
+    is the useful fact for a caller about to ensure.
     """
-    if not snapshot.get("up"):
-        return _engine_build(snapshot.get("profile"), snapshot.get("model"))
     if _owns_engine and _launch_build is not None:
         return dict(_launch_build)
-    return {"component": None, "version": None, "build_id": None}
+    if snapshot.get("up"):
+        return {"component": None, "version": None, "build_id": None}
+    return _engine_build(snapshot.get("profile"), snapshot.get("model"))
 
 
 def _profile_report(*, up: bool) -> dict:
@@ -1258,7 +1264,7 @@ async def ensure_strata(model: str | None = None) -> dict:
 
 
 async def _ensure_locked(model: str | None = None) -> dict:
-    global _owns_engine
+    global _launch_build, _owns_engine
     # Resolve before every short-cut: a request the surface cannot honour must get
     # the same typed answer on a warm engine as on a cold one. The old order
     # returned from the readiness probe first, turning `@strata`, a foreign engine
@@ -1310,6 +1316,11 @@ async def _ensure_locked(model: str | None = None) -> dict:
     # ordering lock.
     await _release_basalt()
 
+    # Which build this start runs is decided now, before the spawn: the readiness
+    # wait below can take a minute, and an upgrade landing in it must not be
+    # frozen onto the process that is already starting.
+    launch_build = _launch_identity(target)
+
     try:
         await proc.start()
     except StrataConfigError as exc:
@@ -1331,6 +1342,7 @@ async def _ensure_locked(model: str | None = None) -> dict:
     # The spawn landed, so this caretaker now holds a handle: the engine is ours
     # to stop, and the shutdown hook has to know that before it discards anything.
     _owns_engine = True
+    _launch_build = launch_build
 
     try:
         ready = await _wait_until_ready(proc, wake_timeout)
@@ -1353,9 +1365,6 @@ async def _ensure_locked(model: str | None = None) -> dict:
             )
         raise StrataLifecycleError(message, code=CODE_WAKE_TIMEOUT)
 
-    # Freeze which installed build this start actually launched before the engine
-    # is reported as ours: an upgrade that lands while it serves must not relabel it.
-    _capture_launch_build(target)
     _mark_used()
     return {**_snapshot(up=True), "ok": True, "already_running": False}
 

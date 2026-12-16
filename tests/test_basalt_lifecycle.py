@@ -1535,6 +1535,62 @@ async def test_a_release_drops_the_frozen_build(monkeypatch):
     assert (await basalt_mod.status_basalt())["version"] == "v0.7.3"
 
 
+async def test_a_readiness_hiccup_reports_the_launched_build(monkeypatch):
+    """Ownership, not readiness, decides: an unreachable engine is not a restart.
+
+    The configured binary may already have been replaced by an upgrade, so asking
+    it here would report the replacement for a process that still serves the old
+    build.
+    """
+
+    async def launch_probe(binary, timeout):
+        return "v0.7.2\n"
+
+    monkeypatch.setattr(basalt_mod, "_version_probe", launch_probe)
+    order: list[str] = []
+    _patch_a_start(monkeypatch, order)
+    _strata(monkeypatch, order)
+    await basalt_mod.ensure_basalt("qwen4-35b-a3b")
+
+    async def down_payload():
+        return None
+
+    async def replacement_probe(binary, timeout):
+        return "v0.7.3\n"
+
+    monkeypatch.setattr(basalt_mod, "_models_payload", down_payload)
+    monkeypatch.setattr(basalt_mod, "_version_probe", replacement_probe)
+
+    snapshot = await basalt_mod.status_basalt()
+
+    assert snapshot["up"] is False
+    assert snapshot["version"] == "v0.7.2"
+
+
+async def test_an_upgrade_during_the_start_is_not_frozen_onto_it(monkeypatch):
+    """The build is read before the spawn, not after the (slow) readiness wait."""
+    answers = {"value": "v0.7.2\n"}
+
+    async def probe(binary, timeout):
+        return answers["value"]
+
+    monkeypatch.setattr(basalt_mod, "_version_probe", probe)
+    order: list[str] = []
+    _patch_a_start(monkeypatch, order)
+    _strata(monkeypatch, order)
+
+    async def spawn(*args, **kwargs):
+        # The upgrade lands while the engine is starting.
+        answers["value"] = "v0.7.3\n"
+        return _FakeProcess()
+
+    monkeypatch.setattr(basalt_mod.asyncio, "create_subprocess_exec", spawn)
+
+    await basalt_mod.ensure_basalt("qwen4-35b-a3b")
+
+    assert basalt_mod._launch_version == "v0.7.2"
+
+
 async def test_cancelling_the_version_probe_kills_and_reaps_the_child(monkeypatch):
     """A caller that goes away must not leave the probe process running."""
     killed: list[int] = []
