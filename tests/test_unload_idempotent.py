@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -22,8 +23,9 @@ from fastapi.testclient import TestClient
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from caretaker.manager_llamacpp import SystemdServerProcess
+from caretaker.manager_llamacpp import DirectServerProcess, SystemdServerProcess
 from caretaker.server import app, init
+from caretaker.windows_process import WindowsDirectServerProcess
 
 from test_phase_a import FakeServerProcess, _FakeProc, _make_manager
 
@@ -52,9 +54,42 @@ def injection_reset(monkeypatch: pytest.MonkeyPatch, isolated_api_lifespan):
 class _StopRaisingFake(FakeServerProcess):
     """Running fake whose ``stop()`` raises a scripted error."""
 
-    def __init__(self, error: BaseException) -> None:
-        super().__init__(health_ok=True)
+    def __init__(
+        self,
+        error: BaseException,
+        *,
+        health_ok: bool = True,
+        running: bool | None = True,
+    ) -> None:
+        super().__init__(health_ok=health_ok, running=running)
         self._stop_error = error
+
+    async def stop(self) -> None:
+        self.events.append("stop")
+        self.stop_calls += 1
+        raise self._stop_error
+
+
+class _LivenessFake(FakeServerProcess):
+    """Fake with a scripted process-liveness answer and an unhealthy probe."""
+
+    def __init__(self, liveness: bool | None) -> None:
+        super().__init__(health_ok=False)
+        self._liveness = liveness
+
+    async def is_running(self) -> bool | None:
+        return self._liveness
+
+
+class _UnhealthyStopFailingFake(FakeServerProcess):
+    """A live, hung backend (``/health`` fails) whose ``stop()`` also fails."""
+
+    def __init__(self, error: BaseException) -> None:
+        super().__init__(health_ok=False)
+        self._stop_error = error
+
+    async def is_running(self) -> bool:
+        return True
 
     async def stop(self) -> None:
         self.events.append("stop")
@@ -68,7 +103,7 @@ class _StopRaisingFake(FakeServerProcess):
 def test_fresh_daemon_status_does_not_contradict_unloaded_and_backend_alive(
     tmp_path: Path, isolated_paths: None
 ) -> None:
-    mgr = _make_manager(tmp_path, process=FakeServerProcess(health_ok=False))
+    mgr = _make_manager(tmp_path, process=FakeServerProcess(health_ok=False, running=False))
 
     health = mgr.health()
 
@@ -81,7 +116,7 @@ def test_fresh_daemon_status_does_not_contradict_unloaded_and_backend_alive(
 def test_api_status_fresh_daemon_is_consistent(
     tmp_path: Path, isolated_paths: None, injection_reset
 ) -> None:
-    mgr = _make_manager(tmp_path, process=FakeServerProcess(health_ok=False))
+    mgr = _make_manager(tmp_path, process=FakeServerProcess(health_ok=False, running=False))
     init(mgr)
     client = TestClient(app)
 
@@ -97,7 +132,7 @@ def test_api_unload_with_nothing_loaded_returns_200_twice(
     tmp_path: Path, isolated_paths: None, injection_reset
 ) -> None:
     """Nothing ever loaded: both calls are no-op 200, no stop is attempted."""
-    proc = FakeServerProcess(health_ok=False)
+    proc = FakeServerProcess(health_ok=False, running=False)
     mgr = _make_manager(tmp_path, process=proc)
     init(mgr)
     client = TestClient(app)
@@ -121,7 +156,7 @@ async def test_unload_converges_bookkeeping_when_backend_is_not_running(
     tmp_path: Path, isolated_paths: None
 ) -> None:
     """The guard checks the real probe even when ``is_unloaded`` is False."""
-    proc = FakeServerProcess(health_ok=False)
+    proc = FakeServerProcess(health_ok=False, running=False)
     mgr = _make_manager(
         tmp_path,
         process=proc,
@@ -154,7 +189,7 @@ async def test_unload_converges_bookkeeping_when_backend_is_not_running(
 def test_api_unload_with_running_backend_still_stops_it(
     tmp_path: Path, isolated_paths: None, injection_reset
 ) -> None:
-    proc = FakeServerProcess()
+    proc = FakeServerProcess(running=True)
     mgr = _make_manager(tmp_path, process=proc)
     init(mgr)
     client = TestClient(app)
@@ -175,6 +210,61 @@ def test_api_unload_with_running_backend_still_stops_it(
     health = mgr.health()
     assert health["is_unloaded"] is True
     assert health["backend_alive"] is False
+
+
+# ── live but unhealthy: health is not process liveness ──────────────────
+
+
+@pytest.mark.parametrize("running", [True, None])
+async def test_unload_attempts_stop_when_health_fails_and_absence_is_not_confirmed(
+    tmp_path: Path, isolated_paths: None, running: bool | None
+) -> None:
+    """A hung/unhealthy backend may still run and hold VRAM: stop it anyway.
+
+    ``running=True`` is a live backend whose /health probe fails (hung);
+    ``running=None`` is an unknown liveness answer. Neither is proof of
+    absence, so the no-op path must not be taken.
+    """
+    proc = _LivenessFake(liveness=running)
+    mgr = _make_manager(tmp_path, process=proc)
+    mgr.current_model = "minimal"
+    mgr.is_unloaded = False
+    mgr._loaded_at = 1.0
+
+    await mgr.unload()
+
+    assert proc.stop_calls == 1
+    assert mgr.is_unloaded is True
+    assert mgr.current_model is None
+    assert mgr._loaded_at is None
+    health = mgr.health()
+    assert health["is_unloaded"] is True
+    assert health["backend_alive"] is False
+
+
+def test_api_unload_live_but_unhealthy_stop_failure_stays_500(
+    tmp_path: Path, isolated_paths: None, injection_reset
+) -> None:
+    """A hung running backend that cannot be stopped is still a real failure."""
+    error = RuntimeError("systemctl stop llama-server failed (rc=1): stop timed out")
+    proc = _UnhealthyStopFailingFake(error)
+    mgr = _make_manager(tmp_path, process=proc)
+    mgr.current_model = "minimal"
+    mgr.is_unloaded = False
+    mgr._loaded_at = 1.0
+    init(mgr)
+    client = TestClient(app)
+
+    resp = client.post("/unload", headers=AUTH)
+
+    assert resp.status_code == 500, resp.text
+    body = resp.json()
+    assert body["error"] == "unload_failed"
+    assert str(error) in body["message"]
+    assert proc.stop_calls == 1
+    assert mgr.current_model == "minimal"
+    assert mgr.is_unloaded is False
+    assert mgr._loaded_at == 1.0
 
 
 # ── not-loaded stop is success; other failures stay 500 ─────────────────
@@ -274,3 +364,57 @@ async def test_systemd_stop_rc5_other_message_still_raises(
 
     with pytest.raises(RuntimeError, match="systemctl stop llama-server failed"):
         await proc.stop()
+
+
+@pytest.mark.parametrize(
+    ("stdout", "expected"),
+    [
+        (b"active\n", True),
+        (b"activating\n", True),
+        (b"reloading\n", True),
+        (b"deactivating\n", True),
+        (b"inactive\n", False),
+        (b"failed\n", None),
+        (b"unknown\n", None),
+        (b"", None),
+    ],
+)
+async def test_systemd_is_running_maps_is_active_state(
+    monkeypatch: pytest.MonkeyPatch, stdout: bytes, expected: bool | None
+) -> None:
+    calls = []
+
+    async def fake_exec(*args, **kwargs):
+        calls.append(args)
+        return _FakeProc(0, stdout=stdout)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    proc = SystemdServerProcess(service="llama-server")
+
+    assert await proc.is_running() is expected
+    assert calls == [("systemctl", "is-active", "llama-server")]
+
+
+async def test_systemd_is_running_probe_failure_is_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def fake_exec(*args, **kwargs):
+        raise OSError("systemctl unavailable")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    proc = SystemdServerProcess(service="llama-server")
+
+    assert await proc.is_running() is None
+
+
+@pytest.mark.parametrize("process_cls", [DirectServerProcess, WindowsDirectServerProcess])
+async def test_direct_process_liveness_follows_its_child_handle(process_cls) -> None:
+    proc = process_cls()
+    assert await proc.is_running() is None  # no child handle: not provably absent
+
+    child = SimpleNamespace(returncode=None)
+    proc._proc = child
+    assert await proc.is_running() is True
+
+    child.returncode = 0
+    assert await proc.is_running() is False

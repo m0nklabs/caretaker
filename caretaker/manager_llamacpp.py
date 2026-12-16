@@ -480,6 +480,18 @@ class ServerProcess(ABC):
         except Exception:  # noqa: BLE001
             return False
 
+    async def is_running(self) -> bool | None:
+        """Return whether the backend's process/service is actually running.
+
+        ``True`` on positive evidence, ``False`` only when the process or
+        service is provably absent, and ``None`` when liveness cannot be
+        determined. HTTP ``/health`` is NOT process liveness: a hung or
+        still-loading backend fails that probe while its process still holds
+        GPU memory, so callers must treat ``None`` as "may be running" and
+        attempt a stop rather than assume nothing is there.
+        """
+        return None
+
     async def restart_count(self) -> int:
         """Return the service's restart counter (systemd NRestarts)."""
         return 0
@@ -509,6 +521,8 @@ class ServerProcess(ABC):
 
 _SYSTEMCTL_UNIT_NOT_LOADED = re.compile(r"\bUnit\b.*\bnot loaded\b", re.IGNORECASE)
 _SYSTEMCTL_FAILURE_RC = re.compile(r"\brc=(-?\d+)\b")
+_SYSTEMD_RUNNING_STATES = frozenset({"active", "activating", "reloading", "deactivating"})
+_SYSTEMD_ABSENT_STATES = frozenset({"inactive"})
 
 
 def _is_unit_not_loaded_message(detail: str) -> bool:
@@ -580,6 +594,31 @@ class SystemdServerProcess(ServerProcess):
 
     async def stop(self) -> None:
         await self._run_systemctl("stop")
+
+    async def is_running(self) -> bool | None:
+        """Ask systemd whether the unit has a live process (``is-active``).
+
+        ``active``/``activating``/``reloading``/``deactivating`` mean a process
+        may still be alive; ``inactive`` (including a not-found or masked unit,
+        which reports ``inactive``) proves there is none. Anything else —
+        including ``failed`` and a probe failure — is unknown and
+        conservatively treated as "may be running" by the caller.
+        """
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "systemctl", "is-active", self.service,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, _ = await proc.communicate()
+        except Exception:  # noqa: BLE001 - introspection is best-effort
+            return None
+        state = stdout.decode(errors="replace").strip()
+        if state in _SYSTEMD_RUNNING_STATES:
+            return True
+        if state in _SYSTEMD_ABSENT_STATES:
+            return False
+        return None
 
     async def restart_count(self) -> int:
         """Read ``NRestarts`` from systemd for the llama-server unit."""
@@ -792,6 +831,13 @@ class DirectServerProcess(ServerProcess):
                 except TimeoutError:
                     pass
         self._proc = None
+
+    async def is_running(self) -> bool | None:
+        """A direct child is live while its handle exists and has not exited."""
+        proc = self._proc
+        if proc is None:
+            return None  # no handle: nothing this process owns is provable either way
+        return proc.returncode is None
 
 
 def _default_server_process() -> ServerProcess:
@@ -2935,14 +2981,38 @@ class Caretaker:
         if self.vram is not None and previous_model is not None:
             await self.vram.release(previous_model)
 
+    async def _process_running(self) -> bool | None:
+        """Ask the ServerProcess seam whether a process/service is still there.
+
+        A duck-typed test double may omit ``is_running``; treat that and any
+        probe failure as unknown (``None``), which the caller conservatively
+        handles by attempting the stop instead of skipping it.
+        """
+        probe = getattr(self.server_process, "is_running", None)
+        if probe is None:
+            return None
+        try:
+            verdict = await probe()
+        except Exception:  # unreadable probe is unknown, not proof of absence
+            logger.debug("ServerProcess liveness probe failed", exc_info=True)
+            return None
+        return verdict if isinstance(verdict, bool) else None
+
     async def _unload_locked(self) -> None:
         """Execute unload with the lifecycle lock already held."""
         previous_model = self.current_model
-        # Decide from the backend's real state, not only from the bookkeeping
-        # flag: a fresh start, a restart that lost the active model, or a
-        # backend that died since the last status read has nothing to stop.
-        # `health_ok` is the same probe the /ensure no-op gate and watchdog use.
+        # Health is not process liveness: a hung or still-loading backend can
+        # fail /health while its process still holds GPU memory. Only a
+        # healthy answer is positive evidence by itself; on failure ask the
+        # ServerProcess seam whether the process/service is provably absent.
+        # Only confirmed absence takes the no-op path — unknown liveness or a
+        # live-but-unhealthy backend still attempts the stop (and surfaces its
+        # failure instead of silently declaring success).
         if not await self.server_process.health_ok(self.server_url):
+            running = await self._process_running()
+        else:
+            running = True
+        if running is False:
             if self.is_unloaded and previous_model is None and self._loaded_at is None:
                 logger.info("⚡ Already unloaded — nothing to do")
             else:
