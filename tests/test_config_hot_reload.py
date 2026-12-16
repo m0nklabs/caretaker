@@ -1198,3 +1198,33 @@ def test_non_finite_health_polls_at_boot_falls_back_to_default(
     )
     mgr = Caretaker(config_path=str(cfg), server_process=FakeServerProcess())
     assert mgr.health_polls == DEFAULT_HEALTH_POLLS
+
+
+# --------------------------------------------------------------------------- strata surface
+def test_strata_catalog_reads_a_models_edit_without_a_status_call(tmp_path, monkeypatch):
+    """caretaker#81: ``/strata/ensure`` resolves against the file on disk.
+
+    The strata surface generates its launch profile from ``manager.models``, and
+    no call on that path used to touch the models file: an edit stayed invisible
+    until some llama-side call (or ``/status``) happened to reload it, so an
+    adopted ``layer_split`` answered a 200 ensure that ran the OLD value.
+
+    The discriminating step is the second ``_catalog()`` with no ``/status``,
+    ``health()`` or switch in between — that is exactly the gap.
+    """
+    from caretaker import strata as strata_mod
+
+    models = {"qwen4": {"path": "/home/flip/models/qwen4.gguf", "layer_split": "auto"}}
+    mgr = _make_manager(tmp_path, models=models)
+    monkeypatch.setattr(strata_mod, "_manager_getter", lambda: mgr, raising=False)
+
+    assert strata_mod._catalog()["qwen4"]["layer_split"] == "auto"
+
+    cfg = _set_models_file(
+        tmp_path,
+        {"qwen4": {"path": "/home/flip/models/qwen4.gguf", "layer_split": "18"}},
+    )
+    tick = [time.time_ns()]
+    _bump_mtime(cfg, tick)
+
+    assert strata_mod._catalog()["qwen4"]["layer_split"] == "18"

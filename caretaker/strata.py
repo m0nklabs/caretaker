@@ -328,8 +328,20 @@ def _manager():
 
 
 def _catalog() -> Mapping[str, Any]:
-    """Return the manager's ``models`` catalog, or an empty mapping."""
-    models = getattr(_manager(), "models", None)
+    """Return the manager's ``models`` catalog, or an empty mapping.
+
+    Reloads a models file that changed on disk first (caretaker#81): this surface
+    generates its launch profile from ``manager.models``, and nothing else on the
+    strata path reads the file, so an edit would otherwise stay invisible until a
+    llama-side call or ``/status`` reloaded it — a 200 ensure that ran the old
+    arguments. ``defer_if_locked`` keeps a mid-switch llama start on the snapshot
+    it began with; the next request after that switch sees the fresh file.
+    """
+    manager = _manager()
+    refresh = getattr(manager, "refresh_models_config", None)
+    if callable(refresh):
+        refresh(defer_if_locked=True)
+    models = getattr(manager, "models", None)
     return models if isinstance(models, Mapping) else {}
 
 
