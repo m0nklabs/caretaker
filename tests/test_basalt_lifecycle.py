@@ -64,6 +64,8 @@ def _fresh_state(monkeypatch):
     basalt_mod._last_use = None
     basalt_mod._watcher_task = None
     basalt_mod._capture_task = None
+    basalt_mod._launch_version = None
+    basalt_mod._launch_version_known = False
     basalt_mod._tail.clear()
     monkeypatch.setattr(basalt_mod, "stop_timeout", lambda: 0.05)
     monkeypatch.setattr(basalt_mod, "kill_timeout", lambda: 0.05)
@@ -1445,6 +1447,127 @@ async def test_a_wedged_version_probe_is_killed_and_reported_as_unknown(monkeypa
 
     assert snapshot["version"] is None
     assert killed == [1], "the timed-out probe must be killed, not abandoned"
+
+
+async def test_a_running_engine_reports_the_build_it_was_launched_with(monkeypatch):
+    """Replacing the binary during an upgrade must not relabel the serving process."""
+    probed: list[str] = []
+
+    async def launch_probe(binary, timeout):
+        probed.append("launch")
+        return "v0.7.2\n"
+
+    monkeypatch.setattr(basalt_mod, "_version_probe", launch_probe)
+    order: list[str] = []
+    _patch_a_start(monkeypatch, order)
+    _strata(monkeypatch, order)
+
+    await basalt_mod.ensure_basalt("qwen4-35b-a3b")
+    assert basalt_mod._launch_version == "v0.7.2"
+
+    async def ready_payload():
+        return _payload("ready")
+
+    async def replacement_probe(binary, timeout):
+        probed.append("status")
+        return "v0.7.3\n"
+
+    monkeypatch.setattr(basalt_mod, "_models_payload", ready_payload)
+    monkeypatch.setattr(basalt_mod, "_version_probe", replacement_probe)
+
+    snapshot = await basalt_mod.status_basalt()
+
+    assert snapshot["up"] is True
+    assert snapshot["version"] == "v0.7.2"
+    assert probed == ["launch"], "a running engine must not be asked again"
+
+
+async def test_an_adopted_running_engine_reports_no_version(monkeypatch):
+    """Its build is as unknowable as its model: the installed newest is not proof."""
+    probed: list[int] = []
+
+    async def ready_payload():
+        return _payload("ready")
+
+    async def probe(binary, timeout):
+        probed.append(1)
+        return "v0.7.3\n"
+
+    monkeypatch.setattr(basalt_mod, "_models_payload", ready_payload)
+    monkeypatch.setattr(basalt_mod, "_version_probe", probe)
+
+    snapshot = await basalt_mod.status_basalt()
+
+    assert snapshot["up"] is True
+    assert snapshot["version"] is None
+    assert probed == [], "an adopted engine has no launch record to ask about"
+
+
+async def test_a_release_drops_the_frozen_build(monkeypatch):
+    """Once the engine is gone, the next start's build is the fact that matters."""
+
+    async def launch_probe(binary, timeout):
+        return "v0.7.2\n"
+
+    monkeypatch.setattr(basalt_mod, "_version_probe", launch_probe)
+    order: list[str] = []
+    _patch_a_start(monkeypatch, order)
+    _strata(monkeypatch, order)
+    await basalt_mod.ensure_basalt("qwen4-35b-a3b")
+    assert basalt_mod._launch_version == "v0.7.2"
+
+    monkeypatch.setattr(basalt_mod, "_signal_group", lambda sig: None)
+    monkeypatch.setattr(basalt_mod, "_group_alive", lambda: False)
+    await basalt_mod.release_basalt()
+
+    assert basalt_mod._launch_version is None
+    assert basalt_mod._launch_version_known is False
+
+    async def down_payload():
+        return None
+
+    async def next_probe(binary, timeout):
+        return "v0.7.3\n"
+
+    monkeypatch.setattr(basalt_mod, "_models_payload", down_payload)
+    monkeypatch.setattr(basalt_mod, "_version_probe", next_probe)
+
+    assert (await basalt_mod.status_basalt())["version"] == "v0.7.3"
+
+
+async def test_cancelling_the_version_probe_kills_and_reaps_the_child(monkeypatch):
+    """A caller that goes away must not leave the probe process running."""
+    killed: list[int] = []
+    reaped: list[int] = []
+
+    class _Wedged:
+        returncode: int | None = None
+
+        async def communicate(self):
+            await asyncio.Event().wait()  # never completes: the caller is cancelled
+
+        def kill(self) -> None:
+            killed.append(1)
+
+        async def wait(self) -> int:
+            reaped.append(1)
+            self.returncode = -signal.SIGKILL
+            return self.returncode
+
+    async def spawn(*args, **kwargs):
+        return _Wedged()
+
+    monkeypatch.setattr(basalt_mod, "_version_probe", _REAL_VERSION_PROBE)
+    monkeypatch.setattr(basalt_mod.asyncio, "create_subprocess_exec", spawn)
+
+    task = asyncio.create_task(basalt_mod._version_probe(Path("/bin/basalt"), 30.0))
+    await asyncio.sleep(0.02)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert killed == [1], "a cancelled probe must be killed, not orphaned"
+    assert reaped == [1], "and reaped, so nothing is left to wait on"
 
 
 @pytest.mark.parametrize(

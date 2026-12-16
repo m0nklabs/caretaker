@@ -225,6 +225,7 @@ def _surface_reset(monkeypatch, tmp_path):
     monkeypatch.setattr(strata, "_process_profile", None, raising=False)
     monkeypatch.setattr(strata, "_resolved_target", None, raising=False)
     monkeypatch.setattr(strata, "_owns_engine", False, raising=False)
+    monkeypatch.setattr(strata, "_launch_build", None, raising=False)
     monkeypatch.setattr(strata, "_lifecycle_lock", asyncio.Lock())
     monkeypatch.setattr(strata, "READY_POLL_SECONDS", 0.001)
     monkeypatch.delenv("CARETAKER_STRATA_IDLE_SECONDS", raising=False)
@@ -1537,15 +1538,21 @@ async def test_a_profile_without_an_exe_borrows_no_other_configs_build(
 ):
     """The file the engine reads is the source; the catalog is only a fallback.
 
-    An existing profile that names no component is not silently resolved from a
-    catalog entry: that version would describe a config the engine did not read,
-    which is exactly the wrong fact for a benchmark row.
+    An *existing* profile that names no component is not silently resolved from a
+    catalog entry, even though the model is known: that version would describe a
+    config the engine did not read, which is exactly the wrong fact for a
+    benchmark row. Only a profile that cannot be read at all falls back.
     """
     components = tmp_path / "components"
     _write_component(components, "0.1.81-linux-x86_64-cuda-cuda13")
     monkeypatch.setenv("STRATA_COMPONENTS_DIR", str(components))
-    monkeypatch.setenv(
-        "CARETAKER_STRATA_PROFILE", str(_write_profile(tmp_path, exe=None))
+    profile = _write_profile(tmp_path, exe=None)
+    # The resolved target makes the model available to the report — the exact
+    # situation in which the catalog fallback used to answer for the profile.
+    monkeypatch.setattr(
+        strata,
+        "_resolved_target",
+        strata._StartTarget(model="qwen4-35b-a3b", profile=profile, source="model"),
     )
     entry = {
         **_CATALOG["qwen4-35b-a3b"],
@@ -1558,7 +1565,11 @@ async def test_a_profile_without_an_exe_borrows_no_other_configs_build(
         strata, "_manager_getter", lambda: _FakeManager(models={"qwen4-35b-a3b": entry})
     )
 
-    assert (await strata.status_strata())["version"] is None
+    status = await strata.status_strata()
+
+    assert status["model"] == "qwen4-35b-a3b"
+    assert status["profile"] == str(profile)
+    assert status["version"] is None
 
 
 async def test_the_catalog_exe_resolves_while_no_profile_exists(tmp_path, monkeypatch):
@@ -1609,6 +1620,52 @@ async def test_an_adopted_engine_reports_no_build(tmp_path, monkeypatch):
     assert status["profile_source"] == "unknown"
     assert status["component"] is None
     assert status["version"] is None
+
+
+async def test_an_upgrade_does_not_relabel_a_running_engine(tmp_path, monkeypatch):
+    """The report describes the process, not the folder an upgrade just filled.
+
+    A model upgrade stages the new package before the engine restarts. Re-resolving
+    on every status read would report 0.1.81 for a process still serving 0.1.76 —
+    the exact confusion caretaker#80 exists to remove.
+    """
+    components = tmp_path / "components"
+    _write_component(
+        components,
+        "0.1.76-linux-x86_64-cuda-cuda13",
+        version="0.1.76",
+        build_id="release-0.1.76-cuda13-13.0",
+    )
+    monkeypatch.setenv("STRATA_COMPONENTS_DIR", str(components))
+    entry = {
+        **_CATALOG["qwen4-35b-a3b"],
+        "strata": {
+            **_CATALOG["qwen4-35b-a3b"]["strata"],
+            "exe": "component:strata-q4-lite/strata",
+        },
+    }
+    fake_engine = _FakeEngine(health=(False, True))
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
+    monkeypatch.setattr(
+        strata, "_manager_getter", lambda: _FakeManager(models={"qwen4-35b-a3b": entry})
+    )
+
+    await strata.ensure_strata()
+    assert strata._launch_build["version"] == "0.1.76"
+
+    # The upgrade lands while the engine keeps serving.
+    _write_component(components, "0.1.81-linux-x86_64-cuda-cuda13")
+
+    status = await strata.status_strata()
+
+    assert status["up"] is True
+    assert status["version"] == "0.1.76"
+    assert status["build_id"] == "release-0.1.76-cuda13-13.0"
+
+    # A restart drops the frozen build; from then on the newest is what runs.
+    await strata.release_strata()
+    assert strata._launch_build is None
+    assert (await strata.status_strata())["version"] == "0.1.81"
 
 
 def test_the_route_reports_the_build_and_keeps_its_status_contract(

@@ -282,6 +282,13 @@ _capture_task: asyncio.Task[None] | None = None
 _tail: deque[str] = deque(maxlen=TAIL_LINES)
 _lock = asyncio.Lock()
 _manager_getter: Callable[[], Any] | None = None
+#: The build of the binary this caretaker spawned, frozen at a successful start
+#: (caretaker#80): an upgrade replaces the binary before the engine restarts, so
+#: asking it again on every status read would relabel a process that still serves
+#: the old build. ``_launch_version_known`` distinguishes "the probe ran and had
+#: no answer" from "nothing was captured".
+_launch_version: str | None = None
+_launch_version_known = False
 
 
 def init(manager_getter: Callable[[], Any]) -> None:
@@ -429,7 +436,9 @@ async def _version_probe(binary: Path, timeout: float) -> str | None:
     Deliberately low-level: this is the seam a test replaces (the suite's autouse
     I/O guard forbids a real subprocess) and the one place a non-zero exit, a
     missing binary or a process that outlives ``timeout`` becomes "no answer".
-    The caller adds the parsing and the fail-open contract.
+    The caller adds the parsing and the fail-open contract. A cancellation is
+    not a failure: the probe is killed and reaped first, then the cancellation
+    continues to unwind, so a caller that went away cannot leave the child behind.
     """
     proc = await asyncio.create_subprocess_exec(
         str(binary),
@@ -442,18 +451,37 @@ async def _version_probe(binary: Path, timeout: float) -> str | None:
     except TimeoutError:
         # The budget is the whole point: kill the probe instead of letting a
         # wedged ``--version`` (a damaged binary, a hung loader) hold the route.
-        with contextlib.suppress(ProcessLookupError):
-            proc.kill()
-        with contextlib.suppress(Exception):
-            await proc.wait()
+        await _stop_version_probe(proc, timeout)
         logger.warning(
             "basalt: %s --version exceeded %.1fs; reporting no version", binary, timeout
         )
         return None
+    except BaseException:
+        # Cancellation (or any other BaseException) must not leave a child behind:
+        # a wedged ``--version`` would otherwise outlive the request, and its
+        # process group nothing is waiting on. Kill and reap, then keep unwinding.
+        await _stop_version_probe(proc, timeout)
+        raise
     if proc.returncode:
         logger.debug("basalt: %s --version exited %s", binary, proc.returncode)
         return None
     return stdout.decode("utf-8", "replace") if stdout else ""
+
+
+async def _stop_version_probe(proc: Any, timeout: float) -> None:
+    """Kill and reap a probe the caller will not keep waiting for.
+
+    Bounded by the probe's own budget: after ``SIGKILL`` the wait returns in
+    microseconds, so the ceiling only matters if the kernel never reaps. A failure
+    to reap is logged at debug and never raised — the status route must not turn
+    an unreadable build into an error.
+    """
+    with contextlib.suppress(ProcessLookupError):
+        proc.kill()
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=timeout)
+    except (TimeoutError, ProcessLookupError):
+        logger.debug("basalt: the version probe could not be reaped")
 
 
 async def _engine_version() -> str | None:
@@ -471,6 +499,41 @@ async def _engine_version() -> str | None:
         logger.debug("basalt: version probe failed: %r", exc)
         return None
     return _parse_version(stdout)
+
+
+async def _capture_launch_version() -> None:
+    """Freeze the build of the binary that is running now, for its lifetime.
+
+    Called once a start is ready (caretaker#80). Resolving the version on every
+    status read would run the *new* binary after an upgrade had replaced it, while
+    the engine that serves is still the old one — the report would then describe
+    the folder instead of the process.
+    """
+    global _launch_version, _launch_version_known
+    _launch_version = await _engine_version()
+    _launch_version_known = True
+
+
+def _forget_launch_version() -> None:
+    """Drop the frozen build: the engine it described is gone."""
+    global _launch_version, _launch_version_known
+    _launch_version = None
+    _launch_version_known = False
+
+
+async def _reported_version(*, up: bool) -> str | None:
+    """The build to report: the running engine's, or the next start's while it is down.
+
+    A running engine keeps the build it was launched with (``_launch_version``):
+    replacing the binary during an upgrade must not relabel the process that still
+    serves. A down engine asks the configured binary — that is what the next start
+    would run. A running engine this caretaker did not start has no launch record,
+    so its build is unknown rather than guessed (the same rule the strata surface
+    applies to an adopted engine's model).
+    """
+    if not up:
+        return await _engine_version()
+    return _launch_version if (_owns_engine and _launch_version_known) else None
 
 
 # ── the tree ─────────────────────────────────────────────────────────
@@ -709,6 +772,7 @@ async def _stop_tree(reason: str) -> bool:
     global _process, _capture_task, _ready, _pgid, _anchor_seen, _owns_engine
     if _process is None and _pgid is None:
         _ready = False
+        _forget_launch_version()
         return True
     logger.info("basalt: stopping the engine (%s)", reason)
     _signal_group(signal.SIGTERM)
@@ -739,6 +803,7 @@ async def _stop_tree(reason: str) -> bool:
     _anchor_seen = False
     _ready = False
     _owns_engine = False
+    _forget_launch_version()
     # Drop the dead tree's output as well: it is diagnostics for a human, and a KV line
     # left behind would read as evidence that whatever answers on the port next is ready.
     _tail.clear()
@@ -879,17 +944,20 @@ async def status_basalt() -> dict[str, Any]:
     Reporting the cached ``_ready`` would keep saying "ready" after the engine crashed
     or began reporting a failure — which is exactly when an operator reads this route.
 
-    ``version`` comes from ``basalt --version`` (caretaker#80) so a benchmark row
-    can copy ``{engine, version}`` at generation time and stay interpretable
-    across an upgrade. It is ``None`` when the binary cannot be read, and the two
-    probes run together so the route waits for the slower one, not their sum.
+    ``version`` names the build behind the engine (caretaker#80) so a benchmark
+    row can copy ``{engine, version}`` at generation time and stay interpretable
+    across an upgrade: a running engine reports what it was launched with, a down
+    engine what its next start would run, and an adopted one nothing (its build
+    is as unknowable as its model, see :func:`_reported_version`). Only the down
+    case spawns ``basalt --version``, so a healthy status read starts nothing.
     """
     # Reconcile before reporting: a crashed tree keeps its handle and its latched anchor,
     # and both would vouch for whatever answers on the port next.
     _reconcile_exited_tree()
-    payload, version = await asyncio.gather(_models_payload(), _engine_version())
-    snapshot = _snapshot(up=payload is not None, ready=_is_serving(payload))
-    snapshot["version"] = version
+    payload = await _models_payload()
+    up = payload is not None
+    snapshot = _snapshot(up=up, ready=_is_serving(payload))
+    snapshot["version"] = await _reported_version(up=up)
     return snapshot
 
 
@@ -915,6 +983,7 @@ def _reconcile_exited_tree() -> None:
     _anchor_seen = False
     _ready = False
     _owns_engine = False
+    _forget_launch_version()
     # The output belongs to the tree that died: stop reading it and drop what it left,
     # or a buffered KV line would vouch for a replacement we did not start.
     global _capture_task
@@ -1028,6 +1097,9 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
             _last_use = time.monotonic()
             _served_model = model
             _ready = True
+            # Frozen after the state above, so a cancellation during the probe
+            # leaves an owned, idle-timed engine the watcher can still release.
+            await _capture_launch_version()
             logger.info("basalt: ready on %s", base_url())
             return {"ok": True, **_snapshot(up=True)}
 

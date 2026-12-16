@@ -244,6 +244,12 @@ _manager_getter = None  # set by init(): lazy access to the Caretaker singleton
 # not silently lost at shutdown.
 _owns_engine = False
 
+# The installed engine build the running process was launched with (caretaker#80),
+# frozen at a successful start and dropped with the engine. Separating it from
+# "what is installed now" is the point: an upgrade stages the new package before
+# the engine restarts, and a status read must describe the process, not the folder.
+_launch_build: dict | None = None
+
 # Serializes ensure and release. A release that waits for an in-flight start to
 # finish is honest ("stop it, then report the truth"); a release racing the
 # start would be answered by the adapter with a conflict instead.
@@ -851,13 +857,18 @@ def _string_field(manifest: Mapping[str, Any], key: str) -> str | None:
     return value.strip() if isinstance(value, str) and value.strip() else None
 
 
-def _profile_exe(path: Path) -> Any:
-    """The ``exe`` a generated profile names, or ``None`` when the file cannot be read."""
+def _read_profile(path: Path) -> Mapping[str, Any] | None:
+    """A run profile document, or ``None`` when the file cannot be read.
+
+    The distinction matters to :func:`_engine_build`: "there is no profile yet"
+    is answered from the catalog, while "this profile exists and names no
+    component" is answered with ``None`` — the file is what the engine reads.
+    """
     try:
         document = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return None
-    return document.get("exe") if isinstance(document, Mapping) else None
+    return document if isinstance(document, Mapping) else None
 
 
 def _catalog_exe(model: str) -> Any:
@@ -884,22 +895,25 @@ def _engine_build(profile: str | None, model: str | None) -> dict:
     - ``build_id`` — that package's own build id (``release-0.1.81-cuda13-13.0``).
 
     The reference comes from the profile file the report names when it is
-    readable, and from the catalog entry's ``strata.exe`` when it is not (a cold
-    caretaker has not generated a profile yet). A profile that *does* exist but
-    names a plain path is not resolved against the catalog: that file is what the
-    engine reads, and borrowing another config's ``exe`` would report a build the
-    running engine never used. An adopted engine reports no model either (see
-    :func:`_profile_report`), so it reports no build — its identity is unknown
-    and a version must not imply one.
+    readable, and from the catalog entry's ``strata.exe`` only when that file is
+    *unreadable* (a cold caretaker has not generated a profile yet). A profile
+    that does exist — even one whose ``exe`` is a plain path or absent — is not
+    resolved against the catalog: that file is what the engine reads, and
+    borrowing another config's ``exe`` would report a build this engine never
+    used. An adopted engine reports no model there either (see
+    :func:`_profile_report`); the running build then comes from the launch
+    record, or is unknown (see :func:`_reported_engine_build`).
 
     Unresolvable is reported, never raised: the status route stays 200 on a host
     whose component folder is absent, broken or for another component.
     """
     report: dict = {"component": None, "version": None, "build_id": None}
     try:
-        exe = _profile_exe(Path(profile)) if profile else None
-        if exe is None and model:
-            exe = _catalog_exe(model)
+        document = _read_profile(Path(profile)) if profile else None
+        if document is not None:
+            exe = document.get("exe")
+        else:
+            exe = _catalog_exe(model) if model else None
         component = _component_reference(exe)
         if not component:
             return report
@@ -913,6 +927,37 @@ def _engine_build(profile: str | None, model: str | None) -> dict:
     except Exception as exc:  # noqa: BLE001 — a status field never fails the route
         logger.debug("strata: installed engine build is unresolvable: %r", exc)
     return report
+
+
+def _capture_launch_build(target: _StartTarget) -> None:
+    """Freeze the build this start launched, for the engine's lifetime (caretaker#80).
+
+    Reading the installed packages on every status call would follow an upgrade
+    that staged a newer package under a still-running engine, relabelling a
+    process that keeps serving the old build. An unresolvable launch is frozen as
+    unknown too: asking later would answer for a different set of packages.
+    """
+    global _launch_build
+    _launch_build = _engine_build(str(target.profile), target.model)
+
+
+def _reported_engine_build(snapshot: dict) -> dict:
+    """The build to report: the running engine's, or the next start's while it is down.
+
+    A running engine keeps the build it was launched with (:data:`_launch_build`):
+    an upgrade installs the new package before the engine restarts, so
+    re-resolving here would describe the folder instead of the process. A down
+    engine reports what its next start would use, which is what a caller about to
+    ensure needs. A running engine this caretaker did not start has no launch
+    record (the same reason its model is ``None`` — see :func:`_running_target`),
+    so its build is unknown: the installed newest is the next start's build, not
+    this process's.
+    """
+    if not snapshot.get("up"):
+        return _engine_build(snapshot.get("profile"), snapshot.get("model"))
+    if _owns_engine and _launch_build is not None:
+        return dict(_launch_build)
+    return {"component": None, "version": None, "build_id": None}
 
 
 def _profile_report(*, up: bool) -> dict:
@@ -1129,13 +1174,14 @@ async def _abandon_start(proc) -> BaseException | None:
     attempts the stop unconditionally. A failing stop is reported to the caller
     instead of being swallowed: "we tried" is not "it is gone".
     """
-    global _owns_engine
+    global _launch_build, _owns_engine
     try:
         await proc.stop()
     except Exception as exc:  # noqa: BLE001 — reported to the caller, not hidden
         logger.error("strata: stopping the unready engine failed: %r", exc)
         return exc
     _owns_engine = False  # the group is gone, so there is no handle left to lose
+    _launch_build = None
     return None
 
 
@@ -1307,6 +1353,9 @@ async def _ensure_locked(model: str | None = None) -> dict:
             )
         raise StrataLifecycleError(message, code=CODE_WAKE_TIMEOUT)
 
+    # Freeze which installed build this start actually launched before the engine
+    # is reported as ours: an upgrade that lands while it serves must not relabel it.
+    _capture_launch_build(target)
     _mark_used()
     return {**_snapshot(up=True), "ok": True, "already_running": False}
 
@@ -1325,7 +1374,7 @@ async def release_strata() -> dict:
 
 async def _stop_locked() -> dict:
     """Stop the engine and report the truth; the caller holds the lifecycle lock."""
-    global _owns_engine
+    global _launch_build, _owns_engine
     proc = _process_or_new()
     try:
         await proc.stop()
@@ -1358,6 +1407,7 @@ async def _stop_locked() -> dict:
     # this caretaker owns an engine, because the group it held is gone.
     _disarm_idle_timer()
     _owns_engine = False
+    _launch_build = None
     return {"ok": True, **_snapshot(up=False)}
 
 
@@ -1393,15 +1443,16 @@ async def status_strata() -> dict:
     spawn (adopted after a restart), which bare bookkeeping would report as down.
 
     ``component``/``version``/``build_id`` name the engine build behind the
-    reported profile (caretaker#80) so a benchmark row can copy ``{engine,
+    running process (caretaker#80) so a benchmark row can copy ``{engine,
     version}`` at generation time and stay interpretable across an engine
-    upgrade. They are read from the installed component metadata, and every one
-    of them is ``None`` when that cannot be resolved — a diagnostic about the
-    engine never becomes a reason for the route to fail.
+    upgrade. A running engine reports the build it was launched with; a down
+    engine reports what its next start would use (see
+    :func:`_reported_engine_build`). Every field is ``None`` when it cannot be
+    established — a diagnostic about the engine never fails the route.
     """
     proc = _process_or_new()
     snapshot = _snapshot(up=await proc.health_ok())
-    snapshot.update(_engine_build(snapshot.get("profile"), snapshot.get("model")))
+    snapshot.update(_reported_engine_build(snapshot))
     return snapshot
 
 
@@ -1459,7 +1510,7 @@ async def _drain_owned_engine() -> None:
     verify against the engine), not a handle. That is a conscious residual bound,
     not an overlooked case: this hook closes the clean-shutdown half only.
     """
-    global _process, _process_profile
+    global _launch_build, _process, _process_profile
     if not _owns_engine or _process is None:
         return
     try:
@@ -1483,6 +1534,7 @@ async def _drain_owned_engine() -> None:
     # fresh adapter as the one of a previous target.
     _process = None
     _process_profile = None
+    _launch_build = None
 
 
 async def _idle_watcher_loop() -> None:
