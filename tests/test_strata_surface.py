@@ -24,7 +24,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
+import os
 import time
+from pathlib import Path
 
 import pytest
 from caretaker import server, strata
@@ -222,6 +225,7 @@ def _surface_reset(monkeypatch, tmp_path):
     monkeypatch.setattr(strata, "_process_profile", None, raising=False)
     monkeypatch.setattr(strata, "_resolved_target", None, raising=False)
     monkeypatch.setattr(strata, "_owns_engine", False, raising=False)
+    monkeypatch.setattr(strata, "_launch_build", None, raising=False)
     monkeypatch.setattr(strata, "_lifecycle_lock", asyncio.Lock())
     monkeypatch.setattr(strata, "READY_POLL_SECONDS", 0.001)
     monkeypatch.delenv("CARETAKER_STRATA_IDLE_SECONDS", raising=False)
@@ -1353,3 +1357,438 @@ async def test_a_host_without_basalt_still_starts_strata(monkeypatch):
 
     assert result["ok"] is True
     assert fake_engine.starts == 1
+
+
+# ------------------------------------------------ which engine build serves (#80)
+#
+# ``/strata/status`` said ``"engine": "strata"`` and nothing else, so a benchmark
+# row could not tell an engine upgrade from a hardware effect. The build comes
+# from what is on disk: the component the profile names, resolved against the
+# installed packages exactly as strata resolves it (newest, unless a rollback
+# pinned a folder). These tests pin that resolution and its fail-open edges.
+
+
+def _write_component(
+    components: Path,
+    folder: str,
+    *,
+    shape: str | None = "q4_lite",
+    component_id: str = "strata-q4-lite",
+    version: str = "0.1.81",
+    build_id: str | None = "release-0.1.81-cuda13-13.0",
+) -> Path:
+    """One installed engine package, laid out exactly as strata installs it."""
+    engine = components / "engine" if shape is None else components / "shapes" / shape / "engine"
+    package = engine / folder
+    package.mkdir(parents=True)
+    manifest: dict = {"id": component_id, "version": version}
+    if build_id is not None:
+        manifest["build_id"] = build_id
+    (package / "engine-component.json").write_text(json.dumps(manifest), encoding="utf-8")
+    return package
+
+
+def _write_profile(
+    tmp_path: Path, exe: str | None = "component:strata-q4-lite/strata"
+) -> Path:
+    """A generated run profile, as this caretaker would write it."""
+    profile = tmp_path / "operator-state" / "qwen4-35b-a3b.profile.json"
+    profile.parent.mkdir(parents=True, exist_ok=True)
+    document: dict = {"model_name": "qwen4-35b-a3b"}
+    if exe is not None:
+        document["exe"] = exe
+    profile.write_text(json.dumps(document), encoding="utf-8")
+    return profile
+
+
+async def test_status_reports_the_installed_engine_build(tmp_path, monkeypatch):
+    """The report names the build the resolved component would run (caretaker#80)."""
+    components = tmp_path / "components"
+    _write_component(components, "0.1.81-linux-x86_64-cuda-cuda13")
+    monkeypatch.setenv("STRATA_COMPONENTS_DIR", str(components))
+    monkeypatch.setenv("CARETAKER_STRATA_PROFILE", str(_write_profile(tmp_path)))
+
+    status = await strata.status_strata()
+
+    assert status["engine"] == "strata"
+    assert status["component"] == "strata-q4-lite"
+    assert status["version"] == "0.1.81"
+    assert status["build_id"] == "release-0.1.81-cuda13-13.0"
+
+
+async def test_the_newest_installed_build_wins(tmp_path, monkeypatch):
+    """Numeric version order, exactly like strata's ``_version_key`` (0.1.81 > 0.1.9)."""
+    components = tmp_path / "components"
+    _write_component(
+        components,
+        "0.1.9-linux-x86_64-cuda-cuda13",
+        version="0.1.9",
+        build_id="release-0.1.9-cuda13-13.0",
+    )
+    _write_component(components, "0.1.81-linux-x86_64-cuda-cuda13")
+    monkeypatch.setenv("STRATA_COMPONENTS_DIR", str(components))
+    monkeypatch.setenv("CARETAKER_STRATA_PROFILE", str(_write_profile(tmp_path)))
+
+    status = await strata.status_strata()
+
+    assert status["version"] == "0.1.81"
+    assert status["build_id"] == "release-0.1.81-cuda13-13.0"
+
+
+async def test_a_pinned_build_overrides_the_newest(tmp_path, monkeypatch):
+    """A manual rollback pins a folder; the report must follow it, not upgrade it."""
+    components = tmp_path / "components"
+    _write_component(
+        components,
+        "0.1.76-linux-x86_64-cuda-cuda13",
+        version="0.1.76",
+        build_id="release-0.1.76-cuda13-13.0",
+    )
+    _write_component(components, "0.1.81-linux-x86_64-cuda-cuda13")
+    state = components / "shapes" / "q4_lite" / ".updates" / "state.json"
+    state.parent.mkdir(parents=True)
+    state.write_text(
+        json.dumps({"engine": {"pinned": "0.1.76-linux-x86_64-cuda-cuda13"}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("STRATA_COMPONENTS_DIR", str(components))
+    monkeypatch.setenv("CARETAKER_STRATA_PROFILE", str(_write_profile(tmp_path)))
+
+    status = await strata.status_strata()
+
+    assert status["version"] == "0.1.76"
+    assert status["build_id"] == "release-0.1.76-cuda13-13.0"
+
+
+async def test_a_pin_naming_no_installed_folder_falls_back_to_newest(tmp_path, monkeypatch):
+    """A stale pin must not hide the engine: strata falls through, and so does this."""
+    components = tmp_path / "components"
+    _write_component(components, "0.1.81-linux-x86_64-cuda-cuda13")
+    state = components / "shapes" / "q4_lite" / ".updates" / "state.json"
+    state.parent.mkdir(parents=True)
+    state.write_text(
+        json.dumps({"engine": {"pinned": "0.1.50-linux-x86_64-cuda-cuda13"}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("STRATA_COMPONENTS_DIR", str(components))
+    monkeypatch.setenv("CARETAKER_STRATA_PROFILE", str(_write_profile(tmp_path)))
+
+    assert (await strata.status_strata())["version"] == "0.1.81"
+
+
+@pytest.mark.parametrize(
+    "manifest",
+    [
+        None,  # no manifest at all
+        "{not json",  # unreadable manifest
+        json.dumps({"id": "strata-engine", "version": "9.9.9"}),  # another component
+    ],
+)
+async def test_an_unusable_component_folder_reports_none(
+    tmp_path, monkeypatch, manifest
+):
+    """A missing/malformed/foreign manifest is ``None``, and the route still answers."""
+    components = tmp_path / "components"
+    package = _write_component(components, "0.1.81-linux-x86_64-cuda-cuda13")
+    if manifest is None:
+        (package / "engine-component.json").unlink()
+    else:
+        (package / "engine-component.json").write_text(manifest, encoding="utf-8")
+    monkeypatch.setenv("STRATA_COMPONENTS_DIR", str(components))
+    monkeypatch.setenv("CARETAKER_STRATA_PROFILE", str(_write_profile(tmp_path)))
+
+    status = await strata.status_strata()
+
+    assert status["engine"] == "strata"
+    assert status["component"] == "strata-q4-lite"
+    assert status["version"] is None
+    assert status["build_id"] is None
+
+
+async def test_a_missing_component_folder_reports_none(tmp_path, monkeypatch):
+    """A host without an installed component still gets an answerable report."""
+    monkeypatch.setenv("STRATA_COMPONENTS_DIR", str(tmp_path / "absent"))
+    monkeypatch.setenv("CARETAKER_STRATA_PROFILE", str(_write_profile(tmp_path)))
+
+    status = await strata.status_strata()
+
+    assert status["version"] is None
+    assert status["build_id"] is None
+
+
+async def test_a_plain_path_exe_names_no_component(tmp_path, monkeypatch):
+    """A hand-written profile pointing at a binary cannot be versioned from disk."""
+    components = tmp_path / "components"
+    _write_component(components, "0.1.81-linux-x86_64-cuda-cuda13")
+    monkeypatch.setenv("STRATA_COMPONENTS_DIR", str(components))
+    monkeypatch.setenv(
+        "CARETAKER_STRATA_PROFILE",
+        str(_write_profile(tmp_path, exe="/home/flip/strata/engine/strata")),
+    )
+
+    status = await strata.status_strata()
+
+    assert status["component"] is None
+    assert status["version"] is None
+    assert status["build_id"] is None
+
+
+async def test_a_profile_without_an_exe_borrows_no_other_configs_build(
+    tmp_path, monkeypatch
+):
+    """The file the engine reads is the source; the catalog is only a fallback.
+
+    An *existing* profile that names no component is not silently resolved from a
+    catalog entry, even though the model is known: that version would describe a
+    config the engine did not read, which is exactly the wrong fact for a
+    benchmark row. Only a profile that cannot be read at all falls back.
+    """
+    components = tmp_path / "components"
+    _write_component(components, "0.1.81-linux-x86_64-cuda-cuda13")
+    monkeypatch.setenv("STRATA_COMPONENTS_DIR", str(components))
+    profile = _write_profile(tmp_path, exe=None)
+    # The resolved target makes the model available to the report — the exact
+    # situation in which the catalog fallback used to answer for the profile.
+    monkeypatch.setattr(
+        strata,
+        "_resolved_target",
+        strata._StartTarget(model="qwen4-35b-a3b", profile=profile, source="model"),
+    )
+    entry = {
+        **_CATALOG["qwen4-35b-a3b"],
+        "strata": {
+            **_CATALOG["qwen4-35b-a3b"]["strata"],
+            "exe": "component:strata-q4-lite/strata",
+        },
+    }
+    monkeypatch.setattr(
+        strata, "_manager_getter", lambda: _FakeManager(models={"qwen4-35b-a3b": entry})
+    )
+
+    status = await strata.status_strata()
+
+    assert status["model"] == "qwen4-35b-a3b"
+    assert status["profile"] == str(profile)
+    assert status["version"] is None
+
+
+async def test_the_catalog_exe_resolves_while_no_profile_exists(tmp_path, monkeypatch):
+    """A cold caretaker has no generated profile; the catalog still names the component."""
+    components = tmp_path / "components"
+    _write_component(components, "0.1.81-linux-x86_64-cuda-cuda13")
+    monkeypatch.setenv("STRATA_COMPONENTS_DIR", str(components))
+    entry = {
+        **_CATALOG["qwen4-35b-a3b"],
+        "strata": {
+            **_CATALOG["qwen4-35b-a3b"]["strata"],
+            "exe": "component:strata-q4-lite/strata",
+        },
+    }
+    monkeypatch.setattr(
+        strata, "_manager_getter", lambda: _FakeManager(models={"qwen4-35b-a3b": entry})
+    )
+
+    status = await strata.status_strata()
+
+    assert status["profile"] is not None
+    assert not Path(status["profile"]).exists()  # the predicted profile is not written
+    assert status["version"] == "0.1.81"
+    assert status["build_id"] == "release-0.1.81-cuda13-13.0"
+
+
+async def test_an_adopted_engine_reports_no_build(tmp_path, monkeypatch):
+    """An unknown model cannot borrow the catalog's build for a stranger's engine."""
+    components = tmp_path / "components"
+    _write_component(components, "0.1.81-linux-x86_64-cuda-cuda13")
+    monkeypatch.setenv("STRATA_COMPONENTS_DIR", str(components))
+    fake_engine = _FakeEngine(health=(True,))
+    monkeypatch.setattr(strata, "_process", fake_engine)
+    entry = {
+        **_CATALOG["qwen4-35b-a3b"],
+        "strata": {
+            **_CATALOG["qwen4-35b-a3b"]["strata"],
+            "exe": "component:strata-q4-lite/strata",
+        },
+    }
+    monkeypatch.setattr(
+        strata, "_manager_getter", lambda: _FakeManager(models={"qwen4-35b-a3b": entry})
+    )
+
+    status = await strata.status_strata()
+
+    assert status["up"] is True
+    assert status["profile_source"] == "unknown"
+    assert status["component"] is None
+    assert status["version"] is None
+
+
+async def test_an_upgrade_does_not_relabel_a_running_engine(tmp_path, monkeypatch):
+    """The report describes the process, not the folder an upgrade just filled.
+
+    A model upgrade stages the new package before the engine restarts. Re-resolving
+    on every status read would report 0.1.81 for a process still serving 0.1.76 —
+    the exact confusion caretaker#80 exists to remove.
+    """
+    components = tmp_path / "components"
+    _write_component(
+        components,
+        "0.1.76-linux-x86_64-cuda-cuda13",
+        version="0.1.76",
+        build_id="release-0.1.76-cuda13-13.0",
+    )
+    monkeypatch.setenv("STRATA_COMPONENTS_DIR", str(components))
+    entry = {
+        **_CATALOG["qwen4-35b-a3b"],
+        "strata": {
+            **_CATALOG["qwen4-35b-a3b"]["strata"],
+            "exe": "component:strata-q4-lite/strata",
+        },
+    }
+    fake_engine = _FakeEngine(health=(False, True))
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
+    monkeypatch.setattr(
+        strata, "_manager_getter", lambda: _FakeManager(models={"qwen4-35b-a3b": entry})
+    )
+
+    await strata.ensure_strata()
+    assert strata._launch_build["version"] == "0.1.76"
+
+    # The upgrade lands while the engine keeps serving.
+    _write_component(components, "0.1.81-linux-x86_64-cuda-cuda13")
+
+    status = await strata.status_strata()
+
+    assert status["up"] is True
+    assert status["version"] == "0.1.76"
+    assert status["build_id"] == "release-0.1.76-cuda13-13.0"
+
+    # A restart drops the frozen build; from then on the newest is what runs.
+    await strata.release_strata()
+    assert strata._launch_build is None
+    assert (await strata.status_strata())["version"] == "0.1.81"
+
+
+async def test_a_failed_readiness_probe_does_not_swap_in_a_newer_build(
+    tmp_path, monkeypatch
+):
+    """Ownership, not readiness, decides which identity is reported.
+
+    A probe failure is not a restart: the process this caretaker launched may
+    still be loading or briefly unreachable. Falling back to the installed set
+    there would report the package an upgrade just staged for the old process.
+    """
+    components = tmp_path / "components"
+    _write_component(
+        components,
+        "0.1.76-linux-x86_64-cuda-cuda13",
+        version="0.1.76",
+        build_id="release-0.1.76-cuda13-13.0",
+    )
+    monkeypatch.setenv("STRATA_COMPONENTS_DIR", str(components))
+    entry = {
+        **_CATALOG["qwen4-35b-a3b"],
+        "strata": {
+            **_CATALOG["qwen4-35b-a3b"]["strata"],
+            "exe": "component:strata-q4-lite/strata",
+        },
+    }
+    fake_engine = _FakeEngine(health=(False, True))
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
+    monkeypatch.setattr(
+        strata, "_manager_getter", lambda: _FakeManager(models={"qwen4-35b-a3b": entry})
+    )
+    await strata.ensure_strata()
+    _write_component(components, "0.1.81-linux-x86_64-cuda-cuda13")
+
+    fake_engine.set_health(False)  # a temporary probe failure, not a restart
+    status = await strata.status_strata()
+
+    assert status["up"] is False
+    assert status["version"] == "0.1.76"
+    assert status["build_id"] == "release-0.1.76-cuda13-13.0"
+
+
+async def test_an_upgrade_during_the_start_is_not_frozen_onto_it(tmp_path, monkeypatch):
+    """The identity is read before the spawn, not after the (slow) readiness wait.
+
+    A cold start takes a minute here. If the capture ran after readiness, the
+    package an upgrade installed *during that wait* would be frozen onto the
+    process that is already starting from the old one.
+    """
+    components = tmp_path / "components"
+    _write_component(
+        components,
+        "0.1.76-linux-x86_64-cuda-cuda13",
+        version="0.1.76",
+        build_id="release-0.1.76-cuda13-13.0",
+    )
+    monkeypatch.setenv("STRATA_COMPONENTS_DIR", str(components))
+    entry = {
+        **_CATALOG["qwen4-35b-a3b"],
+        "strata": {
+            **_CATALOG["qwen4-35b-a3b"]["strata"],
+            "exe": "component:strata-q4-lite/strata",
+        },
+    }
+    gate = asyncio.Event()
+    fake_engine = _FakeEngine(health=(False, True), health_gate=gate, health_gate_from=2)
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
+    monkeypatch.setattr(
+        strata, "_manager_getter", lambda: _FakeManager(models={"qwen4-35b-a3b": entry})
+    )
+
+    ensure = asyncio.create_task(strata.ensure_strata())
+    try:
+        # Wait until the start is parked on its readiness probe; a start that
+        # fails or finishes early must fail this test, not hang it.
+        for _ in range(5000):
+            if fake_engine.health_calls >= 2 or ensure.done():
+                break
+            await asyncio.sleep(0)
+        assert fake_engine.health_calls >= 2, "the start never reached its readiness probe"
+        _write_component(components, "0.1.81-linux-x86_64-cuda-cuda13")
+        gate.set()
+        await ensure
+    finally:
+        if not ensure.done():
+            ensure.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await ensure
+
+    assert strata._launch_build["version"] == "0.1.76"
+    assert (await strata.status_strata())["version"] == "0.1.76"
+
+
+def test_the_route_reports_the_build_and_keeps_its_status_contract(
+    api, tmp_path, monkeypatch
+):
+    """``/strata/status`` stays 200 and carries the build next to the old keys."""
+    components = tmp_path / "components"
+    _write_component(components, "0.1.81-linux-x86_64-cuda-cuda13")
+    monkeypatch.setenv("STRATA_COMPONENTS_DIR", str(components))
+    monkeypatch.setenv("CARETAKER_STRATA_PROFILE", str(_write_profile(tmp_path)))
+
+    response = _client().get("/strata/status", headers=AUTH)
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["engine"] == "strata"
+    assert body["version"] == "0.1.81"
+    assert body["build_id"] == "release-0.1.81-cuda13-13.0"
+    assert body["component"] == "strata-q4-lite"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the Windows folder rule is not exercised here")
+def test_the_components_dir_rule_matches_strata(tmp_path, monkeypatch):
+    """Same rule as strata's ``handover.components_dir``: explicit, then XDG, then home."""
+    monkeypatch.setenv("STRATA_COMPONENTS_DIR", str(tmp_path / "explicit"))
+    assert strata._components_dir() == tmp_path / "explicit"
+
+    monkeypatch.delenv("STRATA_COMPONENTS_DIR")
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    assert strata._components_dir() == tmp_path / "data" / "strata" / "components"
+
+    monkeypatch.delenv("XDG_DATA_HOME")
+    assert strata._components_dir() == (
+        Path.home() / ".local" / "share" / "strata" / "components"
+    )

@@ -144,6 +144,25 @@ def no_second_engine(monkeypatch):
     monkeypatch.setattr(strata, "_owns_engine", False)
 
 
+@pytest.fixture(autouse=True)
+def no_basalt_version_probe(monkeypatch):
+    """``/basalt/status`` asks the binary for its build; unit tests answer for it.
+
+    ``basalt.status_basalt`` runs ``basalt --version`` (caretaker#80) to report
+    which build serves. The autouse ``io_guard`` fails closed on a real
+    subprocess, so a status read in a test that owns no process double would
+    become an Unmocked-I/O failure — the same reasoning as ``no_second_engine``.
+    The default answer is "no version"; a test that pins the probe (its output,
+    its failure or its timeout) replaces ``basalt._version_probe`` itself.
+    """
+    from caretaker import basalt
+
+    async def _no_version(binary, timeout):
+        return None
+
+    monkeypatch.setattr(basalt, "_version_probe", _no_version)
+
+
 @pytest.fixture
 def allow_test_listener(io_guard):
     """Register a test-created listener until fixture teardown; never whitelist ports."""

@@ -120,9 +120,11 @@ catalog resolved against.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import os
+import re
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -241,6 +243,12 @@ _manager_getter = None  # set by init(): lazy access to the Caretaker singleton
 # claimed as ours (there is nothing to sign for), and an engine we did start is
 # not silently lost at shutdown.
 _owns_engine = False
+
+# The installed engine build the running process was launched with (caretaker#80),
+# frozen at a successful start and dropped with the engine. Separating it from
+# "what is installed now" is the point: an upgrade stages the new package before
+# the engine restarts, and a status read must describe the process, not the folder.
+_launch_build: dict | None = None
 
 # Serializes ensure and release. A release that waits for an in-flight start to
 # finish is honest ("stop it, then report the truth"); a release racing the
@@ -658,6 +666,306 @@ def _disarm_idle_timer() -> None:
     _last_use_monotonic = None
 
 
+# ── the installed engine build ───────────────────────────────────────
+#
+# ``/strata/status`` names the engine ("strata") but not *which build* serves,
+# so a benchmark row cannot tell an engine upgrade from a hardware effect
+# (caretaker#80): the same ``"engine": "strata"`` label covered 0.1.76 and
+# 0.1.81. The build is fully determined by what is on disk — the component the
+# run config names (``component:<id>/<program>``) resolved against the installed
+# packages — so it is read, never probed: no process is started and the status
+# route gains no failure mode.
+#
+# The rules below mirror strata's own (``strata_control/engine_component.py``
+# and ``strata_control/shape_engine.py``) so this report cannot disagree with
+# the engine it describes: the component folder, the two engine roots (the
+# Strata engine's ``engine/`` and a model shape's ``shapes/<shape>/engine/``),
+# the ``.updates/state.json`` pin a manual rollback wins with, and the numeric
+# version order. Anything missing or unreadable is ``None`` on purpose.
+
+#: A run config names its engine as a component reference, not a path — the
+#: server resolves it when it loads the model (strata's ``is_reference``).
+COMPONENT_REFERENCE_PREFIX = "component:"
+
+#: The manifest every installed engine package carries (strata's ``MANIFEST``).
+COMPONENT_MANIFEST = "engine-component.json"
+
+#: The updater's state inside a component root: ``engine.pinned`` names the
+#: folder a manual rollback chose, which wins over a newer installed package.
+COMPONENT_UPDATE_STATE = Path(".updates") / "state.json"
+
+#: One component id is one plain folder name (``strata-q4-lite``); a reference
+#: with a path separator in it is not something to resolve against the disk.
+_COMPONENT_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}")
+
+#: Version parts, split the way strata's ``_version_key`` splits them.
+_VERSION_SPLIT_RE = re.compile(r"[.\-+]")
+
+
+def _components_dir() -> Path:
+    """The per-user component folder, with the same rule as strata's ``handover``.
+
+    ``STRATA_COMPONENTS_DIR`` wins (the app and the tests set it); on Windows the
+    folder is ``LOCALAPPDATA/Strata/components``, elsewhere ``$XDG_DATA_HOME`` or
+    ``~/.local/share`` + ``strata/components``. Read at call time, like every
+    other knob in this module.
+    """
+    explicit = _env("STRATA_COMPONENTS_DIR")
+    if explicit:
+        return Path(explicit)
+    if os.name == "nt":
+        base = _env("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        return Path(base) / "Strata" / "components"
+    base = _env("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    return Path(base) / "strata" / "components"
+
+
+def _component_reference(exe: Any) -> str:
+    """The component id a run config's ``exe`` names, or ``""`` for anything else.
+
+    ``component:<id>`` and ``component:<id>/<program>`` name the same component;
+    the program suffix only picks which binary of that package to run. A plain
+    path (a hand-written config, or the pre-component layout) names no component
+    and therefore no installed build.
+    """
+    if not isinstance(exe, str):
+        return ""
+    value = exe.strip()
+    if not value.startswith(COMPONENT_REFERENCE_PREFIX):
+        return ""
+    component = value[len(COMPONENT_REFERENCE_PREFIX) :].split("/", 1)[0].strip()
+    return component if _COMPONENT_ID_RE.fullmatch(component) else ""
+
+
+def _version_key(value: Any) -> tuple[int, ...]:
+    """Numeric order for an engine version; an unreadable one sorts lowest."""
+    if not isinstance(value, str) or not value.strip():
+        return ()
+    return tuple(
+        int(part) if part.isdigit() else 0
+        for part in _VERSION_SPLIT_RE.split(value.strip())
+    )
+
+
+def _read_engine_component(path: Path) -> Mapping[str, Any] | None:
+    """One package manifest, or ``None`` when it is missing/unreadable/not an object."""
+    try:
+        document = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    return document if isinstance(document, Mapping) else None
+
+
+def _engine_roots(components: Path) -> list[Path]:
+    """The folders whose ``engine/`` holds packages: the Strata engine's and every shape's."""
+    roots = [components]
+    try:
+        roots.extend(
+            sorted(
+                item
+                for item in (components / "shapes").iterdir()
+                if item.is_dir() and not item.name.startswith(".")
+            )
+        )
+    except OSError:
+        # No shapes folder: a host that only ever ran the Strata engine.
+        pass
+    return roots
+
+
+def _installed_components(
+    components: Path, component_id: str
+) -> list[tuple[Path, str, Mapping[str, Any]]]:
+    """``(root, folder name, manifest)`` for every installed package of ``component_id``.
+
+    Both engine roots are scanned: a model shape's engine lives under
+    ``shapes/<shape>/engine/`` and the Strata engine's under ``engine/``, and the
+    component id is what tells them apart (a package whose manifest names another
+    id is not this component's).
+    """
+    found: list[tuple[Path, str, Mapping[str, Any]]] = []
+    for root in _engine_roots(components):
+        try:
+            entries = sorted(
+                item
+                for item in (root / "engine").iterdir()
+                if item.is_dir() and not item.name.startswith(".")
+            )
+        except OSError:
+            continue
+        for entry in entries:
+            manifest = _read_engine_component(entry / COMPONENT_MANIFEST)
+            if manifest is not None and manifest.get("id") == component_id:
+                found.append((root, entry.name, manifest))
+    return found
+
+
+def _pinned_folder(root: Path) -> str | None:
+    """The package folder a manual rollback pinned in ``<root>/.updates/state.json``.
+
+    A missing, unreadable or damaged state file means "no pin" — the same
+    read-only fail-open strata's ``pinned_folder`` applies, because a rollback
+    pin must never be able to break the status route.
+    """
+    try:
+        document = json.loads((root / COMPONENT_UPDATE_STATE).read_text(encoding="utf-8-sig"))
+        value = document["engine"]["pinned"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if isinstance(value, str) and value and "/" not in value and "\\" not in value:
+        return value
+    return None
+
+
+def _select_component_build(
+    found: list[tuple[Path, str, Mapping[str, Any]]],
+) -> Mapping[str, Any] | None:
+    """The package strata would start: a usable pin of its root, else the newest version.
+
+    A pin wins only while it still names an installed package of the same
+    component; a stale pin (the folder was pruned) falls through to the newest
+    version, exactly as strata's ``resolve`` treats it. Both roots only match one
+    component if the folder has been hand-edited; the older root then supplies
+    the tie-break, and the newest build still answers.
+    """
+    if not found:
+        return None
+    roots = list(dict.fromkeys(root for root, _name, _manifest in found))
+    selected: list[Mapping[str, Any]] = []
+    for root in roots:
+        candidates = [
+            (name, manifest)
+            for candidate_root, name, manifest in found
+            if candidate_root == root
+        ]
+        pinned = _pinned_folder(root)
+        chosen = next((manifest for name, manifest in candidates if name == pinned), None)
+        if chosen is None:
+            chosen = max(
+                (manifest for _name, manifest in candidates),
+                key=lambda manifest: _version_key(manifest.get("version")),
+            )
+        selected.append(chosen)
+    return max(
+        selected, key=lambda manifest: _version_key(manifest.get("version"))
+    )
+
+
+def _string_field(manifest: Mapping[str, Any], key: str) -> str | None:
+    """One manifest string, trimmed; ``None`` when it is absent or not a string."""
+    value = manifest.get(key)
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def _read_profile(path: Path) -> Mapping[str, Any] | None:
+    """A run profile document, or ``None`` when the file cannot be read.
+
+    The distinction matters to :func:`_engine_build`: "there is no profile yet"
+    is answered from the catalog, while "this profile exists and names no
+    component" is answered with ``None`` — the file is what the engine reads.
+    """
+    try:
+        document = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    return document if isinstance(document, Mapping) else None
+
+
+def _catalog_exe(model: str) -> Any:
+    """The ``exe`` the catalog entry's Strata variant names, or ``None``.
+
+    Both catalog forms are read through :func:`_strata_variant`; the run config
+    itself lives in the variant's own ``strata`` block, which is the same shape a
+    generated profile has.
+    """
+    variant = _strata_variant(_reportable_catalog().get(model))
+    if variant is None:
+        return None
+    block = variant.get("strata")
+    return block.get("exe") if isinstance(block, Mapping) else None
+
+
+def _engine_build(profile: str | None, model: str | None) -> dict:
+    """Which installed engine build the reported profile would run (caretaker#80).
+
+    Three fields, each ``None`` when it cannot be read:
+
+    - ``component`` — the id the run config names (``component:<id>/<program>``);
+    - ``version`` — the version of the package strata would start for that id;
+    - ``build_id`` — that package's own build id (``release-0.1.81-cuda13-13.0``).
+
+    The reference comes from the profile file the report names when it is
+    readable, and from the catalog entry's ``strata.exe`` only when that file is
+    *unreadable* (a cold caretaker has not generated a profile yet). A profile
+    that does exist — even one whose ``exe`` is a plain path or absent — is not
+    resolved against the catalog: that file is what the engine reads, and
+    borrowing another config's ``exe`` would report a build this engine never
+    used. An adopted engine reports no model there either (see
+    :func:`_profile_report`); the running build then comes from the launch
+    record, or is unknown (see :func:`_reported_engine_build`).
+
+    Unresolvable is reported, never raised: the status route stays 200 on a host
+    whose component folder is absent, broken or for another component.
+    """
+    report: dict = {"component": None, "version": None, "build_id": None}
+    try:
+        document = _read_profile(Path(profile)) if profile else None
+        if document is not None:
+            exe = document.get("exe")
+        else:
+            exe = _catalog_exe(model) if model else None
+        component = _component_reference(exe)
+        if not component:
+            return report
+        report["component"] = component
+        manifest = _select_component_build(
+            _installed_components(_components_dir(), component)
+        )
+        if manifest is not None:
+            report["version"] = _string_field(manifest, "version")
+            report["build_id"] = _string_field(manifest, "build_id")
+    except Exception as exc:  # noqa: BLE001 — a status field never fails the route
+        logger.debug("strata: installed engine build is unresolvable: %r", exc)
+    return report
+
+
+def _launch_identity(target: _StartTarget) -> dict:
+    """The build this start is about to run, resolved before the spawn (caretaker#80).
+
+    Asked *before* ``start()`` and not after readiness: a cold start waits in the
+    dozens of seconds (measured ~64 s on this host), and an upgrade that stages a
+    newer package in that window must not be frozen onto the process that is
+    already starting. Reading the installed packages on every status call would
+    have the same defect one step later — it would follow the upgrade under a
+    still-running engine. An unresolvable launch is frozen as unknown too: asking
+    again later would answer for a different set of packages.
+    """
+    return _engine_build(str(target.profile), target.model)
+
+
+def _reported_engine_build(snapshot: dict) -> dict:
+    """The build to report: the running engine's, or the next start's while it is down.
+
+    **Ownership, not readiness, decides.** While this caretaker holds the child
+    handle the engine keeps the build it was launched with (:data:`_launch_build`),
+    even if a readiness probe currently fails: a probe failure is not a restart,
+    and the process may still be loading or briefly unreachable. Re-resolving
+    there would report the newer package for the old process — the defect this
+    whole distinction exists to prevent.
+
+    An engine this caretaker does not own has no launch record (the same reason
+    its model is ``None`` — see :func:`_running_target`): while it serves, its
+    build is unknown, because the installed newest is what the *next* start would
+    run, not what this process runs. Once nothing serves, the next start's build
+    is the useful fact for a caller about to ensure.
+    """
+    if _owns_engine and _launch_build is not None:
+        return dict(_launch_build)
+    if snapshot.get("up"):
+        return {"component": None, "version": None, "build_id": None}
+    return _engine_build(snapshot.get("profile"), snapshot.get("model"))
+
+
 def _profile_report(*, up: bool) -> dict:
     """Describe the profile behind the engine: model, path, source, candidates, configured.
 
@@ -872,13 +1180,14 @@ async def _abandon_start(proc) -> BaseException | None:
     attempts the stop unconditionally. A failing stop is reported to the caller
     instead of being swallowed: "we tried" is not "it is gone".
     """
-    global _owns_engine
+    global _launch_build, _owns_engine
     try:
         await proc.stop()
     except Exception as exc:  # noqa: BLE001 — reported to the caller, not hidden
         logger.error("strata: stopping the unready engine failed: %r", exc)
         return exc
     _owns_engine = False  # the group is gone, so there is no handle left to lose
+    _launch_build = None
     return None
 
 
@@ -955,7 +1264,7 @@ async def ensure_strata(model: str | None = None) -> dict:
 
 
 async def _ensure_locked(model: str | None = None) -> dict:
-    global _owns_engine
+    global _launch_build, _owns_engine
     # Resolve before every short-cut: a request the surface cannot honour must get
     # the same typed answer on a warm engine as on a cold one. The old order
     # returned from the readiness probe first, turning `@strata`, a foreign engine
@@ -1007,6 +1316,11 @@ async def _ensure_locked(model: str | None = None) -> dict:
     # ordering lock.
     await _release_basalt()
 
+    # Which build this start runs is decided now, before the spawn: the readiness
+    # wait below can take a minute, and an upgrade landing in it must not be
+    # frozen onto the process that is already starting.
+    launch_build = _launch_identity(target)
+
     try:
         await proc.start()
     except StrataConfigError as exc:
@@ -1028,6 +1342,7 @@ async def _ensure_locked(model: str | None = None) -> dict:
     # The spawn landed, so this caretaker now holds a handle: the engine is ours
     # to stop, and the shutdown hook has to know that before it discards anything.
     _owns_engine = True
+    _launch_build = launch_build
 
     try:
         ready = await _wait_until_ready(proc, wake_timeout)
@@ -1068,7 +1383,7 @@ async def release_strata() -> dict:
 
 async def _stop_locked() -> dict:
     """Stop the engine and report the truth; the caller holds the lifecycle lock."""
-    global _owns_engine
+    global _launch_build, _owns_engine
     proc = _process_or_new()
     try:
         await proc.stop()
@@ -1101,6 +1416,7 @@ async def _stop_locked() -> dict:
     # this caretaker owns an engine, because the group it held is gone.
     _disarm_idle_timer()
     _owns_engine = False
+    _launch_build = None
     return {"ok": True, **_snapshot(up=False)}
 
 
@@ -1128,15 +1444,25 @@ async def _release_if_idle() -> dict | None:
 
 
 async def status_strata() -> dict:
-    """Report readiness, the idle timer and the pid of the Strata engine.
+    """Report readiness, the idle timer, the pid and the installed engine build.
 
     Readiness is the adapter's own verdict — the ready file's ``api_state`` and
     ``model_state``, or ``GET /v1/models``; Strata serves no ``/health``, so
     "up" *is* "ready". The probe also finds an engine this caretaker did not
     spawn (adopted after a restart), which bare bookkeeping would report as down.
+
+    ``component``/``version``/``build_id`` name the engine build behind the
+    running process (caretaker#80) so a benchmark row can copy ``{engine,
+    version}`` at generation time and stay interpretable across an engine
+    upgrade. A running engine reports the build it was launched with; a down
+    engine reports what its next start would use (see
+    :func:`_reported_engine_build`). Every field is ``None`` when it cannot be
+    established — a diagnostic about the engine never fails the route.
     """
     proc = _process_or_new()
-    return _snapshot(up=await proc.health_ok())
+    snapshot = _snapshot(up=await proc.health_ok())
+    snapshot.update(_reported_engine_build(snapshot))
+    return snapshot
 
 
 async def init_async() -> None:
@@ -1193,7 +1519,7 @@ async def _drain_owned_engine() -> None:
     verify against the engine), not a handle. That is a conscious residual bound,
     not an overlooked case: this hook closes the clean-shutdown half only.
     """
-    global _process, _process_profile
+    global _launch_build, _process, _process_profile
     if not _owns_engine or _process is None:
         return
     try:
@@ -1217,6 +1543,7 @@ async def _drain_owned_engine() -> None:
     # fresh adapter as the one of a previous target.
     _process = None
     _process_profile = None
+    _launch_build = None
 
 
 async def _idle_watcher_loop() -> None:

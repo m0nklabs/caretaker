@@ -40,6 +40,7 @@ import json
 import logging
 import math
 import os
+import re
 import signal
 import time
 from collections import deque
@@ -250,6 +251,16 @@ def probe_timeout() -> float:
     return _env_float("CARETAKER_BASALT_PROBE_TIMEOUT", 5.0)
 
 
+def version_timeout() -> float:
+    """How long ``basalt --version`` may take before the status reports no version.
+
+    The probe exists so a benchmark row can name the engine build (caretaker#80);
+    three seconds is generous for a local ``--version`` and short enough that a
+    wedged binary cannot hold the status route open.
+    """
+    return _env_float("CARETAKER_BASALT_VERSION_TIMEOUT", 3.0)
+
+
 # ── state ────────────────────────────────────────────────────────────
 
 _process: asyncio.subprocess.Process | None = None
@@ -271,6 +282,13 @@ _capture_task: asyncio.Task[None] | None = None
 _tail: deque[str] = deque(maxlen=TAIL_LINES)
 _lock = asyncio.Lock()
 _manager_getter: Callable[[], Any] | None = None
+#: The build of the binary this caretaker spawned, frozen at a successful start
+#: (caretaker#80): an upgrade replaces the binary before the engine restarts, so
+#: asking it again on every status read would relabel a process that still serves
+#: the old build. ``_launch_version_known`` distinguishes "the probe ran and had
+#: no answer" from "nothing was captured".
+_launch_version: str | None = None
+_launch_version_known = False
 
 
 def init(manager_getter: Callable[[], Any]) -> None:
@@ -378,6 +396,147 @@ async def _port_answers() -> bool:
         # here would fail after llama had been unloaded.
         return True
     return True
+
+
+# ── which build is installed ─────────────────────────────────────────
+#
+# ``/basalt/status`` names the binary but not its build, so a benchmark row could
+# not tell v0.7.2 from v0.7.3 under the same ``"engine": "basalt"`` label
+# (caretaker#80). The binary is the authority on its own version (``basalt
+# --version`` prints ``v0.7.3``), and there is no marker file beside it, so the
+# status route asks it — once per read, off the event loop, with a short budget.
+# A missing, failing, silent or wedged binary is ``version: null``; this field
+# may never turn the status route into an error.
+
+#: ``v0.7.3``, ``0.7.3`` and ``basalt v0.7.3 (abc123)`` all name build ``v0.7.3``.
+_VERSION_RE = re.compile(r"v?(\d+(?:\.\d+)+)")
+
+
+def _parse_version(text: str | None) -> str | None:
+    """The build the binary reports, normalised to one leading ``v`` (``v0.7.3``).
+
+    ``--version`` output is a human line, not a stable format: the first
+    ``v<number>``/``<number>`` token of its first non-empty line is the version,
+    and any text around it (a program name, a git suffix) is dropped. No version
+    token at all is ``None``, never a guess.
+    """
+    if not text:
+        return None
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        match = _VERSION_RE.search(line)
+        return f"v{match.group(1)}" if match else None
+    return None
+
+
+async def _version_probe(binary: Path, timeout: float) -> str | None:
+    """Run ``<binary> --version`` and return its stdout, or ``None`` when it fails.
+
+    Deliberately low-level: this is the seam a test replaces (the suite's autouse
+    I/O guard forbids a real subprocess) and the one place a non-zero exit, a
+    missing binary or a process that outlives ``timeout`` becomes "no answer".
+    The caller adds the parsing and the fail-open contract. A cancellation is
+    not a failure: the probe is killed and reaped first, then the cancellation
+    continues to unwind, so a caller that went away cannot leave the child behind.
+    """
+    proc = await asyncio.create_subprocess_exec(
+        str(binary),
+        "--version",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        stdout, _stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except TimeoutError:
+        # The budget is the whole point: kill the probe instead of letting a
+        # wedged ``--version`` (a damaged binary, a hung loader) hold the route.
+        await _stop_version_probe(proc, timeout)
+        logger.warning(
+            "basalt: %s --version exceeded %.1fs; reporting no version", binary, timeout
+        )
+        return None
+    except BaseException:
+        # Cancellation (or any other BaseException) must not leave a child behind:
+        # a wedged ``--version`` would otherwise outlive the request, and its
+        # process group nothing is waiting on. Kill and reap, then keep unwinding.
+        await _stop_version_probe(proc, timeout)
+        raise
+    if proc.returncode:
+        logger.debug("basalt: %s --version exited %s", binary, proc.returncode)
+        return None
+    return stdout.decode("utf-8", "replace") if stdout else ""
+
+
+async def _stop_version_probe(proc: Any, timeout: float) -> None:
+    """Kill and reap a probe the caller will not keep waiting for.
+
+    Bounded by the probe's own budget: after ``SIGKILL`` the wait returns in
+    microseconds, so the ceiling only matters if the kernel never reaps. A failure
+    to reap is logged at debug and never raised — the status route must not turn
+    an unreadable build into an error.
+    """
+    with contextlib.suppress(ProcessLookupError):
+        proc.kill()
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=timeout)
+    except (TimeoutError, ProcessLookupError):
+        logger.debug("basalt: the version probe could not be reaped")
+
+
+async def _engine_version() -> str | None:
+    """The build of the configured basalt binary, or ``None`` when it cannot be read.
+
+    Fail-open on purpose: no binary, a permission error, an unusable timeout knob,
+    a non-zero exit or a probe that outlives its budget all mean "unknown", and
+    ``/basalt/status`` still answers. Asked on every read rather than cached: an
+    upgrade replaces the binary in place, and a stale version is worse than a
+    probe.
+    """
+    try:
+        stdout = await _version_probe(binary_path(), version_timeout())
+    except Exception as exc:  # noqa: BLE001 — an unknown build, never a raised route
+        logger.debug("basalt: version probe failed: %r", exc)
+        return None
+    return _parse_version(stdout)
+
+
+async def _launch_identity() -> str | None:
+    """The build of the binary this start is about to run (caretaker#80).
+
+    Asked before the spawn, not after startup: the readiness wait can take minutes
+    (measured ~30 s), and an upgrade that replaces the binary in that window must
+    not be frozen onto the process that is already starting. Asking again on every
+    status read would have the same defect one step later — it would run the
+    replacement under a still-serving engine. A probe failure is frozen as unknown.
+    """
+    return await _engine_version()
+
+
+def _forget_launch_version() -> None:
+    """Drop the frozen build: the engine it described is gone."""
+    global _launch_version, _launch_version_known
+    _launch_version = None
+    _launch_version_known = False
+
+
+async def _reported_version(*, up: bool) -> str | None:
+    """The build to report: the running engine's, or the next start's while it is down.
+
+    **Ownership, not readiness, decides.** While this caretaker owns the tree it
+    keeps the build it was launched with (``_launch_version``), even when the
+    readiness probe returns nothing: an unreachable or still-loading engine is not
+    a restart, and asking the configured binary there would report the replacement
+    the upgrade just put in place. A tree this caretaker does not own has no launch
+    record, so while something serves its build is unknown rather than guessed (the
+    same rule the strata surface applies to an adopted engine's model). Once
+    nothing serves, the configured binary's build is what the next start would run.
+    """
+    if _owns_engine and _launch_version_known:
+        return _launch_version
+    if up:
+        return None
+    return await _engine_version()
 
 
 # ── the tree ─────────────────────────────────────────────────────────
@@ -616,6 +775,7 @@ async def _stop_tree(reason: str) -> bool:
     global _process, _capture_task, _ready, _pgid, _anchor_seen, _owns_engine
     if _process is None and _pgid is None:
         _ready = False
+        _forget_launch_version()
         return True
     logger.info("basalt: stopping the engine (%s)", reason)
     _signal_group(signal.SIGTERM)
@@ -646,6 +806,7 @@ async def _stop_tree(reason: str) -> bool:
     _anchor_seen = False
     _ready = False
     _owns_engine = False
+    _forget_launch_version()
     # Drop the dead tree's output as well: it is diagnostics for a human, and a KV line
     # left behind would read as evidence that whatever answers on the port next is ready.
     _tail.clear()
@@ -781,16 +942,26 @@ def _snapshot(*, up: bool, ready: bool | None = None) -> dict[str, Any]:
 
 
 async def status_basalt() -> dict[str, Any]:
-    """Readiness plus the idle timer, from a **live** probe.
+    """Readiness plus the idle timer from a **live** probe, and the binary's own build.
 
     Reporting the cached ``_ready`` would keep saying "ready" after the engine crashed
     or began reporting a failure — which is exactly when an operator reads this route.
+
+    ``version`` names the build behind the engine (caretaker#80) so a benchmark
+    row can copy ``{engine, version}`` at generation time and stay interpretable
+    across an upgrade: a running engine reports what it was launched with, a down
+    engine what its next start would run, and an adopted one nothing (its build
+    is as unknowable as its model, see :func:`_reported_version`). Only the down
+    case spawns ``basalt --version``, so a healthy status read starts nothing.
     """
     # Reconcile before reporting: a crashed tree keeps its handle and its latched anchor,
     # and both would vouch for whatever answers on the port next.
     _reconcile_exited_tree()
     payload = await _models_payload()
-    return _snapshot(up=payload is not None, ready=_is_serving(payload))
+    up = payload is not None
+    snapshot = _snapshot(up=up, ready=_is_serving(payload))
+    snapshot["version"] = await _reported_version(up=up)
+    return snapshot
 
 
 def _reconcile_exited_tree() -> None:
@@ -815,6 +986,7 @@ def _reconcile_exited_tree() -> None:
     _anchor_seen = False
     _ready = False
     _owns_engine = False
+    _forget_launch_version()
     # The output belongs to the tree that died: stop reading it and drop what it left,
     # or a buffered KV line would vouch for a replacement we did not start.
     global _capture_task
@@ -831,7 +1003,7 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
     the failure mode that leaves one orphaned group holding the VRAM.
     """
     global _owns_engine, _served_model, _last_use, _ready, _process, _capture_task
-    global _pgid, _anchor_seen
+    global _pgid, _anchor_seen, _launch_version, _launch_version_known
     await _release_strata_before_start()
     async with _lock:
         # Reconcile *before* the readiness branch: a dead tree whose group is gone must
@@ -885,6 +1057,11 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
         await _refuse_if_strata_warm()
         await _unload_llama()
 
+        # Which build this start runs is decided now, before the spawn: the readiness
+        # wait below can take minutes, and an upgrade landing in it must not be frozen
+        # onto the process that is already starting.
+        launch_version = await _launch_identity()
+
         _tail.clear()
         logger.info("basalt: starting %s", " ".join(_argv()))
         try:
@@ -904,6 +1081,8 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
 
         _process = proc
         _owns_engine = True
+        _launch_version = launch_version
+        _launch_version_known = True
         _ready = False
         # start_new_session makes the launcher the process-group leader, so its pid *is*
         # the group id we signal later — including after the launcher itself has exited.
