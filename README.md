@@ -29,6 +29,10 @@ and local coverage [#22](https://github.com/m0nklabs/caretaker-llamacpp/issues/2
 remain distinct from the mission documentation; merged source is not proof of
 running deployment. No runtime/service change follows from this roadmap.
 
+The ComfyUI lifecycle commands are optional; [docs/COMFY_LIFECYCLE.md](docs/COMFY_LIFECYCLE.md)
+describes what caretaker does when they are absent (no release path, one arm-time
+report) and how a failing configured stop is retried.
+
 ## Development checks
 
 Use a dedicated virtual environment rather than system or shared-runner packages:
