@@ -390,6 +390,112 @@ async def test_a_missing_config_is_a_configuration_error_not_a_crash(monkeypatch
     assert excinfo.value.code == basalt_mod.CODE_NOT_CONFIGURED
 
 
+def _documented_installation(tmp_path) -> tuple[Path, Path]:
+    """A tree in the documented layout: ``<root>/bin/basalt`` beside the config and venv.
+
+    Only ``CARETAKER_BASALT_BIN`` points into it, so what the tests below exercise is
+    the *derived* defaults rather than an environment that configured everything.
+    """
+    root = tmp_path.resolve() / "basalt"
+    (root / "bin").mkdir(parents=True)
+    binary = root / "bin" / "basalt"
+    binary.write_text("#!/bin/sh\n", encoding="utf-8")
+    binary.chmod(0o755)
+    (root / "model.basalt").write_text("", encoding="utf-8")
+    (root / "basalt_config.json").write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "models": [{"model": "model.basalt"}],
+                "server": {"host": "127.0.0.1", "port": 11555},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (root / ".venv" / "lib" / "python3.14" / "site-packages").mkdir(parents=True)
+    return root, binary
+
+
+def _only_the_binary_is_configured(monkeypatch, binary: Path) -> None:
+    """The zero-config case: ``BIN`` names an installation, nothing else is set."""
+    monkeypatch.setenv("CARETAKER_BASALT_BIN", str(binary))
+    for name in (
+        "CARETAKER_BASALT_CWD",
+        "CARETAKER_BASALT_CONFIG",
+        "CARETAKER_BASALT_PYTHONPATH",
+        "CARETAKER_BASALT_BASE_URL",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_the_documented_layout_needs_no_environment_help(tmp_path, monkeypatch):
+    """A zero-config launch must find ``<root>/basalt_config.json`` (caretaker#68).
+
+    The defect this pins: the config default was ``<root>/bin/basalt_config.json``,
+    which the documented layout does not have, so a correctly installed host read
+    ``basalt_not_configured`` from ``/basalt/status``. The whole preflight — binary,
+    working directory, import path, config, port — has to pass with ``BIN`` alone.
+    """
+    monkeypatch.setattr(basalt_mod, "base_url", _REAL_BASE_URL)
+    root, binary = _documented_installation(tmp_path)
+    _only_the_binary_is_configured(monkeypatch, binary)
+
+    assert basalt_mod.working_dir() == root
+    assert basalt_mod.config_path() == root / "basalt_config.json"
+    assert basalt_mod.config_path().is_file(), "the default config must exist in this layout"
+    assert basalt_mod.base_url() == "http://127.0.0.1:11555"
+    # The import-path default hangs off the same root and was equally wrong under bin/.
+    assert basalt_mod.python_path().split(":") == [
+        str(root / ".venv" / "lib" / "python3.14" / "site-packages")
+    ]
+
+    basalt_mod._validate_launch()  # a wrong default raises basalt_not_configured here
+
+
+def test_the_status_route_reports_no_config_error_for_the_documented_layout(
+    tmp_path, monkeypatch
+):
+    """The route the defect was reported on: ``config_error`` must be absent (#68)."""
+    monkeypatch.setattr(basalt_mod, "base_url", _REAL_BASE_URL)
+    monkeypatch.setattr(basalt_mod, "_models_payload", _no_payload)
+    root, binary = _documented_installation(tmp_path)
+    _only_the_binary_is_configured(monkeypatch, binary)
+    monkeypatch.setenv("CARETAKER_KEY", "test-secret")
+
+    response = TestClient(server.app).get(
+        "/basalt/status", headers={"Authorization": "Bearer test-secret"}
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["config_error"] is None
+    assert body["base_url"] == "http://127.0.0.1:11555"
+    assert body["config"] == str(root / "basalt_config.json")
+    assert body["up"] is False
+
+
+def test_a_cwd_override_moves_the_derived_config_default(tmp_path, monkeypatch):
+    """``CWD`` is the engine's home, so the derived config follows it until it is set.
+
+    One notion of "where this installation lives" is what deriving the config from the
+    working directory buys: moving the engine's tree moves its config with it, instead
+    of leaving a stale path behind. An explicit ``CONFIG`` still wins over both.
+    """
+    root, binary = _documented_installation(tmp_path)
+    _only_the_binary_is_configured(monkeypatch, binary)
+    elsewhere = tmp_path.resolve() / "elsewhere"
+    elsewhere.mkdir()
+    moved = elsewhere / "basalt_config.json"
+    moved.write_text('{"server": {"port": 11566}}', encoding="utf-8")
+
+    monkeypatch.setenv("CARETAKER_BASALT_CWD", str(elsewhere))
+    assert basalt_mod.working_dir() == elsewhere
+    assert basalt_mod.config_path() == moved
+
+    monkeypatch.setenv("CARETAKER_BASALT_CONFIG", str(root / "basalt_config.json"))
+    assert basalt_mod.config_path() == root / "basalt_config.json"
+
+
 # ── the findings a review caught, pinned so they stay caught ─────────
 
 
