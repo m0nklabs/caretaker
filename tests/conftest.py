@@ -145,6 +145,35 @@ def no_second_engine(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_vram_probe(monkeypatch):
+    """The pre-unload VRAM measurement answers for itself; no test runs ``nvidia-smi``.
+
+    ``strata._unload_llama`` measures the host's free VRAM immediately before it
+    unloads llama-server (caretaker#39). The autouse ``io_guard`` fixture fails
+    closed on a real subprocess, so without a standing answer every cold-start
+    lane would turn into an Unmocked-I/O failure — the same reasoning as
+    ``no_second_engine`` above. The default is a plain one-card reading; a test
+    that pins the probe itself (its output, its failures, its timeout or its
+    cancellation) replaces ``strata._measure_free_vram`` or
+    ``asyncio.create_subprocess_exec`` on top of this fixture.
+    """
+    from caretaker import strata
+
+    async def _measurement() -> dict:
+        return {
+            "at": "1970-01-01T00:00:00Z",
+            "cards": [{"index": 0, "free_mb": 8000}],
+            "total_free_mb": 8000,
+            "reason": None,
+        }
+
+    monkeypatch.setattr(strata, "_measure_free_vram", _measurement)
+    # Module state outlives a test; a measurement from the previous one must not
+    # be reported as this test's.
+    monkeypatch.setattr(strata, "_last_vram_measurement", None)
+
+
+@pytest.fixture(autouse=True)
 def no_basalt_version_probe(monkeypatch):
     """``/basalt/status`` asks the binary for its build; unit tests answer for it.
 

@@ -21,6 +21,14 @@ error, because a half-stopped llama-server racing Strata for the memory is worse
 than a refused start. ``unload()`` is idempotent, so a host that never loaded a
 model pays nothing for this.
 
+The unload is also the last moment the host's free VRAM is knowable, so every
+start measures it first — per card and in total — and reports it as
+``vram_before_unload`` on the ensure body and on ``/strata/status`` (which keeps
+the last measurement taken, ``None`` until there is one). This is diagnostics
+only: no threshold, no refusal, no extra wait, and a probe that cannot answer is
+reported as ``null`` with a ``reason`` instead of guessed. A warm engine takes no
+probe, because it unloads nothing.
+
 The idle watcher is the other half of the same problem: measured, no Strata
 setting hands VRAM back while idle, so a started engine keeps 11-15 GB until
 something stops it. ``init_async()`` (called from the FastAPI startup) arms a
@@ -103,6 +111,9 @@ deliberately not duplicated here:
 - ``CARETAKER_STRATA_WAKE_TIMEOUT``  cold-start readiness budget (default 120 s)
 - ``CARETAKER_STRATA_PROFILE``  explicit profile override (default: none — the
   profile is generated from the resolved model)
+- ``CARETAKER_STRATA_VRAM_PROBE_TIMEOUT``  budget for the pre-unload VRAM probe
+  (default 2 s, at most 30 s; an unusable value falls back to the default and
+  never fails a start)
 
 An engine that is already serving is adopted as it is (see
 :func:`_ensure_locked`): the profile is a *start* input, and switching it is a
@@ -200,6 +211,25 @@ IDLE_WATCH_MAX_TICK = 5.0
 # exists only so a wedged stop cannot hold the shutdown open.
 SHUTDOWN_DRAIN_TIMEOUT = 60.0
 
+# The free-VRAM probe behind the unload (caretaker#39). Diagnostics only: the
+# number is reported, never compared against a threshold, and nothing waits on it
+# beyond this short budget. ``nvidia-smi`` is the only tool needed, so the
+# measurement adds no dependency.
+VRAM_PROBE_ARGV = (
+    "nvidia-smi",
+    "--query-gpu=memory.free",
+    "--format=csv,noheader,nounits",
+)
+
+# Short on purpose: the probe sits between the caller's request and the unload
+# that frees the memory, so it may not become a noticeable part of a start. A
+# wedged ``nvidia-smi`` (a driver reset, a hung X server) is exactly the case
+# that has to end in a ``reason``, never in a stalled ensure. The upper bound is
+# the same argument against the knob itself: a diagnostic may delay a start by a
+# few seconds, and a budget that large is a typo, not a setting.
+DEFAULT_VRAM_PROBE_TIMEOUT = 2.0
+MAX_VRAM_PROBE_TIMEOUT = 30.0
+
 
 @dataclass(frozen=True)
 class _StartTarget:
@@ -249,6 +279,13 @@ _owns_engine = False
 # "what is installed now" is the point: an upgrade stages the new package before
 # the engine restarts, and a status read must describe the process, not the folder.
 _launch_build: dict | None = None
+
+# The last free-VRAM measurement taken immediately before an unload, or ``None``
+# until one is taken. Reported by ``/strata/status`` and by the ensure body so an
+# operator can reconstruct afterwards whether a start had room; it never gates
+# anything (see the module docstring). Every record carries its own timestamp, so
+# a stale number cannot be mistaken for the current one.
+_last_vram_measurement: dict | None = None
 
 # Serializes ensure and release. A release that waits for an in-flight start to
 # finish is honest ("stop it, then report the truth"); a release racing the
@@ -1042,6 +1079,9 @@ def _snapshot(*, up: bool) -> dict:
     cannot be proven, so it is not attributed to the catalog. ``configured`` says
     whether a body-less ensure can resolve a profile at all (see
     :func:`_profile_report`, which also reports the candidates that decide it).
+    ``vram_before_unload`` carries the last pre-unload measurement — per card and
+    in total, or ``null`` with a ``reason`` — and is ``None`` until one is taken
+    (see the module docstring).
     """
     try:
         idle_seconds: float | None = _idle_seconds()
@@ -1070,7 +1110,163 @@ def _snapshot(*, up: bool) -> dict:
         # "down" cannot tell a crash from an idle release, and on 2026-12-11 that
         # ambiguity cost two consumers a morning of forensics.
         "last_exit": getattr(_process, "last_exit", None),
+        # The free VRAM measured immediately before the last llama-server unload.
+        # Diagnostics only: no start gates, refuses or waits on it; it exists so an
+        # operator can reconstruct afterwards whether a start had room (caretaker#39).
+        "vram_before_unload": _last_vram_measurement,
     }
+
+
+def _vram_probe_timeout() -> float:
+    """Resolve the probe's budget; an unusable override falls back, never raises.
+
+    Deliberately not :func:`_env_float`: that raises ``StrataConfigError``, and a
+    measurement may never turn into a refused start. A typo in this knob costs the
+    operator a warning line, not their chat engine. The ceiling is part of the
+    same rule: an enormous budget would let a diagnostic hold the lifecycle lock,
+    which is the one thing this measurement must never do.
+    """
+    raw = _env("CARETAKER_STRATA_VRAM_PROBE_TIMEOUT")
+    if not raw:
+        return DEFAULT_VRAM_PROBE_TIMEOUT
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or value <= 0 or value > MAX_VRAM_PROBE_TIMEOUT:
+        logger.warning(
+            "invalid CARETAKER_STRATA_VRAM_PROBE_TIMEOUT=%r; using %gs (allowed: > 0 and <= %gs)",
+            raw,
+            DEFAULT_VRAM_PROBE_TIMEOUT,
+            MAX_VRAM_PROBE_TIMEOUT,
+        )
+        return DEFAULT_VRAM_PROBE_TIMEOUT
+    return value
+
+
+def _vram_stamp() -> str:
+    """The measurement's own timestamp, in the shape ``last_exit`` uses."""
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _unmeasured_vram(at: str, reason: str) -> dict:
+    """A failed measurement: null per-card and total, plus the reason.
+
+    Never a guess and never a partial number: a per-card failure cannot be turned
+    into an honest total. The caller reports this verbatim, and the start it
+    preceded proceeds exactly as it would have without the probe.
+    """
+    logger.info("strata: free VRAM before the unload was not measured: %s", reason)
+    return {"at": at, "cards": None, "total_free_mb": None, "reason": reason}
+
+
+async def _discard_probe_child(proc) -> None:
+    """Kill and reap a probe child that is no longer wanted.
+
+    Waiting on ``communicate()`` with a timeout leaves the child running on
+    expiry, and so does a cancellation, so both paths end here: signal it, then
+    reap it, or a wedged ``nvidia-smi`` leaves a zombie behind on every start. A
+    second cancellation during the reap is swallowed — the signal was already
+    delivered, the loop's child watcher takes the exit, and the caller re-raises
+    its own error.
+    """
+    try:
+        proc.kill()
+    except ProcessLookupError:
+        return  # already gone; nothing to reap
+    except Exception as exc:  # noqa: BLE001 — cleanup never becomes the failure
+        logger.debug("strata: could not kill the VRAM probe: %r", exc)
+    try:
+        await proc.wait()
+    except asyncio.CancelledError:
+        pass
+
+
+async def _measure_free_vram() -> dict:
+    """Measure free VRAM per card, or report why that was impossible.
+
+    Returns ``{"at", "cards": [{"index", "free_mb"}...], "total_free_mb",
+    "reason": None}`` on success, and ``{"at", "cards": None, "total_free_mb":
+    None, "reason": "<why>"}`` when there is nothing to report honestly: a missing
+    ``nvidia-smi``, a non-zero exit, a timeout, unparsable output, or a run that
+    named no GPU at all.
+
+    Diagnostics only (caretaker#39), so a failure is reported rather than raised:
+    nothing downstream branches on this number, and an ensure must never become a
+    refusal because a diagnostic could not be read. Cancellation is the exception
+    — it propagates, after the child is killed and reaped, because a cancelled
+    request must not finish as if it had succeeded.
+    """
+    at = _vram_stamp()
+    timeout_s = _vram_probe_timeout()
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *VRAM_PROBE_ARGV,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+    except Exception as exc:  # noqa: BLE001 — a host without nvidia-smi is a reason
+        return _unmeasured_vram(at, f"could not run nvidia-smi ({exc})")
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
+    except TimeoutError:
+        await _discard_probe_child(proc)
+        return _unmeasured_vram(at, f"nvidia-smi did not answer within {timeout_s:g}s")
+    except BaseException:
+        # Cancellation and interrupts included: the child must not outlive us.
+        await _discard_probe_child(proc)
+        raise
+    if proc.returncode != 0:
+        return _unmeasured_vram(at, f"nvidia-smi exited with status {proc.returncode}")
+    free: list[int] = []
+    for line in out.decode(errors="replace").splitlines():
+        value = line.strip()
+        if not value:
+            continue
+        try:
+            megabytes = int(value)
+        except ValueError:
+            return _unmeasured_vram(
+                at, f"nvidia-smi reported a non-numeric free value: {value!r}"
+            )
+        if megabytes < 0:
+            return _unmeasured_vram(
+                at, f"nvidia-smi reported a negative free value: {megabytes}"
+            )
+        free.append(megabytes)
+    if not free:
+        return _unmeasured_vram(at, "nvidia-smi reported no GPU")
+    return {
+        "at": at,
+        "cards": [
+            {"index": index, "free_mb": megabytes}
+            for index, megabytes in enumerate(free)
+        ],
+        "total_free_mb": sum(free),
+        "reason": None,
+    }
+
+
+async def _record_vram_before_unload() -> None:
+    """Take the diagnostic measurement and keep it for the body and ``/status``.
+
+    Called immediately *before* the unload: afterwards the number is not
+    reconstructable, because the memory it describes is exactly what the unload
+    frees. It blocks nothing — the probe carries its own budget, and an error it
+    somehow still raises becomes a ``reason`` in the record instead of a refused
+    start (the unload that follows runs unconditionally either way). It does run
+    under the lifecycle lock, which is precisely why the budget is short: a
+    diagnostic may delay a start by its own timeout, never by a hung tool.
+    """
+    global _last_vram_measurement
+    try:
+        _last_vram_measurement = await _measure_free_vram()
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 — observability must block nothing
+        _last_vram_measurement = _unmeasured_vram(
+            _vram_stamp(), f"measurement failed ({exc})"
+        )
 
 
 def _preflight_launch(proc) -> None:
@@ -1099,6 +1295,11 @@ async def _unload_llama() -> None:
     # Resolved outside the ``try``: a missing accessor is already a typed refusal,
     # and wrapping it would bury that message under "did not unload".
     manager = _manager()
+    # Measure first, and only then unload: the free VRAM at this moment cannot be
+    # reconstructed afterwards, and it is the number that explains whether this
+    # start had room. Diagnostics only — the unload below is unconditional and
+    # never waits on, gates on or refuses because of it.
+    await _record_vram_before_unload()
     try:
         await manager.unload()
     except Exception as exc:  # any failure means the engine may still be running

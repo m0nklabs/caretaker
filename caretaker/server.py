@@ -399,7 +399,12 @@ async def stt_status_route() -> dict:
 # ── Strata engine lifecycle — see caretaker/strata.py (issue #36) ──
 @app.get("/strata/status", dependencies=[Depends(require_caretaker_key)])
 async def strata_status_route() -> dict:
-    """Strata engine state: readiness, resolved model/profile, idle timer and pid."""
+    """Strata engine state: readiness, resolved model/profile, idle timer, pid.
+
+    Also the last free-VRAM measurement taken before an unload
+    (``vram_before_unload``), so an operator can reconstruct after the fact why a
+    start did or did not have room.
+    """
     return await _strata.status_strata()
 
 
@@ -412,6 +417,11 @@ async def strata_ensure_route(request: Request) -> JSONResponse:
     generates for it. Without a body the catalog must resolve to exactly one
     strata-capable model — a second one is a typed refusal that names the
     candidates, never a silent pick.
+
+    The answer carries ``vram_before_unload``: the free VRAM measured per card
+    and in total immediately before llama-server is unloaded. Diagnostics only —
+    nothing gates, refuses or waits on it, and a failed measurement is ``null``
+    with a ``reason`` (caretaker#39).
     """
     raw = await request.body()
     model: str | None = None
