@@ -460,11 +460,42 @@ async def test_hot_reload_rejects_non_string_alias_target(
 # the validation gate must ask each kind for its own required fields. Accepted
 # here means "published by the hot-reload", which is what keeps a valid Strata
 # model from being silently dropped from the running daemon's config.
+#
+# The accepted shape is the one the PROFILE GENERATOR needs, not a looser one
+# (caretaker#52): ``model`` and ``data_dir`` name the entry, and ``cwd`` and
+# ``tokenizer`` are the engine inputs ``generate_profile`` refuses to run without;
+# ``gpu`` and ``layer_split`` are copied into the profile verbatim, so the
+# generator requires them to be present (any value). An entry the gate publishes
+# and the generator refuses is a model the daemon announces as available and only
+# fails when a client asks for it.
+STRATA_BLOCK = {
+    "model": "UD-Q4_K_XL",
+    "data_dir": "/srv/strata/models/qwen4-gguf",
+    "cwd": "/srv/strata/control",
+    "tokenizer": "/srv/strata/models/qwen4-gguf/tokenizer",
+    "gpu": [0, 1],
+    "layer_split": "18",
+}
 MODEL_STRATA = {
     "kind": "strata",
     "engine": "strata",
-    "strata": {"data_dir": "/srv/strata/models/qwen4-gguf"},
+    "strata": dict(STRATA_BLOCK),
 }
+
+
+def _flat_strata(**strata: object) -> dict:
+    """A complete flat ``kind: strata`` entry, one ``strata`` field changed per case.
+
+    ``None`` removes the field, so one helper builds the complete entry and every
+    one-field-missing case without a second copy of the block drifting from it.
+    """
+    block = dict(STRATA_BLOCK)
+    for field, value in strata.items():
+        if value is None:
+            block.pop(field)
+        else:
+            block[field] = value
+    return {"kind": "strata", "engine": "strata", "strata": block}
 
 
 async def test_hot_reload_accepts_a_strata_entry_without_path(
@@ -517,11 +548,26 @@ async def test_hot_reload_still_rejects_an_explicit_llama_entry_without_path(
 @pytest.mark.parametrize(
     ("entry", "missing_field"),
     [
-        ({"kind": "strata", "strata": {"data_dir": "/srv/strata/models/qwen4"}}, "engine"),
-        ({"kind": "strata", "engine": "   ", "strata": {"data_dir": "/srv/x"}}, "engine"),
-        ({"kind": "strata", "engine": "strata"}, "strata.data_dir"),
-        ({"kind": "strata", "engine": "strata", "strata": {"data_dir": "  "}}, "strata.data_dir"),
-        ({"kind": "strata", "engine": "strata", "strata": "not-a-mapping"}, "strata.data_dir"),
+        # The entry's engine discriminator: absent, then blank.
+        ({"kind": "strata", "strata": dict(STRATA_BLOCK)}, "'engine'"),
+        ({**_flat_strata(), "engine": "   "}, "'engine'"),
+        # Every ``strata`` field the profile generator refuses an entry without.
+        (_flat_strata(model=None), "'strata.model'"),
+        (_flat_strata(model="  "), "'strata.model'"),
+        (_flat_strata(data_dir=None), "'strata.data_dir'"),
+        (_flat_strata(cwd=None), "'strata.cwd'"),
+        (_flat_strata(cwd="   "), "'strata.cwd'"),
+        (_flat_strata(tokenizer=None), "'strata.tokenizer'"),
+        # Copied verbatim into the profile, so only presence is required ...
+        (_flat_strata(gpu=None), "'strata.gpu'"),
+        (_flat_strata(layer_split=None), "'strata.layer_split'"),
+        # ... and a blank string is absence, not a value (that is the generator's
+        # ``_require_present`` rule, mirrored here on purpose).
+        (_flat_strata(layer_split="   "), "'strata.layer_split'"),
+        # A block that cannot be read at all is one structural refusal, not one per
+        # unreachable field.
+        ({"kind": "strata", "engine": "strata"}, "no mapping 'strata' block"),
+        ({"kind": "strata", "engine": "strata", "strata": "not-a-mapping"}, "no mapping"),
     ],
 )
 async def test_hot_reload_rejects_a_strata_entry_missing_a_required_field(
@@ -531,7 +577,14 @@ async def test_hot_reload_rejects_a_strata_entry_missing_a_required_field(
     entry: dict,
     missing_field: str,
 ) -> None:
-    """A Strata entry needs ``engine`` AND ``strata.data_dir``; name the field."""
+    """A Strata entry needs what the generator needs, and the error names the field.
+
+    Parity with ``caretaker.strata_profile`` is the point (caretaker#52): before
+    this, only ``engine`` and ``strata.data_dir`` were gated, so a config missing
+    ``strata.model``/``cwd``/``tokenizer`` was published as available and failed
+    later as ``strata_profile_invalid`` — when a client asked for the model, not
+    when the operator saved the file.
+    """
     proc = FakeServerProcess()
     mgr = _make_manager(tmp_path, process=proc, models={"minimal": dict(MODEL_A)})
     cfg = tmp_path / "models.local.settings.yaml"
@@ -591,8 +644,7 @@ MODEL_ENGINES = {
         "llama": {"path": "/home/flip/models/qwen4/qwen4-35b-a3b-Q4_K_M.gguf", "ngl": 99},
         "strata": {
             "engine": "strata",
-            "strata": {"data_dir": "/srv/strata/models/qwen4-gguf"},
-            "model": "UD-Q4_K_XL",
+            "strata": dict(STRATA_BLOCK),
         },
     },
 }
@@ -618,6 +670,47 @@ async def test_hot_reload_publishes_a_valid_engines_entry(
     assert not any("hot-reload rejected" in record.getMessage() for record in caplog.records), [
         record.getMessage() for record in caplog.records
     ]
+
+
+async def test_hot_reload_rejects_an_engines_strata_variant_missing_a_required_field(
+    tmp_path: Path, patch_paths: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The nested form is held to the same rulebook: no engine inputs, no publish.
+
+    ``_engines_errors`` routes each variant through ``_kind_field_errors``, so the
+    fixed flat rule above also fixes the ``engines.strata`` variant (caretaker#52).
+    The message names the variant AND the missing field, which is what makes the
+    refusal actionable.
+    """
+    proc = FakeServerProcess()
+    mgr = _make_manager(tmp_path, process=proc, models={"minimal": dict(MODEL_A)})
+    cfg = tmp_path / "models.local.settings.yaml"
+    tick = [time.time_ns()]
+    await mgr.switch_model("minimal")
+
+    broken = {
+        "engines": {
+            "strata": {
+                "engine": "strata",
+                "strata": {
+                    key: value for key, value in STRATA_BLOCK.items() if key != "cwd"
+                },
+            }
+        }
+    }
+    _set_models_file(tmp_path, {"minimal": dict(MODEL_A), "qwen4-35b-a3b": broken})
+    _bump_mtime(cfg, tick)
+    with caplog.at_level(logging.WARNING, logger="caretaker.manager"):
+        await mgr.switch_model("minimal")
+
+    assert mgr.models == {"minimal": MODEL_A}, "an incomplete strata variant must not publish"
+    rejected = [record.getMessage() for record in caplog.records]
+    assert any(
+        "hot-reload rejected" in message
+        and "engine 'strata'" in message
+        and "'strata.cwd'" in message
+        for message in rejected
+    ), rejected
 
 
 async def test_hot_reload_rejects_an_invalid_engines_entry_and_keeps_the_running_config(
