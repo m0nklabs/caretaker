@@ -163,6 +163,33 @@ def no_basalt_version_probe(monkeypatch):
     monkeypatch.setattr(basalt, "_version_probe", _no_version)
 
 
+@pytest.fixture(autouse=True)
+def isolated_basalt_installation(monkeypatch, tmp_path):
+    """No unit test may resolve the basalt defaults against this host's installation.
+
+    The basalt paths derive from ``CARETAKER_BASALT_BIN`` (caretaker#68), so on a host
+    where basalt is installed they are *real* paths. A test of another engine's ensure
+    reaches them — ``strata`` releases a resident basalt before it starts (caretaker#54)
+    and that release probes the configured port — so without this fixture the suite
+    would read the host config and open a real socket, and its result would depend on
+    which host it ran on. Each test therefore gets a synthetic installation root that
+    does not exist: the engine reads as not configured, which is the portable case.
+
+    Tests that pin the defaults themselves (``test_basalt_lifecycle.py``) set
+    ``CARETAKER_BASALT_BIN`` on top of this fixture; nothing here overrides them.
+    """
+    monkeypatch.setenv(
+        "CARETAKER_BASALT_BIN", str(tmp_path / "basalt-external" / "bin" / "basalt")
+    )
+    for name in (
+        "CARETAKER_BASALT_CWD",
+        "CARETAKER_BASALT_CONFIG",
+        "CARETAKER_BASALT_PYTHONPATH",
+        "CARETAKER_BASALT_BASE_URL",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
 @pytest.fixture
 def allow_test_listener(io_guard):
     """Register a test-created listener until fixture teardown; never whitelist ports."""

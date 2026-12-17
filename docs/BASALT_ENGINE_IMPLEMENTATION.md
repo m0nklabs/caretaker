@@ -82,11 +82,15 @@ dying tree.
 Every value is environment-driven with a documented default; the port is read from the
 engine's own JSON config so there is one source of truth for it.
 
+The default layout is one installation root, `<root>`, with the launcher in `bin/` and
+everything else beside it — `<root>/bin/basalt`, `<root>/basalt_config.json`,
+`<root>/.venv/`. Derived defaults hang off that root, never off `bin/` (caretaker#68).
+
 | variable | default | meaning |
 |---|---|---|
 | `CARETAKER_BASALT_BIN` | `/home/flip/basalt/bin/basalt` | the launcher |
-| `CARETAKER_BASALT_CONFIG` | `<bin dir>/basalt_config.json` | its JSON config |
-| `CARETAKER_BASALT_CWD` | `<bin dir>` | working directory of the launcher |
+| `CARETAKER_BASALT_CWD` | `<root>` (the binary's grandparent directory) | working directory of the launcher |
+| `CARETAKER_BASALT_CONFIG` | `<root>/basalt_config.json` (follows `CWD` when that is set) | its JSON config |
 | `CARETAKER_BASALT_PYTHONPATH` | `<cwd>/.venv/lib/python3.14/site-packages` | required: the binary embeds CPython |
 | `CARETAKER_BASALT_BASE_URL` | derived from `server.host`/`server.port` | override for a test listener |
 | `CARETAKER_BASALT_IDLE_SECONDS` | `900` | release after this long without an ensure; `0` disables |

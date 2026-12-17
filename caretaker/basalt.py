@@ -94,6 +94,16 @@ class BasaltLifecycleError(RuntimeError):
 # Every path, port and timeout is resolved from the environment with a documented
 # default: this host's layout is a default, not a fact baked into the code, and a
 # second basalt installation must be configurable without editing this module.
+#
+# The default layout is one installation root, the one the engine ships and this host
+# uses (caretaker#68):
+#
+#     <root>/bin/basalt           the launcher this module starts
+#     <root>/basalt_config.json   the config the supervisor reads
+#     <root>/.venv/…              the embedded interpreter's packages
+#
+# ``bin/`` holds executables only, so every derived default hangs off the root and a
+# second installation is a ``CARETAKER_BASALT_BIN`` change.
 
 
 def _env(name: str, default: str = "") -> str:
@@ -132,16 +142,41 @@ def binary_path() -> Path:
     return Path(_env("CARETAKER_BASALT_BIN", "/home/flip/basalt/bin/basalt")).expanduser().resolve()
 
 
-def config_path() -> Path:
-    """The JSON config the supervisor reads; its ``server`` block decides the port."""
+def working_dir() -> Path:
+    """The engine's home: the supervisor's cwd, and the root every derived path hangs off.
+
+    ``basalt serve`` resolves the relative paths in its own config against this
+    directory, and the installation keeps its data next to it. The documented layout
+    therefore puts it at the *installation root*, one level above ``bin/``
+    (caretaker#68)::
+
+        <root>/bin/basalt           the launcher
+        <root>/basalt_config.json   its config (see :func:`config_path`)
+        <root>/.venv/…              its embedded interpreter (see :func:`python_path`)
+
+    Before caretaker#68 the default was ``binary_path().parent`` — ``bin/``, which in
+    that layout holds executables only — so a zero-config launch ran the engine from
+    ``bin/`` and looked for ``bin/basalt_config.json``, and a correctly installed host
+    reported ``basalt_not_configured`` on its first status read.
+    """
     return Path(
-        _env("CARETAKER_BASALT_CONFIG", str(binary_path().parent / "basalt_config.json"))
+        _env("CARETAKER_BASALT_CWD", str(binary_path().parent.parent))
     ).expanduser().resolve()
 
 
-def working_dir() -> Path:
-    """The supervisor's cwd: ``basalt serve`` resolves relative paths against it."""
-    return Path(_env("CARETAKER_BASALT_CWD", str(binary_path().parent))).expanduser().resolve()
+def config_path() -> Path:
+    """The JSON config the supervisor reads; its ``server`` block decides the port.
+
+    Derived from :func:`working_dir` — ``<root>/basalt_config.json`` — because that is
+    where the engine keeps it when it is started by hand: ``cd <root> && ./bin/basalt
+    serve --config basalt_config.json``. Deriving from the same root as the other
+    defaults keeps one notion of "the installation" instead of two that can disagree,
+    so a ``CARETAKER_BASALT_CWD`` override moves the config default with it.
+    ``CARETAKER_BASALT_CONFIG`` still wins whenever it is set.
+    """
+    return Path(
+        _env("CARETAKER_BASALT_CONFIG", str(working_dir() / "basalt_config.json"))
+    ).expanduser().resolve()
 
 
 def python_path() -> str:
@@ -149,6 +184,8 @@ def python_path() -> str:
 
     The engine binary embeds its own CPython and imports ``serve.server``; without
     this it cannot start at all (measured: an immediate ``ModuleNotFoundError``).
+    The default follows the installation root (see :func:`working_dir`), which is
+    where ``.venv`` lives in the documented layout.
     """
     default = str(working_dir() / ".venv" / "lib" / "python3.14" / "site-packages")
     raw = _env("CARETAKER_BASALT_PYTHONPATH", default)
