@@ -230,6 +230,14 @@ VRAM_PROBE_ARGV = (
 DEFAULT_VRAM_PROBE_TIMEOUT = 2.0
 MAX_VRAM_PROBE_TIMEOUT = 30.0
 
+# How long the cleanup waits for a killed probe child to actually exit. A killed
+# process is reaped in milliseconds; one stuck in uninterruptible kernel I/O (a
+# wedged GPU-driver ioctl leaves it in D state) ignores SIGKILL until that call
+# returns, which can be never. The wait is therefore bounded and the child is left
+# to the loop's child watcher: a diagnostic may not hold the lifecycle lock, and
+# the exit is collected whenever it lands.
+PROBE_REAP_TIMEOUT = 1.0
+
 
 @dataclass(frozen=True)
 class _StartTarget:
@@ -1161,14 +1169,22 @@ def _unmeasured_vram(at: str, reason: str) -> dict:
 
 
 async def _discard_probe_child(proc) -> None:
-    """Kill and reap a probe child that is no longer wanted.
+    """Kill a probe child that is no longer wanted, and wait for it only briefly.
 
     Waiting on ``communicate()`` with a timeout leaves the child running on
     expiry, and so does a cancellation, so both paths end here: signal it, then
-    reap it, or a wedged ``nvidia-smi`` leaves a zombie behind on every start. A
-    second cancellation during the reap is swallowed — the signal was already
-    delivered, the loop's child watcher takes the exit, and the caller re-raises
-    its own error.
+    collect the exit so a killed ``nvidia-smi`` does not stay a zombie.
+
+    The reap is **bounded** (PR #87 review, finding 1). A process stuck in
+    uninterruptible kernel I/O — a wedged GPU-driver ioctl leaves it in D state —
+    does not die on SIGKILL until that call returns, which may be never; an
+    unbounded ``wait()`` here would sit before ``manager.unload()`` while holding
+    the lifecycle lock, so the probe's own timeout would bound nothing. Instead
+    the child is abandoned to the loop's child watcher, which collects the exit
+    whenever it does arrive; nothing is leaked, and nothing waits for it.
+
+    A cancellation during the reap is swallowed for the same reason: the signal
+    was already delivered, and the caller re-raises its own error.
     """
     try:
         proc.kill()
@@ -1177,7 +1193,13 @@ async def _discard_probe_child(proc) -> None:
     except Exception as exc:  # noqa: BLE001 — cleanup never becomes the failure
         logger.debug("strata: could not kill the VRAM probe: %r", exc)
     try:
-        await proc.wait()
+        await asyncio.wait_for(proc.wait(), timeout=PROBE_REAP_TIMEOUT)
+    except TimeoutError:
+        logger.debug(
+            "strata: the VRAM probe child survived SIGKILL within %gs — leaving "
+            "its exit to the child watcher",
+            PROBE_REAP_TIMEOUT,
+        )
     except asyncio.CancelledError:
         pass
 

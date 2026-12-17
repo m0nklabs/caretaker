@@ -46,7 +46,9 @@ class _ProbeChild:
 
     ``silent`` is the wedged-probe case: ``communicate()`` only returns once the
     probe itself kills the child, which is how a timeout and a cancellation are
-    told apart from a child that merely left something to read.
+    told apart from a child that merely left something to read. ``stubborn`` is the
+    unkillable case: ``kill()`` records the signal but the child never exits, the
+    shape a process stuck in uninterruptible GPU-driver I/O has.
     """
 
     pid = 4310
@@ -57,10 +59,12 @@ class _ProbeChild:
         returncode: int = 0,
         *,
         silent: bool = False,
+        stubborn: bool = False,
     ) -> None:
         self._stdout = stdout
         self.returncode = returncode
         self.silent = silent
+        self.stubborn = stubborn
         self.kills = 0
         self.waits = 0
         self._killed = asyncio.Event()
@@ -73,11 +77,12 @@ class _ProbeChild:
     def kill(self) -> None:
         self.kills += 1
         self.returncode = -signal.SIGKILL
-        self._killed.set()
+        if not self.stubborn:  # an unkillable child ignores the signal for good
+            self._killed.set()
 
     async def wait(self) -> int | None:
         self.waits += 1
-        if self.silent and not self._killed.is_set():
+        if (self.silent or self.stubborn) and not self._killed.is_set():
             await self._killed.wait()
         return self.returncode
 
@@ -310,6 +315,41 @@ async def test_a_cancelled_probe_leaves_no_child_running(spawner):
     assert task.cancelled()
     assert child.kills == 1, "a cancelled probe must still kill its child"
     assert child.waits >= 1
+
+
+async def test_a_child_that_ignores_sigkill_does_not_stall_the_probe(spawner, monkeypatch):
+    """A D-state ``nvidia-smi`` must not hold the lifecycle lock open (PR #87 review, 1).
+
+    ``kill()`` only *sends* SIGKILL: a process wedged in uninterruptible GPU-driver
+    I/O stays until that call returns, so an unbounded ``wait()`` in the cleanup
+    would outlive the probe's own timeout and sit in front of ``manager.unload()``.
+    """
+    monkeypatch.setenv("CARETAKER_STRATA_VRAM_PROBE_TIMEOUT", "0.01")
+    monkeypatch.setattr(strata, "PROBE_REAP_TIMEOUT", 0.01)
+    child = spawner(_ProbeChild(silent=True, stubborn=True))
+
+    started = time.monotonic()
+    measurement = await strata._measure_free_vram()
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 1.0, "the cleanup must not wait for an unkillable child"
+    assert child.kills == 1
+    assert measurement["cards"] is None
+    assert "did not answer within" in measurement["reason"]
+
+
+async def test_the_cleanup_is_bounded_when_the_child_never_exits(monkeypatch):
+    """The reap gives up on its own budget and leaves the exit to the child watcher."""
+    child = _ProbeChild(stubborn=True)
+    monkeypatch.setattr(strata, "PROBE_REAP_TIMEOUT", 0.01)
+
+    started = time.monotonic()
+    await strata._discard_probe_child(child)  # must return, not hang
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 1.0
+    assert child.kills == 1
+    assert child.waits == 1, "the child was waited for — just not without a bound"
 
 
 async def test_an_unexpected_error_becomes_a_reason_not_a_refusal(monkeypatch):
