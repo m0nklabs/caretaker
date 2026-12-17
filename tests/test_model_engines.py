@@ -40,6 +40,20 @@ from caretaker.manager_llamacpp import (
 
 LLAMA_PATH = "/home/flip/models/qwen4/qwen4-35b-a3b-Q4_K_M.gguf"
 STRATA_DATA_DIR = "/home/flip/models/strata"
+# The complete ``strata`` block. ``model`` and ``data_dir`` name the entry; ``cwd``
+# and ``tokenizer`` are the engine's own start inputs, and ``gpu``/``layer_split``
+# are copied into the profile verbatim (so they only have to be present). The
+# profile generator refuses an entry that lacks any of them, so the gate refuses it
+# too (caretaker#52). ``tests/test_strata_gate_parity.py`` pins this against the
+# generator itself.
+STRATA_BLOCK = {
+    "model": "UD-Q4_K_XL",
+    "data_dir": STRATA_DATA_DIR,
+    "cwd": "/home/flip/strata/control",
+    "tokenizer": f"{STRATA_DATA_DIR}/packs/qwen4-35b-a3b/tokenizer",
+    "gpu": [0, 1],
+    "layer_split": "18",
+}
 
 # The historical shape every existing models file uses: no ``engines`` at all.
 FLAT = {"path": LLAMA_PATH, "context": 32768}
@@ -48,7 +62,7 @@ FLAT = {"path": LLAMA_PATH, "context": 32768}
 FLAT_STRATA = {
     "kind": "strata",
     "engine": "strata",
-    "strata": {"data_dir": STRATA_DATA_DIR},
+    "strata": dict(STRATA_BLOCK),
 }
 
 # The issue's example, verbatim in structure: one name, two engines, an explicit
@@ -59,9 +73,7 @@ QWEN4 = {
         "llama": {"path": LLAMA_PATH, "ngl": 99, "kv_type": "q8_0"},
         "strata": {
             "engine": "strata",
-            "strata": {"data_dir": STRATA_DATA_DIR},
-            "model": "UD-Q4_K_XL",
-            "gpu": [0, 1],
+            "strata": dict(STRATA_BLOCK),
             "context": 262144,
         },
     },
@@ -69,8 +81,7 @@ QWEN4 = {
 
 STRATA_VARIANT = {
     "engine": "strata",
-    "strata": {"data_dir": STRATA_DATA_DIR},
-    "model": "UD-Q4_K_XL",
+    "strata": dict(STRATA_BLOCK),
 }
 
 NAME = "qwen4-35b-a3b"
@@ -196,8 +207,14 @@ def test_known_engines_are_the_closed_set_the_issue_names() -> None:
 
 
 # ------------------------------------- (f) a strata variant obeys the #43 rulebook
+def _strata_variant_without(field: str) -> dict:
+    """The complete variant with one required ``strata`` field removed."""
+    block = {key: value for key, value in STRATA_BLOCK.items() if key != field}
+    return {"engine": "strata", "strata": block}
+
+
 def test_strata_variant_without_data_dir_reports_the_kind_error() -> None:
-    broken = {"engines": {"strata": {"engine": "strata"}}}
+    broken = {"engines": {"strata": _strata_variant_without("data_dir")}}
     errors = _errors({NAME: broken})
     assert any(
         "strata.data_dir" in error and "engine 'strata'" in error for error in errors
@@ -205,7 +222,7 @@ def test_strata_variant_without_data_dir_reports_the_kind_error() -> None:
 
 
 def test_strata_variant_without_engine_reports_the_kind_error() -> None:
-    broken = {"engines": {"strata": {"strata": {"data_dir": STRATA_DATA_DIR}}}}
+    broken = {"engines": {"strata": {"strata": dict(STRATA_BLOCK)}}}
     errors = _errors({NAME: broken})
     assert any(
         "engine 'strata'" in error and "'engine'" in error for error in errors

@@ -956,7 +956,11 @@ def _is_non_empty_string(value: object) -> bool:
 #       default_engine: llama
 #       engines:
 #         llama: {path: ..., ngl: 99}
-#         strata: {engine: strata, strata: {data_dir: ...}, model: UD-Q4_K_XL}
+#         strata:
+#           engine: strata
+#           # every field the profile generator requires: STRATA_REQUIRED_*_FIELDS
+#           strata: {model: ..., data_dir: ..., cwd: ..., tokenizer: ...,
+#                    gpu: [...], layer_split: ...}
 #
 # The identity the rest of the system keys on is ``(name, engine)`` — never the
 # file that declared the entry — so the future second models file
@@ -972,6 +976,20 @@ DEFAULT_MODEL_ENGINE = "llama"
 # is URL-safe in a path segment (RFC 3986), shell-safe, and absent from every
 # model name — see issue #46 for the alternatives that collide.
 MODEL_ID_ENGINE_SEPARATOR = "@"
+# The ``strata`` block fields ``caretaker.strata_profile`` refuses an entry
+# without, in the two kinds the generator itself asks for. ``model`` and
+# ``data_dir`` are the entry's identity and ``cwd``/``tokenizer`` are engine
+# inputs: all four are required as non-empty strings. ``gpu`` and ``layer_split``
+# are copied into the profile verbatim, so the generator only requires them to be
+# present — an absent, ``null`` or blank value is refused rather than defaulted.
+# The generator is the stricter truth — it also refuses a missing ``engine`` on
+# the entry itself and a non-mapping ``strata`` block — so the gate below asks for
+# exactly these lists. A field the generator starts requiring must be added here,
+# or a config that can only fail at generation gets published as available
+# (caretaker#52); ``tests/test_strata_gate_parity.py`` pins both lists against the
+# generator rather than trusting this comment.
+STRATA_REQUIRED_STRING_FIELDS: tuple[str, ...] = ("model", "data_dir", "cwd", "tokenizer")
+STRATA_REQUIRED_PRESENT_FIELDS: tuple[str, ...] = ("gpu", "layer_split")
 
 
 def parse_model_id(model_id: str) -> tuple[str, str | None]:
@@ -1122,11 +1140,19 @@ def _kind_field_errors(label: str, entry: dict, *, kind: str) -> list[str]:
     variant broke (``model entry 'x' engine 'strata'``). Both forms reach the
     same rules: a ``strata`` variant is a ``strata`` entry.
 
-    ``llama`` requires a GGUF ``path``; ``strata`` requires ``engine`` and
-    ``strata.data_dir`` and has no ``path`` at all; ``basalt`` requires nothing because
-      its engine reads its own config, and anything else is refused
+    ``llama`` requires a GGUF ``path``; ``strata`` has no ``path`` at all and
+    requires ``engine`` plus the ``strata`` fields the profile generator refuses
+    an entry without (:data:`STRATA_REQUIRED_STRING_FIELDS` and
+    :data:`STRATA_REQUIRED_PRESENT_FIELDS`); ``basalt`` requires nothing
+    because its engine reads its own config, and anything else is refused
     rather than silently defaulted — a typo must not turn a Strata model into a
     llama entry that then fails at switch time.
+
+    The strata field lists are parity with ``caretaker.strata_profile``, not a
+    second opinion: that module generates the run profile from this very block, so
+    an entry the gate accepts and the generator refuses is published into the
+    running catalogue as available and only fails when a client asks for it
+    (caretaker#52). The messages name the field, so the repair is a one-line edit.
     """
     errors: list[str] = []
     if kind == "llama":
@@ -1136,9 +1162,23 @@ def _kind_field_errors(label: str, entry: dict, *, kind: str) -> list[str]:
         if not _is_non_empty_string(entry.get("engine")):
             errors.append(f"{label} (kind: strata) has no non-empty string 'engine'")
         strata = entry.get("strata")
-        data_dir = strata.get("data_dir") if isinstance(strata, dict) else None
-        if not _is_non_empty_string(data_dir):
-            errors.append(f"{label} (kind: strata) has no non-empty string 'strata.data_dir'")
+        if not isinstance(strata, dict):
+            # One structural refusal instead of one per field: the block is the
+            # defect, and naming every absent key would hide that.
+            errors.append(f"{label} (kind: strata) has no mapping 'strata' block")
+            return errors
+        for field in STRATA_REQUIRED_STRING_FIELDS:
+            if not _is_non_empty_string(strata.get(field)):
+                errors.append(
+                    f"{label} (kind: strata) has no non-empty string 'strata.{field}'"
+                )
+        for field in STRATA_REQUIRED_PRESENT_FIELDS:
+            value = strata.get(field)
+            # Presence only, exactly like the generator's ``_require_present``:
+            # these values are copied verbatim, so any non-blank value (a list, a
+            # number, ``auto``) is acceptable and only absence is a defect.
+            if value is None or (isinstance(value, str) and not value.strip()):
+                errors.append(f"{label} (kind: strata) has no 'strata.{field}'")
     elif kind == "basalt":
         # A basalt variant names the engine and nothing else: the engine serves what its
         # own JSON config declares, so the catalogue has no launch fields to require. A
@@ -1157,8 +1197,9 @@ def _engines_errors(name: str, entry: dict) -> list[str]:
 
     The variant key IS the engine, so each variant is validated by the kind
     rulebook under its own key (``_kind_field_errors``): a ``strata`` variant
-    must carry ``engine`` + ``strata.data_dir`` exactly like a flat
-    ``kind: strata`` entry, and adds no parallel rule set.
+    must carry the same fields as a flat ``kind: strata`` entry (``engine`` plus
+    :data:`STRATA_REQUIRED_STRING_FIELDS` and
+    :data:`STRATA_REQUIRED_PRESENT_FIELDS`), and adds no parallel rule set.
 
     Two structural rules, both hard refusals at hot-reload:
 
@@ -1223,10 +1264,12 @@ def _config_validation_errors(loaded: config_mod.ModelsConfig) -> list[str]:
 
     The required fields depend on the entry's ``kind`` discriminator
     (``llama`` when absent, whose engine launches from a GGUF file):
-    ``llama`` requires ``path``; ``strata`` requires ``engine`` and
-    ``strata.data_dir`` and has no ``path`` at all. Anything else is refused
-    rather than silently defaulted — a typo must not turn a Strata model into
-    a llama entry that then fails at switch time.
+    ``llama`` requires ``path``; ``strata`` requires ``engine`` plus
+    :data:`STRATA_REQUIRED_STRING_FIELDS` and
+    :data:`STRATA_REQUIRED_PRESENT_FIELDS` in its ``strata`` block, and has no
+    ``path`` at all. Anything else is refused rather than silently defaulted — a
+    typo must not turn a Strata model into a llama entry that then fails at switch
+    time.
 
     An entry carrying ``engines`` (issue #46) is validated by
     :func:`_engines_errors` instead: each variant is a kind rulebook entry keyed
