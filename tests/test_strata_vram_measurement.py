@@ -68,6 +68,9 @@ class _ProbeChild:
         self.kills = 0
         self.waits = 0
         self._killed = asyncio.Event()
+        #: Set once ``wait()`` is in flight, so a test can land a cancellation
+        #: inside the cleanup instead of inside ``communicate()``.
+        self.wait_started = asyncio.Event()
 
     async def communicate(self) -> tuple[bytes, bytes]:
         if self.silent:
@@ -82,6 +85,7 @@ class _ProbeChild:
 
     async def wait(self) -> int | None:
         self.waits += 1
+        self.wait_started.set()
         if (self.silent or self.stubborn) and not self._killed.is_set():
             await self._killed.wait()
         return self.returncode
@@ -336,6 +340,31 @@ async def test_a_child_that_ignores_sigkill_does_not_stall_the_probe(spawner, mo
     assert child.kills == 1
     assert measurement["cards"] is None
     assert "did not answer within" in measurement["reason"]
+
+
+async def test_a_cancellation_during_the_timeout_cleanup_is_not_swallowed(
+    spawner, monkeypatch
+):
+    """A cancelled request must not continue into the unload (PR #87 review, 2).
+
+    The existing cancellation test lands inside ``communicate()``. This one lands
+    inside the *cleanup* that follows a timeout: swallowing it there would return
+    a failure record and let ``_record_vram_before_unload`` proceed into an unload
+    and a start as if the caller had not cancelled.
+    """
+    monkeypatch.setenv("CARETAKER_STRATA_VRAM_PROBE_TIMEOUT", "0.01")
+    # Keep the reap window open, so the cancellation lands in the cleanup itself.
+    monkeypatch.setattr(strata, "PROBE_REAP_TIMEOUT", 30.0)
+    child = spawner(_ProbeChild(silent=True, stubborn=True))
+    task = asyncio.create_task(strata._measure_free_vram())
+    await asyncio.wait_for(child.wait_started.wait(), timeout=5.0)  # the reap is in flight
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert task.cancelled(), "the cancellation must reach the caller"
+    assert child.kills == 1
 
 
 async def test_the_cleanup_is_bounded_when_the_child_never_exits(monkeypatch):

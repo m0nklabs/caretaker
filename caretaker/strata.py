@@ -1183,8 +1183,11 @@ async def _discard_probe_child(proc) -> None:
     the child is abandoned to the loop's child watcher, which collects the exit
     whenever it does arrive; nothing is leaked, and nothing waits for it.
 
-    A cancellation during the reap is swallowed for the same reason: the signal
-    was already delivered, and the caller re-raises its own error.
+    Cancellation is **propagated** (PR #87 review, finding 2): a request cancelled
+    while this reap runs must not return a failure record and let
+    :func:`_record_vram_before_unload` continue into an unload and a start as if
+    nothing happened. The signal is already delivered and the child watcher takes
+    the exit, so there is nothing to protect by swallowing it.
     """
     try:
         proc.kill()
@@ -1200,8 +1203,6 @@ async def _discard_probe_child(proc) -> None:
             "its exit to the child watcher",
             PROBE_REAP_TIMEOUT,
         )
-    except asyncio.CancelledError:
-        pass
 
 
 async def _measure_free_vram() -> dict:
@@ -1216,8 +1217,9 @@ async def _measure_free_vram() -> dict:
     Diagnostics only (caretaker#39), so a failure is reported rather than raised:
     nothing downstream branches on this number, and an ensure must never become a
     refusal because a diagnostic could not be read. Cancellation is the exception
-    — it propagates, after the child is killed and reaped, because a cancelled
-    request must not finish as if it had succeeded.
+    — it propagates, after the child is signalled (a cleanup that is itself
+    cancelled leaves the exit to the child watcher), because a cancelled request
+    must not finish as if it had succeeded.
     """
     at = _vram_stamp()
     timeout_s = _vram_probe_timeout()
