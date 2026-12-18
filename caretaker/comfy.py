@@ -717,10 +717,24 @@ def _stop_retry_max_s() -> float:
 
 
 def _stop_retry_delay() -> float:
-    """How long to wait before the next stop attempt, given the failures so far."""
+    """How long to wait before the next stop attempt, given the failures so far.
+
+    The exponent is bounded *before* the value is computed, not only afterwards:
+    ``2 ** 1024`` is an integer no float can hold, so computing it and capping the
+    product raises ``OverflowError`` on the 1,025th consecutive failure (about
+    seven days at the default ceiling). That error escaped the tick and left the
+    retry deadline expired, which put the watcher back on a stop attempt — and its
+    warnings — every 30 s (caretaker#28 review finding). Doubling stops at the
+    ceiling instead, so any failure count yields a bounded delay."""
     if _stop_failures <= 0:
         return 0.0
-    return min(_IDLE_WATCHER_PERIOD_S * 2 ** (_stop_failures - 1), _stop_retry_max_s())
+    ceiling = _stop_retry_max_s()
+    delay = _IDLE_WATCHER_PERIOD_S
+    doublings = 0
+    while delay < ceiling and doublings < _stop_failures - 1:
+        delay *= 2
+        doublings += 1
+    return min(delay, ceiling)
 
 
 def _record_stop_failure() -> None:

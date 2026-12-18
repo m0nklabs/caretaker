@@ -272,11 +272,55 @@ async def test_failed_stop_backs_off_instead_of_retrying_every_tick(monkeypatch,
     assert "next attempt in 60 s" in caplog.text
 
 
+@pytest.mark.asyncio
+async def test_stop_retry_survives_the_1025th_consecutive_failure(monkeypatch):
+    """caretaker#28 review finding (#88): cap the exponent before converting it.
+
+    ``2 ** 1024`` is an integer no float can hold, so the pre-fix
+    ``min(30.0 * 2 ** (failures - 1), ceiling)`` raised ``OverflowError`` on the
+    1,025th consecutive failure — roughly seven days at the default ceiling. The
+    error escaped the tick, so ``_record_stop_failure()`` never moved the retry
+    deadline and the watcher resumed a stop attempt (and its warnings) every
+    30 s: the very defect this change removes, seven days later.
+
+    Red on 2e877906 with ``OverflowError: int too large to convert to float``.
+    """
+    _env(monkeypatch, CARETAKER_COMFY_IDLE_SECONDS="5")
+
+    async def snap():
+        return {"queue_running": [], "queue_pending": []}
+
+    monkeypatch.setattr(comfy_mod, "_queue_snapshot", snap)
+
+    async def failed_stop():
+        return False
+
+    monkeypatch.setattr(comfy_mod, "stop_comfy", failed_stop)
+    comfy_mod._stop_failures = 1024  # 1,024 failures behind us: this is 1,025
+    comfy_mod._last_activity_monotonic = time.monotonic() - 60
+
+    assert await comfy_mod._idle_watcher_tick() == "stop_failed"
+    assert comfy_mod._stop_failures == 1025
+    # The deadline really moved: the ceiling bounds the wait, the tick backs off.
+    assert 595 < comfy_mod._stop_retry_not_before - time.monotonic() <= 600
+    assert await comfy_mod._idle_watcher_tick() == "backoff"
+
+
 def test_stop_retry_delay_caps_at_the_ceiling(monkeypatch):
     """The retry schedule is bounded, so a permanently broken command settles at
     one attempt (and one log pair) per ceiling instead of per tick."""
     _env(monkeypatch)
-    cases = ((0, 0.0), (1, 30.0), (2, 60.0), (5, 480.0), (6, 600.0), (40, 600.0))
+    cases = (
+        (0, 0.0),
+        (1, 30.0),
+        (2, 60.0),
+        (5, 480.0),
+        (6, 600.0),
+        (40, 600.0),
+        (1024, 600.0),
+        (1025, 600.0),  # the exponent where a float conversion used to overflow
+        (10**6, 600.0),
+    )
     for failures, expected in cases:
         monkeypatch.setattr(comfy_mod, "_stop_failures", failures)
         assert comfy_mod._stop_retry_delay() == expected
