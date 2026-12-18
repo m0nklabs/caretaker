@@ -2872,6 +2872,126 @@ async def test_an_inconclusive_readiness_probe_still_answers_busy(monkeypatch):
     assert order == [], "the refusal must not stop or start anything"
 
 
+async def test_a_cold_start_reserves_strata_even_when_it_reports_down(monkeypatch):
+    """A Strata that says "up: false" may still be loading, so reserve it anyway.
+
+    Without the reservation this request queues only on basalt's own lock and can
+    start on the same two cards while Strata is still allocating them (review 14).
+    """
+    from caretaker import strata as strata_mod
+
+    order: list[str] = []
+    _patch_a_start(monkeypatch, order)
+    reservations: list[float | None] = []
+    real_admission = strata_mod.admit_release
+
+    @contextlib.asynccontextmanager
+    async def spy_admission(wait_budget=None):
+        reservations.append(wait_budget)
+        async with real_admission(wait_budget) as release:
+            yield release
+
+    async def down():
+        return {"up": False}
+
+    async def stop_locked():
+        order.append("strata_release")
+        return {"ok": True}
+
+    monkeypatch.setattr(strata_mod, "admit_release", spy_admission)
+    monkeypatch.setattr(strata_mod, "status_strata", down)
+    monkeypatch.setattr(strata_mod, "_stop_locked", stop_locked)
+    monkeypatch.setattr(strata_mod, "_lifecycle_lock", asyncio.Lock())
+
+    result = await basalt_mod.ensure_basalt("qwen4-35b-a3b", wait_budget=60)
+
+    assert result["ok"] is True
+    assert len(reservations) == 1, "the Strata reservation must be taken on a cold start"
+    assert reservations[0] is not None and 0 < reservations[0] <= 60
+    assert "strata_release" not in order, "nothing was up, so nothing is stopped"
+    assert strata_mod._lifecycle_lock.locked() is False
+
+
+async def test_a_strata_probe_past_the_wake_deadline_is_not_ready(monkeypatch):
+    """An expired wake deadline is reported as not-ready, not swallowed as inconclusive."""
+    from caretaker import strata as strata_mod
+
+    order: list[str] = []
+    _patch_a_start(monkeypatch, order)
+
+    async def slow_strata():
+        await asyncio.sleep(1.0)
+        return {"up": True}
+
+    monkeypatch.setattr(strata_mod, "status_strata", slow_strata)
+    monkeypatch.setattr(basalt_mod, "ready_timeout", lambda: 0.1)
+
+    started = basalt_mod.time.monotonic()
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as caught:
+        await asyncio.wait_for(basalt_mod.ensure_basalt("qwen4-35b-a3b"), timeout=3.0)
+    elapsed = basalt_mod.time.monotonic() - started
+
+    assert caught.value.code == basalt_mod.CODE_NOT_READY
+    assert "wake deadline" in str(caught.value)
+    assert elapsed < 0.8, f"the probe was not bounded by the deadline ({elapsed:.2f}s)"
+    assert order == []
+
+
+async def test_a_spent_wake_budget_leaves_strata_serving(monkeypatch):
+    """The clock is checked after admission and before the only destructive step.
+
+    The orphan path is the one where nothing else would catch it: the port refusal is
+    deferred for our own orphan, so without this check the Strata stop runs and the
+    request then dies on its own deadline with the other engine already gone
+    (review 14).
+    """
+    from caretaker import strata as strata_mod
+
+    order: list[str] = []
+    _patch_a_start(monkeypatch, order)
+
+    async def up():
+        return {"up": True}
+
+    async def stop_locked():
+        order.append("strata_release")
+        return {"ok": True}
+
+    monkeypatch.setattr(strata_mod, "status_strata", up)
+    monkeypatch.setattr(strata_mod, "_stop_locked", stop_locked)
+    monkeypatch.setattr(strata_mod, "_lifecycle_lock", asyncio.Lock())
+    monkeypatch.setattr(basalt_mod, "ready_timeout", lambda: 0.1)
+    # An owned launcher that exited: its group survives, so the orphan cleanup (and the
+    # deferred port refusal) are in play.
+    dead = _FakeProcess(exits=True)
+    dead.returncode = 1
+    monkeypatch.setattr(basalt_mod, "_process", dead)
+    monkeypatch.setattr(basalt_mod, "_pgid", 4242)
+    monkeypatch.setattr(basalt_mod, "_owns_engine", True)
+    monkeypatch.setattr(basalt_mod, "_group_alive", lambda: True)
+
+    async def hold_briefly():
+        # Spend the wake deadline while the request waits for the module lock.
+        await basalt_mod._lock.acquire()
+        await asyncio.sleep(0.25)
+        basalt_mod._lock.release()
+
+    holder = asyncio.create_task(hold_briefly())
+    await asyncio.sleep(0.02)
+    try:
+        with pytest.raises(basalt_mod.BasaltLifecycleError) as caught:
+            await asyncio.wait_for(
+                basalt_mod.ensure_basalt("qwen4-35b-a3b", wait_budget=1.0), timeout=3.0
+            )
+    finally:
+        await holder
+
+    assert caught.value.code == basalt_mod.CODE_NOT_READY
+    assert order == [], "Strata was stopped for a start that could no longer happen"
+    assert strata_mod._lifecycle_lock.locked() is False
+    assert basalt_mod._lock.locked() is False
+
+
 async def test_a_slow_readiness_probe_cannot_delay_the_busy_answer(monkeypatch):
     """A held lock must be answered from the budget, not after a slow /v1/models.
 

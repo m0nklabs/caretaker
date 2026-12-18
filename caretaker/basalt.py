@@ -1188,13 +1188,11 @@ async def _strata_eviction_needed(
     A probe that cannot be answered answers False as well: an unprovable probe must
     not block a start.
 
-    The probes are bounded by the **admission budget**, never by the readiness
-    deadline alone: their answer only decides which reservations to take, so a slow
-    ``/v1/models`` must not spend a caller's whole readiness window before the lock
-    admission gets its turn (review 12). With the module lock held there is nothing
-    to learn that would change the answer — another basalt lifecycle is switching, and
-    what this request has to wait for is that lock — so the probe is skipped and the
-    ordered reservations decide.
+    The probes are bounded by **both** budgets: the admission allowance (their answer
+    only decides which reservations to take, so they must not spend a caller's whole
+    readiness window — review 12) and the readiness deadline (the start has to finish
+    inside it). This runs with the reservations already taken, so a busy lock has
+    already answered: reaching the probes means the admission succeeded.
     """
     from . import strata as _strata
 
@@ -1205,8 +1203,6 @@ async def _strata_eviction_needed(
         # ever get past — so assume the eviction may be needed and let the reservations
         # decide (they take no time when the locks are free, and stopping an engine that
         # is not there is a no-op).
-        return True
-    if _lock.locked():
         return True
     serving_deadline = deadline
     if remaining is not None:
@@ -1242,7 +1238,14 @@ async def _strata_eviction_needed(
     remaining = budget.remaining()
     if remaining is not None and remaining <= 0:
         return True
-    strata_deadline = None if remaining is None else time.monotonic() + remaining
+    strata_deadline = deadline
+    if remaining is not None:
+        allowance_deadline = time.monotonic() + remaining
+        strata_deadline = (
+            allowance_deadline
+            if strata_deadline is None
+            else min(strata_deadline, allowance_deadline)
+        )
     try:
         if strata_deadline is None:
             snapshot = await _strata.status_strata()
@@ -1251,9 +1254,21 @@ async def _strata_eviction_needed(
                 max(0.0, strata_deadline - time.monotonic())
             ):
                 snapshot = await _strata.status_strata()
-    except (TimeoutError, _strata.StrataLifecycleError):
-        # Unknowable within the allowance: same reasoning as above — assume it may be
-        # needed rather than refuse a warm Strata forever.
+    except TimeoutError:
+        # Two budgets, two answers (caretaker#65 review 14): an expired *wake deadline*
+        # means this start cannot finish at all, so say so instead of taking
+        # reservations for it; a spent *admission allowance* only means the probe could
+        # not prove anything, and then an eviction may be needed (round 7's rule).
+        if deadline is not None and time.monotonic() >= deadline:
+            raise BasaltLifecycleError(
+                "basalt did not start: the Strata status probe outlived the "
+                "wake deadline",
+                code=CODE_NOT_READY,
+            ) from None
+        return True
+    except _strata.StrataLifecycleError:
+        # Unknowable at all: assume it may be needed rather than refuse a warm Strata
+        # forever.
         return True
     return bool(snapshot.get("up"))
 
@@ -1534,9 +1549,12 @@ async def _refuse_impossible_start(deadline: float | None = None) -> None:
 
 @contextlib.asynccontextmanager
 async def _evicted_for_start(
-    budget: AdmissionBudget, *, deadline: float | None = None
+    budget: AdmissionBudget,
+    *,
+    deadline: float | None = None,
+    wake_budget: float | None = None,
 ) -> AsyncIterator[Callable[[], Awaitable[None]] | None]:
-    """Run the caller's start with a warm Strata evicted and ``_lock`` held.
+    """Run the caller's start with Strata's reservation taken and ``_lock`` held.
 
     Every refusable admission on the path is established before the first
     destructive step (caretaker#65 rounds 4 and 5), in the only order that cannot
@@ -1545,28 +1563,19 @@ async def _evicted_for_start(
     and then unloads llama-server. Taking the llama reservation any earlier would
     invert the existing basalt-to-llama edge and close a cycle.
 
+    Strata's reservation is taken on **every** start, before anything is probed or
+    decided: a Strata that reports ``up: false`` may simply still be loading, and
+    without the reservation this request would queue only on basalt's own lock and
+    then start on the same two cards while Strata allocated them (caretaker#65
+    review 14). The reservation is dropped as soon as the decision is made unless an
+    eviction really follows.
+
     Yields the reserved llama unload for the body to run instead of calling the
     manager again (the lifecycle lock is not reentrant), or ``None`` when there was
     nothing to evict — that path keeps the bounded admission ``manager.unload`` takes
     right before its own destructive step.
     """
     from . import strata as _strata
-
-    if not await _strata_eviction_needed(budget, deadline=deadline):
-        await budget.acquire(
-            _lock,
-            holder="another basalt lifecycle operation",
-            lock_label="basalt lifecycle lock",
-        )
-        try:
-            # Nothing is destroyed on this path and the body's fast path answers an
-            # already-serving engine idempotently, so the persistent refusals run there
-            # (after the fast path) rather than here — a preflight refusal would decide
-            # "foreign" versus "not configured" before readiness was known.
-            yield None
-        finally:
-            _lock.release()
-        return
 
     strata_admission = _strata.admit_release(budget.remaining())
     stop_strata = await strata_admission.__aenter__()
@@ -1590,6 +1599,12 @@ async def _evicted_for_start(
         await _close_strata()
         raise
     try:
+        if not await _strata_eviction_needed(budget, deadline=deadline):
+            # Nothing to evict. The reservation made sure no Strata start slipped in,
+            # and the body's fast path (and its persistent refusals) answer from here.
+            await _close_strata()
+            yield None
+            return
         # The re-check is a probe like the preflight's: bounded by what is left of the
         # admission allowance (min with the readiness deadline) and skipped once it is
         # spent — an inconclusive answer means "let the ordered reservations decide",
@@ -1616,6 +1631,13 @@ async def _evicted_for_start(
             await _close_strata()
             yield None
             return
+        # Last look at the clock before the only destructive step in this frame: a
+        # start that cannot finish must leave Strata serving rather than stop it and
+        # then fail on its own deadline (caretaker#65 review 14). It comes before the
+        # persistent refusals on purpose: with an expired deadline nothing about this
+        # request can be decided any more, and refusing it as a conflict would blame a
+        # tree that may be serving perfectly well.
+        _require_start_budget(deadline, wake_budget, step="the Strata stop")
         # Persistent refusals before any admission and before the stop: an impossible
         # start must not evict Strata, and `busy` must not hide it.
         await _refuse_impossible_start(deadline)
@@ -1644,14 +1666,17 @@ async def _evicted_for_start(
             _lock.release()
 
 
-def _require_start_budget(deadline: float, budget: float) -> None:
-    """Refuse before the destructive spawn when preparation spent the wake budget."""
-    if time.monotonic() >= deadline:
-        raise BasaltLifecycleError(
-            f"basalt did not start within {budget:g}s: the wake budget was "
-            "exhausted before the spawn",
-            code=CODE_NOT_READY,
-        )
+def _require_start_budget(
+    deadline: float | None, budget: float | None, *, step: str = "the spawn"
+) -> None:
+    """Refuse before a destructive step when preparation spent the wake budget."""
+    if deadline is None or time.monotonic() < deadline:
+        return
+    window = "" if budget is None else f" within {budget:g}s"
+    raise BasaltLifecycleError(
+        f"basalt did not start{window}: the wake budget was exhausted before {step}",
+        code=CODE_NOT_READY,
+    )
 
 
 async def ensure_basalt(
@@ -1691,7 +1716,9 @@ async def ensure_basalt(
     budget = AdmissionBudget(wait_budget, operation="ensure_basalt")
     # Both admissions come first (strata's lock, then this module's — the only order
     # that cannot deadlock), because the strata eviction is destructive.
-    async with _evicted_for_start(budget, deadline=deadline) as reserved_unload:
+    async with _evicted_for_start(
+        budget, deadline=deadline, wake_budget=budget_seconds
+    ) as reserved_unload:
         # Reconcile *before* the readiness branch: a dead tree whose group is gone must
         # not lend its ownership, and its latched anchor must not vouch for whatever
         # answers on the port next.
@@ -1778,13 +1805,13 @@ async def ensure_basalt(
                 )
             await _unload_llama(budget, unload=unload)
 
-        _require_start_budget(deadline, budget_seconds)
+        _require_start_budget(deadline, budget_seconds, step="the spawn")
 
         # Which build this start runs is decided now, before the spawn: the readiness
         # wait below can take minutes, and an upgrade landing in it must not be frozen
         # onto the process that is already starting.
         launch_version = await _launch_identity()
-        _require_start_budget(deadline, budget_seconds)
+        _require_start_budget(deadline, budget_seconds, step="the spawn")
 
         _tail.clear()
         logger.info("basalt: starting %s", " ".join(_argv()))

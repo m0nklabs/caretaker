@@ -1228,7 +1228,9 @@ async def test_a_finished_ensure_under_the_lock_skips_the_eviction(
     holder = mgr._hold_lifecycle("switch_model model-a")
     await holder.__aenter__()
     try:
-        result = await basalt_mod.ensure_basalt("qwen4-35b-a3b", wait_budget=0.05)
+        # A real allowance: a spent one now skips the re-check by design (review 13), and
+        # this pin is about the decision that the re-check makes.
+        result = await basalt_mod.ensure_basalt("qwen4-35b-a3b", wait_budget=5.0)
     finally:
         await holder.__aexit__(None, None, None)
 
