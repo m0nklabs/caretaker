@@ -2783,6 +2783,50 @@ def test_the_basalt_ensure_route_answers_a_busy_lock_as_409(monkeypatch):
     assert "basalt lifecycle lock" in body["message"]
 
 
+async def test_a_slow_readiness_probe_cannot_delay_the_busy_answer(monkeypatch):
+    """A held lock must be answered from the budget, not after a slow /v1/models.
+
+    The Strata preflight only decides which reservations to take, so its probe is
+    bounded by the admission budget — with a readiness deadline of 240 s and a slow
+    engine the caller would otherwise wait far past its own 5 s timeout and never see
+    ``lifecycle_busy`` (review 12).
+    """
+    order: list[str] = []
+    _patch_a_start(monkeypatch, order)
+    probes: list[str] = []
+
+    async def slow_serving():
+        probes.append("serving")
+        await asyncio.sleep(30.0)
+        return True
+
+    async def up():
+        return {"up": True}
+
+    from caretaker import strata as strata_mod
+
+    monkeypatch.setattr(basalt_mod, "_serving", slow_serving)
+    monkeypatch.setattr(strata_mod, "status_strata", up)
+    monkeypatch.setattr(basalt_mod, "ready_timeout", lambda: 240.0)
+    monkeypatch.setattr(basalt_mod, "_lock", asyncio.Lock())
+
+    await basalt_mod._lock.acquire()  # another ensure is switching right now
+    try:
+        started = basalt_mod.time.monotonic()
+        with pytest.raises(LifecycleBusyError):
+            await asyncio.wait_for(
+                basalt_mod.ensure_basalt("qwen4-35b-a3b", wait_budget=0.2),
+                timeout=3.0,
+            )
+        elapsed = basalt_mod.time.monotonic() - started
+    finally:
+        basalt_mod._lock.release()
+
+    assert elapsed < 1.0, f"the busy answer waited {elapsed:.2f}s on the readiness probe"
+    assert probes == [], "the readiness probe must be skipped while the lock is held"
+    assert order == [], "nothing may be stopped, unloaded or started"
+
+
 async def test_a_held_module_lock_answers_the_typed_busy_without_touching_anything(
     monkeypatch,
 ):
@@ -2884,6 +2928,8 @@ async def test_a_held_strata_lock_is_bounded_by_the_admission_budget(monkeypatch
     # a busy Strata lock refuses on, before anything is stopped.
     monkeypatch.setattr(strata_mod, "status_strata", up)
     monkeypatch.setattr(strata_mod, "_stop_locked", stop_locked)
+    # A fresh lock: the module-level one is bound to whichever loop first made it wait.
+    monkeypatch.setattr(strata_mod, "_lifecycle_lock", asyncio.Lock())
 
     await strata_mod._lifecycle_lock.acquire()
     try:

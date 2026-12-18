@@ -1187,11 +1187,35 @@ async def _strata_eviction_needed(
 
     A probe that cannot be answered answers False as well: an unprovable probe must
     not block a start.
+
+    The probes are bounded by the **admission budget**, never by the readiness
+    deadline alone: their answer only decides which reservations to take, so a slow
+    ``/v1/models`` must not spend a caller's whole readiness window before the lock
+    admission gets its turn (review 12). With the module lock held there is nothing
+    to learn that would change the answer — another basalt lifecycle is switching, and
+    what this request has to wait for is that lock — so the probe is skipped and the
+    ordered reservations decide.
     """
     from . import strata as _strata
 
+    remaining = budget.remaining()
+    if remaining is not None and remaining <= 0:
+        # No allowance left to prove anything. Skipping the eviction here would answer a
+        # warm Strata with the typed conflict, i.e. a 503 that no zero-budget retry can
+        # ever get past — so assume the eviction may be needed and let the reservations
+        # decide (they take no time when the locks are free, and stopping an engine that
+        # is not there is a no-op).
+        return True
+    if _lock.locked():
+        return True
+    probe_deadline = deadline
+    if remaining is not None:
+        budget_deadline = time.monotonic() + remaining
+        probe_deadline = (
+            budget_deadline if deadline is None else min(deadline, budget_deadline)
+        )
     try:
-        if await _bounded_probe(_serving(), deadline, "readiness probe"):
+        if await _bounded_probe(_serving(), probe_deadline, "readiness probe"):
             return False
     except BasaltLifecycleError:
         raise
@@ -1201,14 +1225,6 @@ async def _strata_eviction_needed(
         _validate_launch()
     except BasaltLifecycleError:
         return False
-    remaining = budget.remaining()
-    if remaining is not None and remaining <= 0:
-        # No allowance left to prove anything. Skipping the eviction here would answer a
-        # warm Strata with the typed conflict, i.e. a 503 that no zero-budget retry can
-        # ever get past — so assume the eviction may be needed and let the reservations
-        # decide (they take no time when the locks are free, and stopping an engine that
-        # is not there is a no-op).
-        return True
     try:
         if remaining is None:
             snapshot = await _strata.status_strata()
