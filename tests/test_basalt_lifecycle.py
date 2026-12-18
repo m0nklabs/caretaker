@@ -220,6 +220,7 @@ async def test_foreign_engine_is_refused_on_ensure(monkeypatch):
     monkeypatch.setattr(basalt_mod, "_serving", no_serving)
     monkeypatch.setattr(basalt_mod, "_port_serves", serves)
     monkeypatch.setattr(basalt_mod, "_port_answers", serves)
+    _patch_manager_admission(monkeypatch)
 
     with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
         await basalt_mod.ensure_basalt("qwen4-35b-a3b")
@@ -262,6 +263,7 @@ async def test_second_start_while_the_first_tree_is_not_ready_is_refused(monkeyp
         return False
 
     monkeypatch.setattr(basalt_mod, "_serving", no_serving)
+    _patch_manager_admission(monkeypatch)
     basalt_mod._process = _FakeProcess()
     basalt_mod._owns_engine = True
 
@@ -592,6 +594,7 @@ async def test_a_cancelled_ensure_drains_the_tree_it_spawned(monkeypatch):
     monkeypatch.setattr(basalt_mod, "_wait_until_ready", never_ready)
     monkeypatch.setattr(basalt_mod, "_refuse_if_strata_warm", no_op_async)
     monkeypatch.setattr(basalt_mod, "_unload_llama", no_op_async)
+    _patch_manager_admission(monkeypatch)
     monkeypatch.setattr(basalt_mod, "_stop_tree", fake_stop)
 
     task = asyncio.create_task(basalt_mod.ensure_basalt("qwen4-35b-a3b"))
@@ -691,6 +694,7 @@ async def test_an_invalid_timeout_is_refused_before_anything_is_spawned(tmp_path
     monkeypatch.setattr(basalt_mod, "_port_answers", no_serves)
     monkeypatch.setattr(basalt_mod, "_refuse_if_strata_warm", no_op_async)
     monkeypatch.setattr(basalt_mod, "_unload_llama", no_op_async)
+    _patch_manager_admission(monkeypatch)
 
     # Everything about this launch is valid, so this must not raise.
     basalt_mod._validate_launch()
@@ -874,6 +878,7 @@ async def test_a_start_that_cannot_be_cleaned_up_reports_the_stop_failure(monkey
     monkeypatch.setattr(basalt_mod, "_wait_until_ready", never_ready)
     monkeypatch.setattr(basalt_mod, "_refuse_if_strata_warm", no_op_async)
     monkeypatch.setattr(basalt_mod, "_unload_llama", no_op_async)
+    _patch_manager_admission(monkeypatch)
     monkeypatch.setattr(basalt_mod, "_stop_tree", failing_stop)
 
     with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
@@ -950,6 +955,7 @@ async def test_cancellation_during_the_timeout_cleanup_still_escalates(monkeypat
     monkeypatch.setattr(basalt_mod, "_wait_until_ready", never_ready)
     monkeypatch.setattr(basalt_mod, "_refuse_if_strata_warm", no_op_async)
     monkeypatch.setattr(basalt_mod, "_unload_llama", no_op_async)
+    _patch_manager_admission(monkeypatch)
     monkeypatch.setattr(basalt_mod, "_stop_tree", slow_stop)
 
     task = asyncio.create_task(basalt_mod.ensure_basalt("qwen4-35b-a3b"))
@@ -1032,6 +1038,7 @@ async def test_cancellation_while_cleaning_a_dead_launcher_still_escalates(monke
     monkeypatch.setattr(basalt_mod, "_port_answers", no_serves)
     monkeypatch.setattr(basalt_mod, "_group_alive", lambda: True)
     monkeypatch.setattr(basalt_mod, "_stop_tree", slow_stop)
+    _patch_manager_admission(monkeypatch)
 
     dead = _FakeProcess(exits=True)
     dead.returncode = 1
@@ -1115,6 +1122,7 @@ async def test_a_second_cancellation_does_not_escape_the_drain(monkeypatch):
     monkeypatch.setattr(basalt_mod, "_wait_until_ready", never_ready)
     monkeypatch.setattr(basalt_mod, "_refuse_if_strata_warm", no_op_async)
     monkeypatch.setattr(basalt_mod, "_unload_llama", no_op_async)
+    _patch_manager_admission(monkeypatch)
     monkeypatch.setattr(basalt_mod, "_stop_tree", slow_stop)
 
     task = asyncio.create_task(basalt_mod.ensure_basalt("qwen4-35b-a3b"))
@@ -1388,6 +1396,11 @@ def _patch_manager_admission(monkeypatch, order=None):
     class _Manager:
         def admit_unload(self, *, wait_budget: float | None = None) -> _Admission:
             return _Admission()
+
+        async def unload(self, *, wait_budget: float | None = None) -> None:
+            # The pre-reservation entry point, kept so the regression pins below also
+            # exercise the older wiring they are supposed to fail on.
+            return None
 
     monkeypatch.setattr(basalt_mod, "_manager", lambda: _Manager())
 

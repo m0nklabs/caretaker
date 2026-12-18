@@ -32,7 +32,7 @@ import time
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -381,15 +381,6 @@ class LifecycleBusyError(RuntimeError):
 #: names the old holder misidentifies what is blocking the caller.
 HolderLabel = str | None | Callable[[], str | None]
 
-#: Bounded attempt an ALREADY EXPIRED budget still gets, so a lock nobody holds
-#: can be taken (that needs no wait) without ever queueing: ``asyncio.Lock`` is
-#: fair, so right after a release the lock reads unlocked while the woken waiter
-#: has priority, and only a bounded attempt can tell those two states apart
-#: without mirroring asyncio's private waiter internals. Not a wait allowance:
-#: it bounds the attempt, never lets the request wait for another operation.
-_FREE_LOCK_ATTEMPT_SECONDS = 0.05
-
-
 class AdmissionBudget:
     """One request's whole admission budget, shared by every lock it must take.
 
@@ -433,22 +424,37 @@ class AdmissionBudget:
         and in the log lines. Raises :class:`LifecycleBusyError` when the budget
         expires first — nothing was attempted in that case. A cancellation is
         not a budget expiry and propagates.
+
+        Two regimes, and the difference is a promise: a *positive* budget waits,
+        bounded by what is left; an *expired* budget (``0`` and any request whose
+        allowance ran out) never waits, not even for one loop turn's worth of a
+        fair lock's queue — a lock nobody holds and nobody waits for is still
+        taken, because that is not a wait at all.
         """
         remaining = self.remaining()
         if remaining is None:
             await lock.acquire()
             return
-        if remaining <= 0 and lock.locked():
-            # Nothing left and the lock is held: refuse without an attempt.
+        if remaining <= 0:
+            # An expired budget must not wait AT ALL — not even a bounded slice,
+            # because ``asyncio.Lock`` is fair: right after a ``release()`` the lock
+            # reads unlocked while the woken waiter already has priority, so an
+            # ``acquire()`` here would queue behind that waiter and could still
+            # succeed once it is done (a ``wait_budget=0`` that silently waited).
+            # One loop turn decides it without waiting: if ``acquire()`` finished
+            # there, the lock was genuinely free and unwaited and is ours; if it
+            # registered a waiter instead, that IS queueing and we refuse.
+            probe = asyncio.ensure_future(lock.acquire())
+            await asyncio.sleep(0)
+            if probe.done():
+                probe.result()  # True; a failure here is not a budget expiry
+                return
+            probe.cancel()
+            with suppress(asyncio.CancelledError):
+                await probe
             raise self._busy(holder, lock_label, 0.0)
-        # ONE bounded attempt, also when the budget is spent — because
-        # ``asyncio.Lock`` is FAIR: right after a ``release()`` the lock reads
-        # unlocked while the woken waiter already holds priority, and a plain
-        # ``acquire()`` here would queue behind it for the whole operation that
-        # waiter is about to run. An expired budget may still take a lock nobody
-        # holds (that needs no wait), so a genuinely free lock is taken inside
-        # this slice, and priority cannot turn into an unbounded wait.
-        attempt = remaining if remaining > 0 else _FREE_LOCK_ATTEMPT_SECONDS
+        # A positive budget waits, bounded by what is left of it.
+        attempt = remaining
         queued_at = time.monotonic() if lock.locked() else None
         if queued_at is not None:
             logger.info(

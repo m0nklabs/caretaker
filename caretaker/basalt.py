@@ -875,7 +875,7 @@ async def _refuse_if_strata_warm() -> None:
     )
 
 
-async def _strata_eviction_needed() -> bool:
+async def _strata_eviction_needed(budget: AdmissionBudget) -> bool:
     """Preflight: is a warm Strata in the way of this start?
 
     Nothing is touched here, and the three "no" answers are deliberate (they were
@@ -902,9 +902,21 @@ async def _strata_eviction_needed() -> bool:
         _validate_launch()
     except BasaltLifecycleError:
         return False
+    remaining = budget.remaining()
+    if remaining is not None and remaining <= 0:
+        # No allowance left to prove anything, and a probe is not free: nothing was
+        # destroyed, and the in-lock ``_refuse_if_strata_warm`` answers with the typed
+        # conflict instead of this preflight spending a budget it does not have.
+        return False
     try:
-        snapshot = await _strata.status_strata()
-    except _strata.StrataLifecycleError:
+        if remaining is None:
+            snapshot = await _strata.status_strata()
+        else:
+            # The probe carries its own timeout, but it must not outlive the request's
+            # allowance before the reservations even start (caretaker#65 review 6).
+            async with asyncio.timeout(remaining):
+                snapshot = await _strata.status_strata()
+    except (TimeoutError, _strata.StrataLifecycleError):
         return False
     return bool(snapshot.get("up"))
 
@@ -1083,6 +1095,29 @@ def _reconcile_exited_tree() -> None:
 
 
 @contextlib.asynccontextmanager
+async def _llama_unload_held(
+    budget: AdmissionBudget,
+    held: Callable[[], Awaitable[None]] | None,
+) -> AsyncIterator[Callable[[], Awaitable[None]]]:
+    """Yield the llama unload to run, every reservation already in place.
+
+    The in-body orphan cleanup is the first destructive step of a start that has no
+    Strata to evict, so the llama admission must be held before it too: a busy llama
+    lifecycle then refuses with the tree untouched instead of returning ``409
+    lifecycle_busy`` after an actual stop (caretaker#65 review 6).
+
+    ``held`` is the reservation the strata eviction already took, or ``None`` for the
+    plain path, where one is taken here — right before the cleanup and the unload.
+    """
+    if held is not None:
+        yield held
+        return
+
+    async with _reserved_llama_unload(budget) as unload:
+        yield unload
+
+
+@contextlib.asynccontextmanager
 async def _evicted_for_start(
     budget: AdmissionBudget,
 ) -> AsyncIterator[Callable[[], Awaitable[None]] | None]:
@@ -1102,7 +1137,7 @@ async def _evicted_for_start(
     """
     from . import strata as _strata
 
-    if not await _strata_eviction_needed():
+    if not await _strata_eviction_needed(budget):
         await budget.acquire(
             _lock,
             holder="another basalt lifecycle operation",
@@ -1136,6 +1171,14 @@ async def _evicted_for_start(
         await _close_strata()
         raise
     try:
+        if await _serving():
+            # An earlier ensure finished starting while this request queued for the
+            # lock: the eviction is moot and the body's fast path answers it. Stopping
+            # Strata and reserving llama here would cost an engine — or refuse an
+            # already-ready one — for a start that is not needed (caretaker#65 review 6).
+            await _close_strata()
+            yield None
+            return
         # The llama admission is the last refusable one, so it comes last — and still
         # BEFORE the stop, which is the first destructive step.
         async with _reserved_llama_unload(budget) as unload:
@@ -1199,37 +1242,42 @@ async def ensure_basalt(
             _ready = True
             return {"ok": True, **_snapshot(up=True)}
 
-        if _owns_engine and _process is not None and _process.returncode is not None:
-            # The launcher ended but its group survives: a descendant is holding VRAM
-            # with nobody left to reap it. Clean that up instead of refusing forever.
-            await _await_shielded(
-                _stop_tree("launcher exited while its engine survived")
-            )
+        # Everything from here on can destroy something (the orphan cleanup, then
+        # the llama unload), so the llama admission is established first: a busy
+        # lifecycle refuses with no tree stopped and llama-server still serving.
+        async with _llama_unload_held(budget, reserved_unload) as unload:
+            if _owns_engine and _process is not None and _process.returncode is not None:
+                # The launcher ended but its group survives: a descendant is holding
+                # VRAM with nobody left to reap it. Clean that up instead of refusing
+                # forever.
+                await _await_shielded(
+                    _stop_tree("launcher exited while its engine survived")
+                )
 
-        if _owns_engine and _process is not None:
-            # We hold a tree that is not ready (still loading, or wedged). Starting a
-            # second one is the one thing E7 says must never happen: the dying tree is
-            # at its allocation peak.
-            raise BasaltLifecycleError(
-                "this caretaker already owns a basalt tree that is not ready yet; "
-                "wait for it or release it — starting a second engine now would compete "
-                "with one that is still allocating",
-                code=CODE_START_CONFLICT,
-            )
+            if _owns_engine and _process is not None:
+                # We hold a tree that is not ready (still loading, or wedged). Starting a
+                # second one is the one thing E7 says must never happen: the dying tree is
+                # at its allocation peak.
+                raise BasaltLifecycleError(
+                    "this caretaker already owns a basalt tree that is not ready yet; "
+                    "wait for it or release it — starting a second engine now would compete "
+                    "with one that is still allocating",
+                    code=CODE_START_CONFLICT,
+                )
 
-        if await _port_answers():
-            # Something answers but we did not start it: never adopt it (its model is
-            # unprovable) and never kill it (it is not ours).
-            raise BasaltLifecycleError(
-                "a basalt engine is already serving on "
-                f"{base_url()} but this caretaker did not start it; refusing to adopt "
-                "or replace a foreign engine",
-                code=CODE_FOREIGN_ENGINE,
-            )
+            if await _port_answers():
+                # Something answers but we did not start it: never adopt it (its model is
+                # unprovable) and never kill it (it is not ours).
+                raise BasaltLifecycleError(
+                    "a basalt engine is already serving on "
+                    f"{base_url()} but this caretaker did not start it; refusing to adopt "
+                    "or replace a foreign engine",
+                    code=CODE_FOREIGN_ENGINE,
+                )
 
-        _validate_launch()
-        await _refuse_if_strata_warm()
-        await _unload_llama(budget, unload=reserved_unload)
+            _validate_launch()
+            await _refuse_if_strata_warm()
+            await _unload_llama(budget, unload=unload)
 
         # Which build this start runs is decided now, before the spawn: the readiness
         # wait below can take minutes, and an upgrade landing in it must not be frozen

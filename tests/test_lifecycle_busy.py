@@ -513,7 +513,7 @@ async def test_basalt_ensure_hands_its_budget_to_the_llama_unload(
     seen: list[float | None] = []
 
     class _Manager:
-        async def unload(self, *, wait_budget: float | None = None) -> None:
+        def admit_unload(self, *, wait_budget: float | None = None):
             seen.append(wait_budget)
             raise LifecycleBusyError(
                 "busy", holder=SWITCH_HOLDER, wait_budget=wait_budget or 0.0
@@ -826,6 +826,164 @@ async def test_a_basalt_ensure_charges_the_strata_eviction_to_the_budget(
     assert seen[0] < 5.0
 
 
+def _patch_manager_admission(monkeypatch: pytest.MonkeyPatch, order=None) -> None:
+    """Stand-in for ``Caretaker.admit_unload``: admits, unloads nothing."""
+
+    class _Admission:
+        async def __aenter__(self):
+            if order is not None:
+                order.append("llama_admit")
+
+            async def _unload() -> None:
+                return None
+
+            return _unload
+
+        async def __aexit__(self, *_exc: object) -> None:
+            return None
+
+    class _Manager:
+        def admit_unload(self, *, wait_budget: float | None = None) -> _Admission:
+            return _Admission()
+
+        async def unload(self, *, wait_budget: float | None = None) -> None:
+            # The pre-reservation entry point, kept so the regression pins below also
+            # exercise the older wiring they are supposed to fail on.
+            return None
+
+    monkeypatch.setattr(basalt_mod, "_manager", lambda: _Manager())
+
+
+async def test_a_busy_llama_lock_refuses_before_the_orphan_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, basalt_surface: None
+) -> None:
+    """No Strata to evict, but a dead launcher's group still holds VRAM.
+
+    That cleanup is a stop too, so the llama admission has to be held before it
+    (caretaker#65 review 6): a busy lifecycle must refuse with the orphan tree
+    still there instead of answering 409 after an actual stop.
+    """
+    proc = FakeServerProcess()
+    mgr = _make_manager(tmp_path, process=proc)
+    monkeypatch.setattr(basalt_mod, "_manager", lambda: mgr)
+    cleaned: list[str] = []
+
+    async def _cleanup(reason: str) -> bool:
+        cleaned.append(reason)
+        # What the real ``_stop_tree`` does to the module state: the tree is gone, so
+        # the "already owns a tree" refusal below must not fire.
+        monkeypatch.setattr(basalt_mod, "_owns_engine", False)
+        return True
+
+    monkeypatch.setattr(basalt_mod, "_stop_tree", _cleanup)
+    monkeypatch.setattr(basalt_mod, "_group_alive", lambda: True)
+
+    class _DeadLauncher:
+        """What ``_reconcile_exited_tree`` reads: the launcher ended, the group lives."""
+
+        returncode = 1
+        pid = 4242
+
+    monkeypatch.setattr(basalt_mod, "_process", _DeadLauncher())
+    monkeypatch.setattr(basalt_mod, "_pgid", 4242)
+    monkeypatch.setattr(basalt_mod, "_owns_engine", True)
+
+    async def _down() -> dict:
+        return {"up": False}
+
+    monkeypatch.setattr(strata, "status_strata", _down)
+
+    holder = mgr._hold_lifecycle("switch_model model-a")
+    await holder.__aenter__()
+    try:
+        with pytest.raises(LifecycleBusyError) as caught:
+            await basalt_mod.ensure_basalt("qwen4-35b-a3b", wait_budget=0.05)
+    finally:
+        await holder.__aexit__(None, None, None)
+
+    assert caught.value.holder == "switch_model model-a"
+    assert cleaned == [], "the refusal stopped the orphaned tree first"
+    assert proc.stop_calls == 0
+
+
+async def test_a_finished_ensure_under_the_lock_skips_the_eviction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, basalt_surface: None
+) -> None:
+    """An earlier ensure can finish starting while this request waits for ``_lock``.
+
+    The preflight decided to evict on stale information; reserving llama and
+    stopping Strata then answers 409 for an engine that is already ready
+    (caretaker#65 review 6). The readiness re-check under the lock skips both.
+    """
+    proc = FakeServerProcess()
+    mgr = _make_manager(tmp_path, process=proc)
+    monkeypatch.setattr(basalt_mod, "_manager", lambda: mgr)
+    stopped: list[dict] = []
+
+    @contextlib.asynccontextmanager
+    async def _admission(wait_budget: float | None = None):
+        async def _stop() -> dict:
+            stopped.append({"ok": True})
+            return {"ok": True}
+
+        yield _stop
+
+    monkeypatch.setattr(strata, "admit_release", _admission)
+
+    probes: list[bool] = []
+
+    async def _serving() -> bool:
+        # False for the preflight, True once the lock is held: the earlier ensure won.
+        probes.append(len(probes) > 0)
+        return probes[-1]
+
+    monkeypatch.setattr(basalt_mod, "_serving", _serving)
+    monkeypatch.setattr(basalt_mod, "_owns_engine", True)
+
+    async def _up() -> dict:
+        return {"up": True}
+
+    monkeypatch.setattr(strata, "status_strata", _up)
+
+    # A busy llama lock would refuse the start for an engine that is already serving.
+    holder = mgr._hold_lifecycle("switch_model model-a")
+    await holder.__aenter__()
+    try:
+        result = await basalt_mod.ensure_basalt("qwen4-35b-a3b", wait_budget=0.05)
+    finally:
+        await holder.__aexit__(None, None, None)
+
+    assert result["ok"] is True
+    assert stopped == [], "the stale eviction stopped the engine anyway"
+    assert proc.stop_calls == 0
+
+
+async def test_a_spent_budget_does_not_probe_strata(
+    monkeypatch: pytest.MonkeyPatch, basalt_surface: None
+) -> None:
+    """The preflight probe is charged to the request, so a spent budget refuses first.
+
+    A 0.1 s budget must not spend the adapter's own probe timeout before the
+    reservations even start (caretaker#65 review 6); the in-lock backstop still
+    answers with the typed conflict.
+    """
+    probes: list[int] = []
+
+    async def _up() -> dict:
+        probes.append(1)
+        return {"up": True}
+
+    monkeypatch.setattr(strata, "status_strata", _up)
+    _patch_manager_admission(monkeypatch)
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as caught:
+        await basalt_mod.ensure_basalt("qwen4-35b-a3b", wait_budget=0)
+
+    assert caught.value.code == basalt_mod.CODE_START_CONFLICT
+    # Only the in-lock backstop probed; the preflight spent nothing it did not have.
+    assert len(probes) == 1, probes
+
+
 async def test_a_busy_llama_lock_refuses_before_strata_is_stopped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, basalt_surface: None
 ) -> None:
@@ -1002,6 +1160,41 @@ async def test_an_expired_budget_never_queues_behind_an_awakened_waiter() -> Non
     )
     assert caught.value.holder is None
     assert waiter_holds.is_set(), "the waiter must have taken the lock"
+
+
+async def test_an_expired_budget_refuses_even_when_the_awakened_waiter_is_quick() -> None:
+    """``wait_budget=0`` must never queue, not even behind a 10 ms operation.
+
+    A bounded slice is not enough (review round 6): ``Lock.release()`` leaves the
+    lock unlocked while the woken waiter already has priority, so a bounded
+    ``acquire()`` queues behind that waiter and then *succeeds* once it is done —
+    a zero budget that silently waited. The acquisition is now decided in a single
+    loop turn, so there is no window to lose.
+    """
+    lock = asyncio.Lock()
+    await lock.acquire()  # "A" holds it
+    waiter_ran = asyncio.Event()
+
+    async def _waiter() -> None:
+        async with lock:  # queued behind A; inherits priority when A releases
+            waiter_ran.set()
+            await asyncio.sleep(0.01)  # short: 10 ms
+
+    waiter_task = asyncio.create_task(_waiter())
+    await asyncio.sleep(0)  # let the waiter enqueue
+    lock.release()  # unlocked NOW, but the waiter already has priority
+
+    budget = AdmissionBudget(0, operation="test")
+    started = time.monotonic()
+    try:
+        with pytest.raises(LifecycleBusyError):
+            await budget.acquire(lock, holder=None, lock_label="test lock")
+        elapsed = time.monotonic() - started
+    finally:
+        await waiter_task
+
+    assert waiter_ran.is_set(), "the waiter never ran: the window was not exercised"
+    assert elapsed < 0.05, f"an expired budget waited {elapsed * 1000:.1f}ms"
 
 
 async def test_the_refusal_names_the_operation_holding_the_lock_at_refusal_time(
