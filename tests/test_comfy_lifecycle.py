@@ -27,6 +27,7 @@ def _fresh_state():
     comfy_mod._slot_semaphore_size = 0
     comfy_mod._slot_active = 0
     comfy_mod._slot_waiting = 0
+    comfy_mod._live_sessions.clear()
     comfy_mod._last_free_mb = None
     comfy_mod._vram_policy_warned = False
     comfy_mod._vram_gate_lock = asyncio.Lock()
@@ -3247,3 +3248,612 @@ async def test_an_incomplete_request_is_closed_without_waiting_for_an_answer(
     await _wait_until(lambda: _close_wait_sockets(port) == 0, timeout=2)
     await _wait_until(lambda: comfy_mod._idle_holds == 0, timeout=2)
     upstream.close()
+
+
+# --- caretaker#62: a slot may not outlive the sockets that held it
+#
+# The operator measured ``slot_active=1`` with ESTAB 0 and CLOSE-WAIT 1, the
+# waiting clients decaying (2 -> 1 -> 0) as they gave up, NO "deferred" line
+# (no hold was open) and no idle stop. The slot belongs to a session, and a
+# session only ends when its handler's ``finally`` runs or a pipe ends. Both
+# pipes write with an unbounded ``await writer.drain()``, so a peer that stops
+# reading blocks a direction where it can no longer read: that pipe never sees
+# the client's FIN, and once the reader's buffer saturates the transport stops
+# reading the socket altogether. The session then lives on with a dead client
+# and keeps the slot — the exact state the operator found, permanent until a
+# restart because nothing else owned that permit.
+
+
+class _GoneReader(_EofReader):
+    """A reader whose peer already sent FIN (``_eof`` set, nothing buffered)."""
+
+    _eof = True
+
+
+async def _stalled_comfy_upstream(allow_test_listener):
+    """Accept, never read, and keep sending: both proxy pipes end up writing.
+
+    That is what a slot stuck behind an unbounded drain needs: one direction is
+    blocked writing TO this upstream (which is not reading), the other blocked
+    writing to a client that gave up. Small socket buffers make the saturation
+    immediate and deterministic instead of depending on a multi-megabyte
+    payload.
+    """
+    async def handle(reader, writer):
+        sock = writer.get_extra_info("socket")
+        for option, size in (("SO_RCVBUF", 2048), ("SO_SNDBUF", 2048)):
+            with contextlib.suppress(OSError):
+                sock.setsockopt(socket.SOL_SOCKET, getattr(socket, option), size)
+        try:
+            while True:
+                writer.write(b"z" * 65536)
+                await writer.drain()
+        except (ConnectionError, OSError):
+            pass
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    allow_test_listener(server)
+    return server, server.sockets[0].getsockname()[1]
+
+
+def _stop_reading(writer) -> None:
+    """Shrink this side's receive window so the proxy's writes to it stall."""
+    sock = writer.get_extra_info("socket")
+    with contextlib.suppress(OSError):
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2048)
+
+
+@pytest.mark.asyncio
+async def test_a_slot_does_not_outlive_a_client_whose_pipes_are_blocked(
+    monkeypatch, proxy_listener, allow_test_listener
+):
+    """Red->green for caretaker#62, in the shape the operator measured.
+
+    One complete request is forwarded, then the client half-closes (FIN, what a
+    browser tab or a ``curl`` that gave up leaves behind) and stops reading.
+    Comfy is not reading that request, so the client->upstream pipe blocks in
+    ``drain()`` and never observes the FIN; the response direction blocks
+    writing to the client for the same reason. The hold is already closed (the
+    request was complete), so the tick neither deferred nor knew: the only
+    concurrency permit was gone for good.
+    """
+    _env(
+        monkeypatch,
+        CARETAKER_COMFY_MAX_CONCURRENT="1",
+        # The request side of a gone client is released by the silence budget,
+        # so the pin configures that budget small instead of waiting five
+        # minutes of wall clock.
+        CARETAKER_COMFY_CONN_IDLE_TIMEOUT="1",
+    )
+    upstream, up_port = await _stalled_comfy_upstream(allow_test_listener)
+    _point_comfy_at(monkeypatch, up_port)
+    shell = _StopRecorder()
+    monkeypatch.setattr(comfy_mod, "_shell", shell)
+
+    async def snap():
+        return {"queue_running": [], "queue_pending": []}
+
+    monkeypatch.setattr(comfy_mod, "_queue_snapshot", snap)
+    port = await proxy_listener()
+
+    _reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    _stop_reading(writer)
+    body = b"q" * 8000
+    writer.write(
+        b"POST /prompt HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 8000\r\n\r\n" + body
+    )
+    await writer.drain()  # forwarded: the upstream absorbs ~2 KB and reads no more
+    await _wait_until(lambda: comfy_mod._slot_active == 1, timeout=2)
+    await _wait_until(lambda: comfy_mod._idle_holds == 0, timeout=2)  # the silent state: slot, no hold
+    writer.write_eof()  # the client is gone, without ever reading the answer
+
+    # A slot cannot outlive the sockets that held it, whatever the pipes do.
+    await _wait_until(lambda: comfy_mod._slot_active == 0, timeout=5)
+    await _wait_until(lambda: not comfy_mod._live_sessions, timeout=8)
+    await _wait_until(lambda: _close_wait_sockets(port) == 0, timeout=8)
+    await asyncio.sleep(0.2)  # let the fake upstream's handler see the closed peer
+    upstream.close()
+
+
+@pytest.mark.asyncio
+async def test_a_slot_behind_a_blocked_pipe_is_bounded_by_the_silence_budget(
+    monkeypatch, proxy_listener, allow_test_listener
+):
+    """The other half: the client's FIN is not even readable.
+
+    A stalled upload saturates the reader's buffer, so the transport stops
+    reading the socket and the peer's FIN stays in the kernel. No liveness probe
+    can see it, so the *write* side has to be bounded: a peer that has accepted
+    no byte for ``CARETAKER_COMFY_CONN_IDLE_TIMEOUT`` is as dead as a silent
+    reader, and ending the pipe is what folds the session and returns the slot.
+    """
+    _env(
+        monkeypatch,
+        CARETAKER_COMFY_MAX_CONCURRENT="1",
+        CARETAKER_COMFY_CONN_IDLE_TIMEOUT="1",
+    )
+    upstream, up_port = await _stalled_comfy_upstream(allow_test_listener)
+    _point_comfy_at(monkeypatch, up_port)
+    shell = _StopRecorder()
+    monkeypatch.setattr(comfy_mod, "_shell", shell)
+
+    async def snap():
+        return {"queue_running": [], "queue_pending": []}
+
+    monkeypatch.setattr(comfy_mod, "_queue_snapshot", snap)
+    port = await proxy_listener()
+
+    _reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    _stop_reading(writer)
+    with contextlib.suppress(TimeoutError, ConnectionError):
+        async with asyncio.timeout(2):
+            writer.write(
+                b"POST /prompt HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4194304\r\n\r\n"
+            )
+            for _ in range(64):
+                writer.write(b"y" * 65536)
+                await writer.drain()
+    writer.write_eof()  # ignored by the socket: its buffer is full
+    assert comfy_mod._slot_active == 1  # the permit is really held right now
+
+    await _wait_until(lambda: comfy_mod._slot_active == 0, timeout=6)
+    await _wait_until(lambda: not comfy_mod._live_sessions, timeout=6)
+    await asyncio.sleep(0.2)  # let the fake upstream's handler see the closed peer
+    upstream.close()
+
+
+@pytest.mark.asyncio
+async def test_a_slot_held_by_a_gone_client_is_detected_and_released(
+    monkeypatch, caplog
+):
+    """The contradiction has to be detectable, not silent (caretaker#62).
+
+    A session whose client is already gone can never use its slot again. The
+    idle boundary knows both halves — the counter and the registered sessions —
+    so it folds such a slot and says so at WARNING level instead of leaving
+    ``slot_active=1`` standing with no live connection behind it.
+    """
+    _env(monkeypatch, CARETAKER_COMFY_IDLE_SECONDS="1", CARETAKER_COMFY_MAX_CONCURRENT="1")
+
+    async def snap():
+        return {"queue_running": [], "queue_pending": []}
+
+    monkeypatch.setattr(comfy_mod, "_queue_snapshot", snap)
+    monkeypatch.setattr(comfy_mod, "_shell", _StopRecorder())
+
+    session = comfy_mod._ProxySession(_GoneReader(), _FakeWriter())
+    ok, _sem = await comfy_mod._acquire_slot(5, session=session)
+    assert ok
+    # A *completed* poll: request over and drained. That is the only state the
+    # idle boundary may reclaim — an unfinished upload keeps its hold, which is
+    # what the sibling pin (test_a_half_closed_upload_is_never_stopped_under)
+    # requires (caretaker#62 review round 2).
+    session.sniff.feed(b"GET /queue HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+    session.hold.close()  # the request was complete: no hold, exactly as measured
+    assert comfy_mod._slot_active == 1
+    assert len(comfy_mod._live_sessions) == 1
+
+    with caplog.at_level(logging.WARNING):
+        assert await comfy_mod._idle_watcher_tick() == "idle"
+
+    assert comfy_mod._slot_active == 0
+    assert session.holds_slot() is False
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("no live connection" in message for message in messages), messages
+    await session.close()
+
+
+@pytest.mark.asyncio
+async def test_a_phantom_slot_is_returned_to_the_concurrency_budget(monkeypatch, caplog):
+    """``slot_active`` above the sessions that hold it has to heal, not stand.
+
+    A leaked counter is the whole capacity under ``max_concurrent: 1``: the
+    permit must go back to the shared semaphore so the next client is served
+    without a restart.
+    """
+    _env(monkeypatch, CARETAKER_COMFY_IDLE_SECONDS="1", CARETAKER_COMFY_MAX_CONCURRENT="1")
+
+    async def snap():
+        return {"queue_running": [], "queue_pending": []}
+
+    monkeypatch.setattr(comfy_mod, "_queue_snapshot", snap)
+    monkeypatch.setattr(comfy_mod, "_shell", _StopRecorder())
+
+    sem = comfy_mod._get_slot_semaphore()
+    await sem.acquire()  # the permit really is consumed
+    comfy_mod._slot_active = 1  # ... but no session owns it
+
+    with caplog.at_level(logging.WARNING):
+        assert await comfy_mod._idle_watcher_tick() == "idle"
+
+    assert comfy_mod._slot_active == 0
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("no live connection" in message for message in messages), messages
+    # Capacity is back: the next client is served instead of queueing forever.
+    ok, granted = await comfy_mod._acquire_slot(1)
+    assert ok
+    comfy_mod._release_slot(granted)
+
+
+@pytest.mark.asyncio
+async def test_shutdown_returns_while_a_proxied_connection_is_held(
+    monkeypatch, proxy_listener, allow_test_listener
+):
+    """Red->green for the shutdown half of caretaker#62.
+
+    ``shutdown_async`` closed the listening socket and then awaited
+    ``wait_closed()``, which returns only once every handler has finished. One
+    held proxied connection therefore pinned the lifespan shutdown: the systemd
+    unit sat in silence for its whole ``TimeoutStopSec`` (90 s) and was
+    SIGKILLed, three times in a row on the production unit.
+    """
+    _env(monkeypatch)
+    upstream, up_port = await _fake_comfy_keeps_connections(allow_test_listener)
+    _point_comfy_at(monkeypatch, up_port)
+    shell = _StopRecorder()
+    monkeypatch.setattr(comfy_mod, "_shell", shell)
+    port = await proxy_listener()
+
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        writer.write(b"GET /queue HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        await writer.drain()
+        assert (await _read_response(reader))[0] == 200
+        assert comfy_mod._slot_active == 1  # the connection holds the only slot
+
+        async with asyncio.timeout(3):
+            await comfy_mod.shutdown_async()
+    finally:
+        writer.close()
+        upstream.close()
+
+    assert comfy_mod._proxy_server is None
+    assert comfy_mod._slot_active == 0  # folded with the session, not left standing
+    assert len(comfy_mod._live_sessions) == 0
+
+
+# --- caretaker#62 review round 1: two verified bugs in the first fix
+#
+# 1. A FIN is the end of the *request side*, not of the request. The first round
+#    folded the session on the bare EOF flag, which is set even while request
+#    bytes are still buffered (or still inside a blocked write), so a client
+#    that half-closed after a complete upload could have that upload truncated.
+# 2. The shutdown budget started only after session closure, which may spend its
+#    full per-writer allowance first — so the advertised ceiling was not a bound.
+
+
+class _HalfClosedUpload:
+    """Client reader double: the FIN has arrived, upload bytes have not.
+
+    ``_eof`` is what a real ``StreamReader`` sets once the peer's FIN is
+    processed, and it is set here even though bytes are still to be read — the
+    state in which folding on the raw EOF flag loses the tail of a valid upload.
+    ``at_eof()`` reports the *drained* truth (``_eof`` and nothing left), which
+    is what the pump and the idle boundary have to ask (caretaker#62 reviews).
+    """
+
+    _eof = True
+
+    def __init__(self, first: bytes, rest: bytes) -> None:
+        self._parts = [first, rest]
+
+    def at_eof(self) -> bool:
+        return not self._parts
+
+    async def read(self, _size: int = -1) -> bytes:
+        return self._parts.pop(0) if self._parts else b""
+
+
+class _GatedWriter:
+    """Upstream writer double: the first write is not accepted for a while."""
+
+    def __init__(self) -> None:
+        self.chunks = bytearray()
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    def write(self, data) -> None:
+        self.chunks.extend(data)
+        self.started.set()
+
+    async def drain(self) -> None:
+        if not self.release.is_set():
+            await self.release.wait()
+
+    def close(self) -> None:
+        return None
+
+    async def wait_closed(self) -> None:
+        return None
+
+
+class _SilentReader:
+    """Upstream reader double: the answer never comes in this pin."""
+
+    async def read(self, _size: int = -1) -> bytes:
+        await asyncio.Event().wait()
+        return b""  # pragma: no cover
+
+
+async def _half_closed_upload_session(first: bytes, rest: bytes):
+    """A registered session holding a real permit, mid-upload, with FIN seen."""
+    upstream_writer = _GatedWriter()
+    session = comfy_mod._ProxySession(_HalfClosedUpload(first, rest), _FakeWriter())
+    session.attach_upstream(_SilentReader(), upstream_writer)
+    ok, _sem = await comfy_mod._acquire_slot(5, session=session)
+    assert ok
+    return session, upstream_writer
+
+
+@pytest.mark.asyncio
+async def test_a_half_closed_upload_is_not_truncated_by_the_fold():
+    """Review finding 1: the pump may free the slot, never the unread upload.
+
+    The client has sent FIN and part of its upload is still to be forwarded (the
+    request direction is waiting for the upstream to accept an earlier chunk).
+    Folding the session on the bare EOF flag cancels that direction, so the
+    remaining request bytes never reach Comfy and a valid upload arrives
+    truncated. The permit is real here, so the assertions can tell release from
+    hold, and the drained answer is exercised through ``at_eof()``.
+    """
+    first = b"POST /prompt HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 14\r\n\r\nabcdef"
+    rest = b"ghijklmnop"
+    session, upstream_writer = await _half_closed_upload_session(first, rest)
+    assert comfy_mod._slot_active == 1
+
+    pump = asyncio.create_task(comfy_mod._pump(session))
+    try:
+        await asyncio.wait_for(upstream_writer.started.wait(), timeout=2)
+        # Unread body bytes are still pending: the upload keeps its hold (which
+        # is what keeps the idle stop off it) and its permit.
+        await asyncio.sleep(0.8)  # a folding poll fires inside this window
+        assert comfy_mod._idle_holds == 1
+        assert comfy_mod._slot_active == 1
+        # The idle boundary must not reclaim it either, whatever the raw EOF says.
+        assert comfy_mod._reconcile_slot_accounting() == 0
+        assert comfy_mod._slot_active == 1
+        assert comfy_mod._idle_holds == 1
+        upstream_writer.release.set()
+
+        await asyncio.wait_for(pump, timeout=5)
+    finally:
+        if not pump.done():
+            pump.cancel()
+            await asyncio.gather(pump, return_exceptions=True)
+
+    assert bytes(upstream_writer.chunks) == first + rest
+    # Once the upload has drained, both are folded.
+    assert comfy_mod._slot_active == 0
+    assert comfy_mod._idle_holds == 0
+
+
+@pytest.mark.asyncio
+async def test_a_half_closed_upload_is_never_stopped_under(monkeypatch):
+    """Review finding 1's consequence: the idle watcher must not kill Comfy.
+
+    The tick reconciles the proxy's slots before it decides anything. Reclaiming
+    a half-closed session there closes the hold that defers the release, and
+    with an expired budget and an empty queue the watcher then stops Comfy while
+    the client's upload is still on its way — the exact outage the deferral
+    exists to prevent.
+    """
+    _env(monkeypatch, CARETAKER_COMFY_IDLE_SECONDS="5")
+    stops: list[int] = []
+
+    async def empty_queue():
+        return {"queue_running": [], "queue_pending": []}
+
+    async def record_stop():
+        stops.append(1)
+        return True
+
+    monkeypatch.setattr(comfy_mod, "_queue_snapshot", empty_queue)
+    monkeypatch.setattr(comfy_mod, "stop_comfy", record_stop)
+
+    session, _upstream_writer = await _half_closed_upload_session(
+        b"POST /prompt HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 40\r\n\r\nabcdef",
+        b"ghijklmnop",
+    )
+    session.sniff.feed(b"POST /prompt HTTP/1.1\r\nContent-Length: 40\r\n\r\nabcdef")
+    assert session.sniff.in_message is True  # the request is not complete yet
+    assert comfy_mod._idle_holds == 1
+    comfy_mod._last_activity_monotonic = time.monotonic() - 60  # budget long gone
+
+    assert await comfy_mod._idle_watcher_tick() == "deferred"
+    assert stops == []  # Comfy was not stopped under a live upload
+    assert comfy_mod._slot_active == 1  # nor was the permit reclaimed
+    assert comfy_mod._idle_holds == 1
+    await session.close()
+
+
+class _HangingServer:
+    """Server double: ``wait_closed()`` never returns on its own."""
+
+    def __init__(self) -> None:
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+
+    async def wait_closed(self) -> None:
+        await asyncio.Event().wait()
+
+
+class _StuckTranscript:
+    """Transport double behind a writer whose graceful close never lands."""
+
+    def __init__(self, writer: "_StuckCloseWriter") -> None:
+        self._writer = writer
+
+    def abort(self) -> None:
+        self._writer.aborted = True
+        self._writer.finished.set()
+
+
+class _StuckCloseWriter:
+    """Upstream writer double: the flush a graceful close waits for never lands."""
+
+    def __init__(self) -> None:
+        self.aborted = False
+        self.finished = asyncio.Event()
+        self.transport = _StuckTranscript(self)
+
+    def write(self, _data) -> None:
+        return None
+
+    async def drain(self) -> None:
+        return None
+
+    def get_extra_info(self, _name):
+        return None
+
+    def close(self) -> None:
+        return None
+
+    async def wait_closed(self) -> None:
+        await self.finished.wait()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_aborts_a_close_that_is_already_flushing(monkeypatch):
+    """Review finding 2: the deadline has to cancel work it does not own.
+
+    A handler that is already inside ``session.close()``, waiting for the request
+    side to flush, is not cancelled by the shutdown's own (immediately returning)
+    second close. Without an explicit abort on timeout the sockets survive the
+    deadline for the whole connection-idle allowance — or for ever when that is
+    zero — while shutdown reports that the connections were aborted.
+    """
+    _env(
+        monkeypatch,
+        CARETAKER_COMFY_SHUTDOWN_TIMEOUT="1",
+        CARETAKER_COMFY_CONN_IDLE_TIMEOUT="300",  # the original close would wait it out
+    )
+    server = _HangingServer()
+    comfy_mod._proxy_server = server
+
+    session = comfy_mod._ProxySession(_FakeWriter(), _FakeWriter())
+    upstream_writer = _StuckCloseWriter()
+    session.attach_upstream(_SilentReader(), upstream_writer)
+    close_task = asyncio.create_task(session.close())  # the handler's own close
+    try:
+        await _wait_until(lambda: session._closed, timeout=2)  # inside the flush
+        assert not close_task.done()
+
+        started = time.monotonic()
+        await asyncio.wait_for(comfy_mod.shutdown_async(), timeout=10)
+        elapsed = time.monotonic() - started
+
+        assert elapsed < 1.6, f"shutdown took {elapsed:.2f}s with a 1s budget"
+        assert server.closed is True
+        assert upstream_writer.aborted is True, "the stuck close was not aborted"
+        await _wait_until(lambda: close_task.done(), timeout=2)
+        await _wait_until(lambda: not comfy_mod._live_sessions, timeout=2)
+    finally:
+        if not close_task.done():
+            close_task.cancel()
+            await asyncio.gather(close_task, return_exceptions=True)
+        comfy_mod._proxy_server = None
+
+
+@pytest.mark.asyncio
+async def test_shutdown_spends_one_budget_on_sessions_and_the_listener(
+    monkeypatch, proxy_listener, allow_test_listener
+):
+    """Review finding 2: the budget has to cover the shutdown, not follow it.
+
+    Both peers refuse the last buffered write, so neither socket can be closed
+    gracefully. With one second configured, spending a second per writer before
+    the clock even starts (and only then waiting for the listener) makes the
+    advertised budget meaningless: the whole shutdown takes about twice it.
+    """
+    _env(
+        monkeypatch,
+        CARETAKER_COMFY_MAX_CONCURRENT="1",
+        CARETAKER_COMFY_SHUTDOWN_TIMEOUT="1",
+    )
+    upstream, up_port = await _stalled_comfy_upstream(allow_test_listener)
+    _point_comfy_at(monkeypatch, up_port)
+    shell = _StopRecorder()
+    monkeypatch.setattr(comfy_mod, "_shell", shell)
+
+    async def snap():
+        return {"queue_running": [], "queue_pending": []}
+
+    monkeypatch.setattr(comfy_mod, "_queue_snapshot", snap)
+    port = await proxy_listener()
+
+    _reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    _stop_reading(writer)  # neither peer will take the last bytes
+    try:
+        # Payloads large enough that both of the proxy's sockets hold data the
+        # peers will not take: a graceful close can then only wait on each of
+        # them, which is exactly what must not happen before the budget starts.
+        body = b"w" * (4 * 1024 * 1024)
+        writer.write(
+            b"POST /prompt HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: "
+            + str(len(body)).encode()
+            + b"\r\n\r\n"
+            + body
+        )
+        await _wait_until(lambda: comfy_mod._slot_active == 1, timeout=2)
+        await asyncio.sleep(1.5)  # both directions have queued data by now
+
+        started = time.monotonic()
+        await asyncio.wait_for(comfy_mod.shutdown_async(), timeout=10)
+        elapsed = time.monotonic() - started
+    finally:
+        writer.close()
+        await asyncio.sleep(0.2)
+        upstream.close()
+
+    assert comfy_mod._proxy_server is None
+    assert not comfy_mod._live_sessions
+    assert elapsed < 1.6, f"shutdown took {elapsed:.2f}s with a 1s budget"
+
+
+@pytest.mark.asyncio
+async def test_a_permit_granted_to_an_already_closed_session_is_returned(
+    monkeypatch,
+):
+    """Review round 3: a session folded while queued must not take the permit.
+
+    Shutdown closes a queued session while its semaphore acquisition is still
+    pending. The acquisition then completes anyway, counts itself and attaches
+    the permit to a session that is already released and out of the registry —
+    and every later ``release_request_side()`` returns at once because
+    ``_released`` is already true. That permit belongs to nobody: ``slot_active``
+    grows for a dead session and the concurrency budget is gone until a restart.
+    """
+    _env(monkeypatch, CARETAKER_COMFY_MAX_CONCURRENT="1")
+    monkeypatch.setattr(comfy_mod, "_shell", _StopRecorder())
+
+    ok, holder_sem = await comfy_mod._acquire_slot(1)
+    assert ok
+    assert comfy_mod._slot_active == 1  # the only permit is taken
+
+    session = comfy_mod._ProxySession(_EofReader(), _FakeWriter())
+    acquire = asyncio.create_task(comfy_mod._acquire_slot(30, session=session))
+    try:
+        await _wait_until(lambda: comfy_mod._slot_waiting == 1, timeout=2)
+
+        # The shutdown folds the queued session while its wait is still pending.
+        await comfy_mod._close_proxy_sessions()
+        assert not comfy_mod._live_sessions  # folded and unregistered
+
+        comfy_mod._release_slot(holder_sem)  # the queued acquire now succeeds
+        ok, _sem = await asyncio.wait_for(acquire, timeout=3)
+    finally:
+        if not acquire.done():
+            acquire.cancel()
+            await asyncio.gather(acquire, return_exceptions=True)
+
+    assert ok is False, "a closed session must not be handed a permit"
+    assert comfy_mod._slot_active == 0
+    assert session.holds_slot() is False
+    # ... and the permit itself is back: the next client is served at once.
+    ok, granted = await comfy_mod._acquire_slot(1)
+    assert ok
+    comfy_mod._release_slot(granted)

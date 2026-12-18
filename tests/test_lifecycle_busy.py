@@ -194,8 +194,9 @@ def basalt_surface(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(basalt_mod, name, None)
     for name in ("_anchor_seen", "_owns_engine", "_ready", "_launch_version_known"):
         monkeypatch.setattr(basalt_mod, name, False)
-    for name in ("_served_model", "_last_use"):
-        monkeypatch.setattr(basalt_mod, name, None)
+    # #92 replaced the ``_served_model`` bookkeeping with the live engine payload, so
+    # only the idle clock is reset here.
+    monkeypatch.setattr(basalt_mod, "_last_use", None)
     monkeypatch.setattr(basalt_mod, "base_url", lambda: "http://127.0.0.1:11470")
 
     async def _not_serving() -> bool:
@@ -1215,6 +1216,13 @@ async def test_a_finished_ensure_under_the_lock_skips_the_eviction(
         return {"up": True}
 
     monkeypatch.setattr(strata, "status_strata", _up)
+
+    # The warm branch then asks the engine which model it serves (#92): answer it
+    # without a network probe, so this pin stays about the skipped eviction.
+    async def _probe_loaded_model(deadline):
+        return "qwen4-35b-a3b", True
+
+    monkeypatch.setattr(basalt_mod, "_probe_loaded_model", _probe_loaded_model)
 
     # A busy llama lock would refuse the start for an engine that is already serving.
     holder = mgr._hold_lifecycle("switch_model model-a")

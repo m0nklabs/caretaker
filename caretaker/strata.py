@@ -1364,7 +1364,7 @@ async def _admit_basalt_eviction(
     The yielded callable performs the release under that held lock, so it cannot
     be refused any more. The lock ORDER is unchanged and that is deliberate:
     Strata's surface lock → basalt's module lock, never the reverse (basalt takes
-    Strata's lock *before* its own — see basalt's ``_release_strata_before_start``
+    Strata's lock *before* its own — see basalt's ``_evicted_for_start``
     and caretaker#74). Holding basalt's lock across the llama unload adds no
     cycle: ``ensure_basalt`` already holds it while unloading llama-server.
 
@@ -1704,7 +1704,14 @@ async def admit_release(
     ):
 
         async def _release() -> dict:
-            """Stop the engine now; the lifecycle lock is held by ``admit_release``."""
+            """Stop the engine now; the lifecycle lock is held by ``admit_release``.
+
+            Deliberately *not* shielded here: the same stop backs ``release_strata`` and
+            the shutdown drain, and an un-cancellable await would make their timeouts
+            unbounded. A caller that must survive a cancellation (basalt's eviction,
+            caretaker#92) shields this call on its own side, where it knows the stop has
+            begun.
+            """
             return await _stop_locked()
 
         yield _release

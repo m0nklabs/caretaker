@@ -574,7 +574,7 @@ async def strata_release_route() -> JSONResponse:
 
 @app.get("/basalt/status", dependencies=[Depends(require_caretaker_key)])
 async def basalt_status_route() -> dict:
-    """Readiness of the basalt engine plus its idle timer.
+    """Readiness of the basalt engine, its idle timer and the actually loaded model.
 
     Never a refusal: this is the route an operator uses to find out why the engine
     does not release, so a broken knob is reported as text instead of a 503.
@@ -584,15 +584,20 @@ async def basalt_status_route() -> dict:
 
 @app.post("/basalt/ensure", dependencies=[Depends(require_caretaker_key)])
 async def basalt_ensure_route(request: Request) -> JSONResponse:
-    """Start the basalt engine on demand; llama-server is unloaded first (exclusive).
+    """Start the basalt engine on demand, or switch it to the requested model.
 
-    The body is optional: ``{"model": "<name>"}`` is recorded for the status surface
-    only. The engine serves what its own config declares, so the name cannot select
-    something else here — that would be a second controller for one process.
+    The body is optional: ``{"model": "<name>"}`` names the alias to serve. When the
+    engine is already serving a different model, ensure asks the engine's own
+    ``POST /v1/load`` to switch (the router unloads the old model first) and waits
+    for the requested model to be the loaded one within the readiness budget; an
+    ``@basalt`` suffix is normalised. The same model, or no model, is idempotent.
 
-    Like ``/strata/ensure`` this start unloads llama-server first, so the wait on
-    the llama lifecycle lock is bounded by :func:`lifecycle_wait_seconds` and its
-    expiry answers the typed ``409 lifecycle_busy`` (caretaker#65).
+    A cold start still unloads llama-server first (exclusive), so its wait on every
+    lifecycle lock it needs — Strata's, this module's and llama's — is bounded by
+    :func:`lifecycle_wait_seconds` and charged to one budget (caretaker#65): a
+    concurrent ensure answers ``409 lifecycle_busy`` with ``Retry-After`` instead of
+    queueing past the caller's timeout — never ``503`` or ``basalt_start_conflict``,
+    which would blame or kill the in-flight switch.
     """
     raw = await request.body()
     model: str | None = None
