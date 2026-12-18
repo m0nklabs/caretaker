@@ -487,7 +487,7 @@ async def basalt_ensure_route(request: Request) -> JSONResponse:
     for the requested model to be the loaded one within the readiness budget; an
     ``@basalt`` suffix is normalised. The same model, or no model, is idempotent.
     A cold start still unloads llama-server first (exclusive). If another lifecycle
-    operation holds the lock past this request's readiness budget, the answer is
+    operation holds the lock when this request arrives, the answer is
     ``409 basalt_lifecycle_busy`` with ``Retry-After`` (never ``503`` or
     ``basalt_start_conflict``, which would blame or kill the in-flight switch).
     """

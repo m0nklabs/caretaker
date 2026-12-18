@@ -2559,7 +2559,7 @@ async def test_a_warm_initial_probe_is_bounded_by_the_ready_timeout(monkeypatch)
     assert state["loads"] == [], "no load may be attempted after a timed-out probe"
 
 
-async def test_a_concurrent_ensure_gets_a_typed_busy_answer_within_the_deadline(
+async def test_a_concurrent_ensure_fails_fast_with_a_typed_busy_answer(
     monkeypatch,
 ):
     state = await _owned_serving_engine(
@@ -2571,8 +2571,15 @@ async def test_a_concurrent_ensure_gets_a_typed_busy_answer_within_the_deadline(
     )
     clock = _FakeClock()
     monkeypatch.setattr(basalt_mod, "time", clock)
-    budget = {"value": 240.0}
-    monkeypatch.setattr(basalt_mod, "ready_timeout", lambda: budget["value"])
+    lock = basalt_mod._lock
+    real_acquire = lock.acquire
+    lock_acquires: list[int] = []
+
+    async def spy_acquire():
+        lock_acquires.append(1)
+        return await real_acquire()
+
+    monkeypatch.setattr(lock, "acquire", spy_acquire)
     load_started = asyncio.Event()
     release_load = asyncio.Event()
 
@@ -2591,7 +2598,8 @@ async def test_a_concurrent_ensure_gets_a_typed_busy_answer_within_the_deadline(
     )
     try:
         await asyncio.wait_for(load_started.wait(), timeout=1.0)
-        budget["value"] = 0.01
+        assert lock.locked() is True
+        assert len(lock_acquires) == 1
         loop = asyncio.get_running_loop()
         started = loop.time()
         with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
@@ -2601,25 +2609,50 @@ async def test_a_concurrent_ensure_gets_a_typed_busy_answer_within_the_deadline(
         elapsed = loop.time() - started
 
         assert excinfo.value.code == basalt_mod.CODE_LIFECYCLE_BUSY
-        assert elapsed < 0.5
-        assert basalt_mod._lock.locked() is True
+        assert elapsed < 0.2, "the busy answer must not wait for the lock"
+        assert len(lock_acquires) == 1, "the busy request must not await the lock"
+        assert lock.locked() is True
 
         release_load.set()
         result = await asyncio.wait_for(first, timeout=1.0)
         assert result["ok"] is True
         assert result["model"] == "qwen4-35b-a3b-abliterated"
-        assert basalt_mod._lock.locked() is False
+        assert lock.locked() is False
 
-        budget["value"] = 240.0
         later = await basalt_mod.ensure_basalt("qwen4-35b-a3b-abliterated")
         assert later["ok"] is True
         assert later["model"] == "qwen4-35b-a3b-abliterated"
+        assert len(lock_acquires) == 2
     finally:
         release_load.set()
         if not first.done():
             first.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await first
+
+
+async def test_a_zero_wake_budget_on_a_free_lock_is_not_busy(monkeypatch):
+    """Budget exhaustion is not contention: fail-fast admission only refuses a held lock."""
+    state = await _owned_serving_engine(
+        monkeypatch,
+        [
+            ("qwen4-35b-a3b", "loaded"),
+            ("qwen4-35b-a3b-abliterated", "unloaded"),
+        ],
+    )
+    monkeypatch.setattr(basalt_mod, "ready_timeout", lambda: 0.0)
+
+    async def immediate_probe():
+        return "qwen4-35b-a3b"
+
+    monkeypatch.setattr(basalt_mod, "_current_loaded_model", immediate_probe)
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        await basalt_mod.ensure_basalt("qwen4-35b-a3b")
+
+    assert excinfo.value.code == basalt_mod.CODE_NOT_READY
+    assert state["loads"] == []
+    assert basalt_mod._lock.locked() is False
 
 
 def test_the_basalt_ensure_route_answers_a_busy_lock_as_409(monkeypatch):

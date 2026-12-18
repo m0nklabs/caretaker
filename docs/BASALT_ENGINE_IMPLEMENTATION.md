@@ -78,7 +78,7 @@ dying tree.
 | `basalt_not_configured` | binary, config, model file or port setting is unusable | fix the configuration |
 | `basalt_not_ready` | the start, or a model switch's confirmation, exceeded `CARETAKER_BASALT_READY_TIMEOUT` (default 240 s) | read the returned tail or model; a failed start is stopped, not left behind |
 | `basalt_model_load_failed` | the running engine refused or failed `POST /v1/load` for the requested model | read the engine detail in the message; no success is reported |
-| `basalt_lifecycle_busy` | another lifecycle operation held the lock past this request's `CARETAKER_BASALT_READY_TIMEOUT` budget (409 with `Retry-After`) | retry after the in-flight operation; it was not cancelled |
+| `basalt_lifecycle_busy` | another lifecycle operation currently holds the lock (409 with `Retry-After`) | retry after the in-flight operation; it was not cancelled or waited on |
 | `basalt_stop_failed` | the group survived `SIGKILL`, or llama did not unload, or the port still answers after the stop | the memory is still held; do not start another engine |
 
 ## Configuration
@@ -124,10 +124,10 @@ by `CARETAKER_BASALT_READY_TIMEOUT`. The same model, or no model, makes no load 
 `GET /basalt/status` reports under `model` the alias the live `/v1/models` payload (or
 `/health`) reports loaded, not the last requested name.
 
-All ensures are serialised by the basalt lifecycle lock. Admission waits for that lock
-are bounded by the same `CARETAKER_BASALT_READY_TIMEOUT` budget: a request that cannot
-take the lock in time answers `409 basalt_lifecycle_busy` with `Retry-After` and the
-flat `{"error", "message"}` body, leaving the in-flight switch untouched. The warm
+All ensures are serialised by the basalt lifecycle lock. Admission is fail-fast: a
+concurrent ensure that finds the lock held answers `409 basalt_lifecycle_busy`
+immediately with `Retry-After` and the flat `{"error", "message"}` body instead of
+queueing behind a long switch, leaving the in-flight operation untouched. The warm
 initial model probe, the switch probes and the cold-start model selection are all
 bounded by the one deadline computed when ensure starts.
 

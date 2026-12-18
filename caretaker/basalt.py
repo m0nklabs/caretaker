@@ -1241,33 +1241,61 @@ def _reconcile_exited_tree() -> None:
     _tail.clear()
 
 
+def _lifecycle_busy() -> BasaltLifecycleError:
+    """Typed refusal when another lifecycle operation holds the basalt lock."""
+    return BasaltLifecycleError(
+        "basalt ensure is busy with another lifecycle operation; retry after "
+        "it finishes",
+        code=CODE_LIFECYCLE_BUSY,
+    )
+
+
+async def _abandon_lock_probe(probe: asyncio.Task[bool]) -> None:
+    """Cancel a lock-acquire probe, draining it and releasing a lock it took.
+
+    A probe that acquired a free, unwaited lock reports True and holds it; a
+    cancelled request must hand that lock back rather than leak it to a release
+    that will never come. A probe that was queued holds nothing; draining it
+    stops it from taking the lock later.
+    """
+    probe.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        if await probe:
+            _lock.release()
+
+
 @contextlib.asynccontextmanager
-async def _admitted_lock(deadline: float) -> AsyncIterator[None]:
-    """Take the basalt lifecycle lock within the request's remaining budget.
+async def _fail_fast_lock() -> AsyncIterator[None]:
+    """Take the basalt lifecycle lock only when it is free; never queue behind a switch.
 
     A warm switch can hold this lock for the whole engine load (measured ~41 s).
-    Queueing a second ensure behind it without a bound recreates caretaker#65 on
-    this surface: the caller's transport times out before the lock is ever taken.
-    The caller's own ``CARETAKER_BASALT_READY_TIMEOUT`` deadline bounds the
-    admission wait, and an expiry is a distinct ``basalt_lifecycle_busy`` answer
-    (never ``basalt_start_conflict``, which means "release and retry" and must
-    not tempt a caller to kill an in-flight switch). The lock is released on
-    every acquired path.
+    Queueing a second ensure behind it recreates caretaker#65 on this surface:
+    Guardian's client times out long before the lock is taken. A held lock
+    therefore answers immediately with the distinct ``basalt_lifecycle_busy``
+    code (never ``basalt_start_conflict``, which would tempt a caller to kill the
+    in-flight switch). For the unlocked case one loop turn decides without
+    queueing: an unwaited free lock is acquired, while a pending waiter means the
+    probe is cancelled, drained (releasing a lock it took) and refused as busy.
+    The lock is released on every acquired path.
     """
+    if _lock.locked():
+        logger.info("basalt: ensure refused while lifecycle lock is held")
+        raise _lifecycle_busy()
+    probe = asyncio.ensure_future(_lock.acquire())
     try:
-        await asyncio.wait_for(
-            _lock.acquire(), timeout=max(0.0, deadline - time.monotonic())
-        )
-    except TimeoutError as exc:
-        raise BasaltLifecycleError(
-            "basalt ensure is busy with another lifecycle operation; retry after "
-            "it finishes",
-            code=CODE_LIFECYCLE_BUSY,
-        ) from exc
-    try:
-        yield
-    finally:
-        _lock.release()
+        await asyncio.sleep(0)
+    except BaseException:
+        await _abandon_lock_probe(probe)
+        raise
+    if probe.done() and not probe.cancelled() and probe.result():
+        try:
+            yield
+        finally:
+            _lock.release()
+        return
+    await _abandon_lock_probe(probe)
+    logger.info("basalt: ensure refused while lifecycle lock is held")
+    raise _lifecycle_busy()
 
 
 async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
@@ -1288,7 +1316,7 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
     deadline = time.monotonic() + budget
     target = _normalise_model(model)
     await _release_strata_before_start()
-    async with _admitted_lock(deadline):
+    async with _fail_fast_lock():
         # Reconcile *before* the readiness branch: a dead tree whose group is gone must
         # not lend its ownership, and its latched anchor must not vouch for whatever
         # answers on the port next.
