@@ -904,10 +904,12 @@ async def _strata_eviction_needed(budget: AdmissionBudget) -> bool:
         return False
     remaining = budget.remaining()
     if remaining is not None and remaining <= 0:
-        # No allowance left to prove anything, and a probe is not free: nothing was
-        # destroyed, and the in-lock ``_refuse_if_strata_warm`` answers with the typed
-        # conflict instead of this preflight spending a budget it does not have.
-        return False
+        # No allowance left to prove anything. Skipping the eviction here would answer a
+        # warm Strata with the typed conflict, i.e. a 503 that no zero-budget retry can
+        # ever get past — so assume the eviction may be needed and let the reservations
+        # decide (they take no time when the locks are free, and stopping an engine that
+        # is not there is a no-op).
+        return True
     try:
         if remaining is None:
             snapshot = await _strata.status_strata()
@@ -917,7 +919,9 @@ async def _strata_eviction_needed(budget: AdmissionBudget) -> bool:
             async with asyncio.timeout(remaining):
                 snapshot = await _strata.status_strata()
     except (TimeoutError, _strata.StrataLifecycleError):
-        return False
+        # Unknowable within the allowance: same reasoning as above — assume it may be
+        # needed rather than refuse a warm Strata forever.
+        return True
     return bool(snapshot.get("up"))
 
 
@@ -1242,11 +1246,17 @@ async def ensure_basalt(
             _ready = True
             return {"ok": True, **_snapshot(up=True)}
 
-        # Everything from here on can destroy something (the orphan cleanup, then
-        # the llama unload), so the llama admission is established first: a busy
-        # lifecycle refuses with no tree stopped and llama-server still serving.
-        async with _llama_unload_held(budget, reserved_unload) as unload:
+        # Two destructive steps may follow (an orphan cleanup, then the llama unload),
+        # and both run under the llama admission — but it is taken lazily: only when a
+        # cleanup really is due, or just before the unload itself. A busy llama lock then
+        # cannot mask a persistent refusal (a launch config error, an occupied port, an
+        # owned unready tree), and a no-op request does not hold the lock at all.
+        async with contextlib.AsyncExitStack() as exits:
+            unload = reserved_unload
             if _owns_engine and _process is not None and _process.returncode is not None:
+                unload = await exits.enter_async_context(
+                    _llama_unload_held(budget, reserved_unload)
+                )
                 # The launcher ended but its group survives: a descendant is holding
                 # VRAM with nobody left to reap it. Clean that up instead of refusing
                 # forever.
@@ -1277,6 +1287,10 @@ async def ensure_basalt(
 
             _validate_launch()
             await _refuse_if_strata_warm()
+            if unload is None:
+                unload = await exits.enter_async_context(
+                    _llama_unload_held(budget, reserved_unload)
+                )
             await _unload_llama(budget, unload=unload)
 
         # Which build this start runs is decided now, before the spawn: the readiness

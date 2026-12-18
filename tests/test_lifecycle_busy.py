@@ -854,6 +854,77 @@ def _patch_manager_admission(monkeypatch: pytest.MonkeyPatch, order=None) -> Non
     monkeypatch.setattr(basalt_mod, "_manager", lambda: _Manager())
 
 
+async def test_a_spent_budget_still_assumes_a_warm_strata_needs_evicting(
+    monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A zero budget must not turn a warm Strata into a 503 that no retry gets past.
+
+    With nothing left to probe with, the preflight assumes the eviction may be needed
+    and lets the reservations decide; skipping it would answer the typed conflict
+    instead of evicting an engine that the request has to replace anyway
+    (caretaker#65 review 7).
+    """
+    probes: list[int] = []
+
+    async def _up() -> dict:
+        probes.append(1)
+        return {"up": True}
+
+    async def _not_serving() -> bool:
+        return False
+
+    monkeypatch.setattr(strata, "status_strata", _up)
+    monkeypatch.setattr(basalt_mod, "_serving", _not_serving)
+    monkeypatch.setattr(basalt_mod, "_validate_launch", lambda: None)
+
+    budget = AdmissionBudget(0, operation="ensure_basalt")
+    assert await basalt_mod._strata_eviction_needed(budget) is True
+    assert probes == [], "the preflight probed with a budget it did not have"
+
+    async def _down() -> dict:
+        raise strata.StrataLifecycleError("strata api is down", code=strata.CODE_STOP_FAILED)
+
+    monkeypatch.setattr(strata, "status_strata", _down)
+    assert await basalt_mod._strata_eviction_needed(budget) is True
+
+
+async def test_a_busy_llama_lock_does_not_mask_a_launch_config_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, basalt_surface: None
+) -> None:
+    """Nothing is destroyed yet, so a persistent refusal must win over ``busy``.
+
+    The llama admission is deferred until an orphan cleanup or the unload itself: a
+    launch spec that cannot work is refused with its own typed error even while a
+    switch holds the lifecycle lock (caretaker#65 review 7).
+    """
+    proc = FakeServerProcess()
+    mgr = _make_manager(tmp_path, process=proc)
+    monkeypatch.setattr(basalt_mod, "_manager", lambda: mgr)
+
+    def _bad_launch() -> None:
+        raise basalt_mod.BasaltLifecycleError(
+            "no model", code=basalt_mod.CODE_NOT_CONFIGURED
+        )
+
+    monkeypatch.setattr(basalt_mod, "_validate_launch", _bad_launch)
+
+    async def _down() -> dict:
+        return {"up": False}
+
+    monkeypatch.setattr(strata, "status_strata", _down)
+
+    holder = mgr._hold_lifecycle("switch_model model-a")
+    await holder.__aenter__()
+    try:
+        with pytest.raises(basalt_mod.BasaltLifecycleError) as caught:
+            await basalt_mod.ensure_basalt("qwen4-35b-a3b", wait_budget=0.5)
+    finally:
+        await holder.__aexit__(None, None, None)
+
+    assert caught.value.code == basalt_mod.CODE_NOT_CONFIGURED
+    assert proc.stop_calls == 0
+
+
 async def test_a_busy_llama_lock_refuses_before_the_orphan_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, basalt_surface: None
 ) -> None:
@@ -1195,6 +1266,54 @@ async def test_an_expired_budget_refuses_even_when_the_awakened_waiter_is_quick(
 
     assert waiter_ran.is_set(), "the waiter never ran: the window was not exercised"
     assert elapsed < 0.05, f"an expired budget waited {elapsed * 1000:.1f}ms"
+
+
+async def test_cancelling_the_request_after_its_probe_took_a_free_lock_releases_it() -> None:
+    """The probe is an independent task, so it can outlive the request (review round 7).
+
+    Cancelled at the decision point, it may already hold the lock — that needed no
+    wait — and nobody would ever release it: every later lifecycle operation would
+    then queue for a release that never comes. The probe is collected and the lock
+    handed back before the cancellation propagates.
+    """
+    lock = asyncio.Lock()
+    budget = AdmissionBudget(0, operation="test")
+    baseline = asyncio.all_tasks()
+
+    task = asyncio.create_task(budget.acquire(lock, holder=None, lock_label="test lock"))
+    await asyncio.sleep(0)  # the request is now at its one-turn decision point
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert not lock.locked(), "the cancelled request kept a lock nobody will release"
+    assert not (asyncio.all_tasks() - baseline), "the probe task was left uncollected"
+    async with asyncio.timeout(1.0):
+        await lock.acquire()  # a later request is served instead of parked forever
+    lock.release()
+
+
+async def test_cancelling_a_queued_probe_leaves_the_lock_for_the_next_request() -> None:
+    """A queued probe must be withdrawn, not left to acquire the lock later."""
+    lock = asyncio.Lock()
+    await lock.acquire()  # another operation holds it
+    budget = AdmissionBudget(0, operation="test")
+    baseline = asyncio.all_tasks()
+
+    task = asyncio.create_task(budget.acquire(lock, holder=None, lock_label="test lock"))
+    await asyncio.sleep(0)  # cancel while the request sits at its decision point
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert lock.locked(), "the holder lost the lock"
+    assert not (asyncio.all_tasks() - baseline), "the probe task was left uncollected"
+    lock.release()
+    await asyncio.sleep(0)
+    assert not lock.locked(), "a cancelled request acquired the lock afterwards"
+    async with asyncio.timeout(1.0):
+        await lock.acquire()
+    lock.release()
 
 
 async def test_the_refusal_names_the_operation_holding_the_lock_at_refusal_time(

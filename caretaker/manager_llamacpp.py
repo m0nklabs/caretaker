@@ -445,13 +445,19 @@ class AdmissionBudget:
             # there, the lock was genuinely free and unwaited and is ours; if it
             # registered a waiter instead, that IS queueing and we refuse.
             probe = asyncio.ensure_future(lock.acquire())
-            await asyncio.sleep(0)
-            if probe.done():
-                probe.result()  # True; a failure here is not a budget expiry
+            try:
+                await asyncio.sleep(0)
+            except BaseException:
+                # The request was cancelled at the decision point. The probe is an
+                # independent task: it may already hold the lock (that needs no wait)
+                # and nobody would ever release it, so collect it and hand the lock
+                # back before the cancellation propagates.
+                await self._abandon_probe(probe, lock)
+                raise
+            if probe.done() and probe.result():
+                # True; a failure here is not a budget expiry.
                 return
-            probe.cancel()
-            with suppress(asyncio.CancelledError):
-                await probe
+            await self._abandon_probe(probe, lock)
             raise self._busy(holder, lock_label, 0.0)
         # A positive budget waits, bounded by what is left of it.
         attempt = remaining
@@ -479,6 +485,22 @@ class AdmissionBudget:
                 time.monotonic() - queued_at,
                 self._label(holder),
             )
+
+    @staticmethod
+    async def _abandon_probe(probe: asyncio.Task[bool], lock: asyncio.Lock) -> None:
+        """Cancel ``probe``, drain it, and release the lock when it took it.
+
+        A cancelled ``acquire()`` that had already completed — the lock was free and
+        unwaited, so it was taken without waiting — still reports True, and that lock
+        would then be held by a request that is no longer running: every later
+        lifecycle operation would queue for a release that never comes. A probe that
+        was still queued reports nothing and holds nothing, so there is nothing to
+        release; draining it is what stops it from taking the lock later.
+        """
+        probe.cancel()
+        with suppress(asyncio.CancelledError):
+            if await probe:
+                lock.release()
 
     @asynccontextmanager
     async def hold(
