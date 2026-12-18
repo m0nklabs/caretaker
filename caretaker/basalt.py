@@ -50,6 +50,8 @@ from typing import Any
 
 import httpx
 
+from .manager_llamacpp import parse_model_id
+
 logger = logging.getLogger("caretaker.basalt")
 
 #: Typed codes: the HTTP layer branches on these instead of on message text.
@@ -59,6 +61,7 @@ CODE_START_CONFLICT = "basalt_start_conflict"
 CODE_STOP_FAILED = "basalt_stop_failed"
 CODE_FOREIGN_ENGINE = "basalt_foreign_engine"
 CODE_NOT_READY = "basalt_not_ready"
+CODE_MODEL_LOAD_FAILED = "basalt_model_load_failed"
 
 #: Supervisor output anchors. ``ready`` means "the HTTP server is up", which is
 #: *not* readiness; ``kv`` is printed after the weights are resident and the KV
@@ -71,8 +74,11 @@ SERVING_ANCHOR = "[server] kv"
 #: engine's private wording, or a missing field for success.
 _READY_STATUSES = frozenset({"ready", "loaded", "serving", "idle"})
 
-#: Statuses that mean "not yet" — useful only for the message, never for a verdict.
-_NOT_READY_STATUSES = frozenset({"loading", "starting", "initializing", "placing"})
+#: Statuses that mean "not serving" — useful only for the message, never for a
+#: verdict. ``unloaded`` is a router's resting state, not a load in progress.
+_NOT_READY_STATUSES = frozenset(
+    {"loading", "starting", "initializing", "placing", "unloaded"}
+)
 
 TAIL_LINES = 200
 
@@ -312,7 +318,6 @@ _pgid: int | None = None
 _anchor_seen = False
 _owns_engine = False
 _ready = False
-_served_model: str | None = None
 _last_use: float | None = None
 _watcher_task: asyncio.Task[None] | None = None
 _capture_task: asyncio.Task[None] | None = None
@@ -350,30 +355,54 @@ def _tail_has(anchor: str) -> bool:
 # ── probing ──────────────────────────────────────────────────────────
 
 
-def _status_verdict(payload: Any) -> bool | None:
-    """Read the engine's own "am I ready" answer.
+def _status_value(entry: Any) -> str | None:
+    """The normalised status word of one ``/v1/models`` entry, when it has one."""
+    if not isinstance(entry, dict):
+        return None
+    status = entry.get("status")
+    value = status.get("value") if isinstance(status, dict) else status
+    if not isinstance(value, str):
+        return None
+    return value.strip().lower()
 
-    ``True`` only for a status that positively says serving, ``False`` for one that
-    says it is still working, and ``None`` when it says something we do not recognise
-    or nothing at all. ``None`` is deliberately *not* success: an allowlist cannot be
-    talked into "ready" by a status this code has never seen, which is how a failed
-    load used to read as a healthy one.
+
+def _status_verdict(payload: Any) -> bool | None:
+    """Read the engine's own "am I ready" answer from every listed model.
+
+    Basalt's router lists every configured model and the loaded one is not
+    necessarily the first: after a swap it is whichever alias the router now
+    serves. Any entry that positively says serving makes the payload ready; a
+    payload with no ready entry but one that says it is loading or unloaded is
+    ``False``; anything else is ``None``. ``None`` is deliberately *not* success:
+    an allowlist cannot be talked into "ready" by a status this code has never
+    seen, which is how a failed load used to read as a healthy one.
     """
     entries = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(entries, list) or not entries:
         return None
-    first = entries[0]
-    if not isinstance(first, dict):
+    saw_not_ready = False
+    for entry in entries:
+        normalised = _status_value(entry)
+        if normalised is None:
+            continue
+        if normalised in _READY_STATUSES:
+            return True
+        if normalised in _NOT_READY_STATUSES:
+            saw_not_ready = True
+    return False if saw_not_ready else None
+
+
+def _loaded_model_from_payload(payload: Any) -> str | None:
+    """The id of the entry the engine reports as loaded, or ``None``."""
+    entries = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(entries, list):
         return None
-    status = first.get("status")
-    value = status.get("value") if isinstance(status, dict) else status
-    if not isinstance(value, str):
-        return None
-    normalised = value.strip().lower()
-    if normalised in _READY_STATUSES:
-        return True
-    if normalised in _NOT_READY_STATUSES:
-        return False
+    for entry in entries:
+        if _status_value(entry) not in _READY_STATUSES or not isinstance(entry, dict):
+            continue
+        ident = entry.get("id")
+        if isinstance(ident, str) and ident.strip():
+            return ident.strip()
     return None
 
 
@@ -390,6 +419,156 @@ async def _models_payload() -> Any | None:
         return response.json()
     except Exception:  # noqa: BLE001 — a non-JSON body is not a readiness claim
         return None
+
+
+async def _health_payload() -> Any | None:
+    """``GET /health``, or ``None`` when the endpoint does not answer."""
+    try:
+        async with httpx.AsyncClient(timeout=probe_timeout()) as client:
+            response = await client.get(f"{base_url()}/health")
+    except Exception:  # noqa: BLE001 — every transport failure means "no answer"
+        return None
+    if response.status_code != 200:
+        return None
+    try:
+        return response.json()
+    except Exception:  # noqa: BLE001 — a non-JSON body is not a loaded claim
+        return None
+
+
+def _health_loaded_model(payload: Any) -> str | None:
+    """The model a ``/health`` answer reports loaded, when it claims loaded."""
+    if not isinstance(payload, dict) or payload.get("loaded") is not True:
+        return None
+    model = payload.get("model")
+    if isinstance(model, str) and model.strip():
+        return model.strip()
+    return None
+
+
+async def _loaded_model(payload: Any) -> str | None:
+    """Which model is loaded, from a ``/v1/models`` payload or ``/health``."""
+    model = _loaded_model_from_payload(payload)
+    if model is not None:
+        return model
+    if payload is not None and _status_verdict(payload) is True:
+        # The listing says something serves but did not name it; /health reports
+        # the loaded alias directly.
+        return _health_loaded_model(await _health_payload())
+    return None
+
+
+async def _current_loaded_model() -> str | None:
+    """Probe the engine and report which model it is actually serving."""
+    return await _loaded_model(await _models_payload())
+
+
+def _normalise_model(model: str | None) -> str | None:
+    """Strip whitespace and a ``@basalt`` engine suffix from a requested id.
+
+    Guardian sends ``<id>@basalt`` when the caller pinned the engine; the engine's
+    own aliases are bare (``qwen4-35b-a3b-abliterated``), so the suffix must not
+    reach the comparison or ``/v1/load``. A suffix naming another engine is kept
+    intact rather than silently reinterpreted for this surface.
+    """
+    if model is None:
+        return None
+    stripped = model.strip()
+    if not stripped:
+        return None
+    name, engine = parse_model_id(stripped)
+    if engine == "basalt" and name.strip():
+        return name.strip()
+    return stripped
+
+
+def _engine_load_detail(body: Any) -> str:
+    """The most useful word from an engine refusal body."""
+    if isinstance(body, dict):
+        error = body.get("error")
+        if isinstance(error, dict):
+            message = error.get("message")
+            if isinstance(message, str) and message.strip():
+                return message.strip()
+        if isinstance(error, str) and error.strip():
+            return error.strip()
+        status = body.get("status")
+        if isinstance(status, str) and status.strip():
+            return status.strip()
+    return "no detail"
+
+
+async def _engine_load(model: str, timeout: float) -> None:
+    """Ask the running engine to load ``model`` through its own ``/v1/load``.
+
+    ``/v1/load`` swaps the router ahead of a request and blocks until the model is
+    loaded (measured ~41 s on this host); the call is bounded by the remaining wake
+    budget, and any refusal or non-loaded answer is a typed failure rather than a
+    silent success.
+    """
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            response = await asyncio.wait_for(
+                client.post(f"{base_url()}/v1/load", json={"model": model}),
+                timeout=timeout,
+            )
+    except (TimeoutError, httpx.TimeoutException) as exc:
+        raise BasaltLifecycleError(
+            f"basalt did not load model {model!r} within the wake budget",
+            code=CODE_NOT_READY,
+        ) from exc
+    except Exception as exc:  # a transport failure is a load failure
+        raise BasaltLifecycleError(
+            f"basalt could not load model {model!r}: engine did not answer ({exc})",
+            code=CODE_MODEL_LOAD_FAILED,
+        ) from exc
+    try:
+        body = response.json()
+    except Exception:  # noqa: BLE001 — a non-JSON body is not a positive answer
+        body = None
+    if response.status_code != 200:
+        raise BasaltLifecycleError(
+            f"basalt could not load model {model!r}: engine answered HTTP "
+            f"{response.status_code} ({_engine_load_detail(body)})",
+            code=CODE_MODEL_LOAD_FAILED,
+        )
+    status = body.get("status") if isinstance(body, dict) else None
+    if not isinstance(status, str) or status.strip().lower() != "loaded":
+        raise BasaltLifecycleError(
+            f"basalt could not load model {model!r}: engine did not confirm the load "
+            f"({_engine_load_detail(body)})",
+            code=CODE_MODEL_LOAD_FAILED,
+        )
+
+
+async def _switch_model(model: str, *, deadline: float) -> None:
+    """Load ``model`` in the running engine before ``deadline``.
+
+    The engine's own ``/v1/load`` swaps the router: the old model is unloaded
+    before the requested one is served. A 200 answer is still confirmed against
+    the engine's own status so ensure never returns before the requested model is
+    the loaded one, and the whole wait is bounded by the caller's deadline.
+    """
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise BasaltLifecycleError(
+            f"basalt did not load model {model!r} within the "
+            f"{ready_timeout():g}s budget",
+            code=CODE_NOT_READY,
+        )
+    await _engine_load(model, remaining)
+    while True:
+        loaded = await _current_loaded_model()
+        if loaded == model:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise BasaltLifecycleError(
+                f"basalt did not report model {model!r} loaded within the "
+                f"{ready_timeout():g}s budget (engine reports {loaded or 'no model'})",
+                code=CODE_NOT_READY,
+            )
+        await asyncio.sleep(min(0.5, remaining))
 
 
 def _is_serving(payload: Any) -> bool:
@@ -937,7 +1116,9 @@ async def _unload_llama() -> None:
 # ── public surface ───────────────────────────────────────────────────
 
 
-def _snapshot(*, up: bool, ready: bool | None = None) -> dict[str, Any]:
+def _snapshot(
+    *, up: bool, ready: bool | None = None, model: str | None = None
+) -> dict[str, Any]:
     """Report the surface without ever raising on an unusable knob.
 
     ``/basalt/status`` is the route an operator uses to find out *why* the engine
@@ -962,7 +1143,7 @@ def _snapshot(*, up: bool, ready: bool | None = None) -> dict[str, Any]:
         "ready": _ready if ready is None else ready,
         "owned": _owns_engine,
         "pid": pid,
-        "model": _served_model,
+        "model": model,
         "idle_seconds": idle,
         "idle_error": idle_error,
         "idle_remaining_seconds": (
@@ -996,7 +1177,11 @@ async def status_basalt() -> dict[str, Any]:
     _reconcile_exited_tree()
     payload = await _models_payload()
     up = payload is not None
-    snapshot = _snapshot(up=up, ready=_is_serving(payload))
+    snapshot = _snapshot(
+        up=up,
+        ready=_is_serving(payload),
+        model=await _loaded_model(payload),
+    )
     snapshot["version"] = await _reported_version(up=up)
     return snapshot
 
@@ -1034,13 +1219,20 @@ def _reconcile_exited_tree() -> None:
 
 
 async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
-    """Start the engine if it is not serving; idempotent.
+    """Start the engine if it is not serving, or switch it to ``model``; idempotent.
 
     Serialised by a module lock so two concurrent callers cannot both spawn a tree —
     the failure mode that leaves one orphaned group holding the VRAM.
+
+    ``model`` may carry a ``@basalt`` engine suffix; it is normalised before the
+    engine's aliases are compared. When the engine already serves another model the
+    switch goes through the engine's own ``POST /v1/load`` and waits for the requested
+    model to be the loaded one, bounded by ``CARETAKER_BASALT_READY_TIMEOUT``. The
+    same model (or no model) is a no-op.
     """
-    global _owns_engine, _served_model, _last_use, _ready, _process, _capture_task
+    global _owns_engine, _last_use, _ready, _process, _capture_task
     global _pgid, _anchor_seen, _launch_version, _launch_version_known
+    target = _normalise_model(model)
     await _release_strata_before_start()
     async with _lock:
         # Reconcile *before* the readiness branch: a dead tree whose group is gone must
@@ -1057,10 +1249,15 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
                     "adopt or replace a foreign engine",
                     code=CODE_FOREIGN_ENGINE,
                 )
+            loaded = await _current_loaded_model()
+            if target is not None and loaded != target:
+                await _switch_model(
+                    target, deadline=time.monotonic() + ready_timeout()
+                )
+                loaded = target
             _last_use = time.monotonic()
-            _served_model = model or _served_model
             _ready = True
-            return {"ok": True, **_snapshot(up=True)}
+            return {"ok": True, **_snapshot(up=True, model=loaded)}
 
         if _owns_engine and _process is not None and _process.returncode is not None:
             # The launcher ended but its group survives: a descendant is holding VRAM
@@ -1130,6 +1327,7 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
                 _capture_output(proc.stdout, proc), name="basalt-output"
             )
 
+        started_at = time.monotonic()
         try:
             became_ready = await _wait_until_ready()
         except asyncio.CancelledError:
@@ -1141,11 +1339,14 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
             raise
 
         if became_ready:
+            loaded = await _current_loaded_model()
+            if target is not None and loaded != target:
+                await _switch_model(target, deadline=started_at + ready_timeout())
+                loaded = target
             _last_use = time.monotonic()
-            _served_model = model
             _ready = True
-            logger.info("basalt: ready on %s", base_url())
-            return {"ok": True, **_snapshot(up=True)}
+            logger.info("basalt: ready on %s (%s)", base_url(), loaded or "unknown model")
+            return {"ok": True, **_snapshot(up=True, model=loaded)}
 
         # A start that never becomes ready must not leave a tree behind: stop what we
         # spawned, then report the failure with the last output lines as evidence.
@@ -1214,7 +1415,7 @@ async def _release_if_idle() -> dict[str, Any] | None:
 
 async def _release_locked() -> dict[str, Any]:
     """The release itself; the caller holds the lifecycle lock."""
-    global _owns_engine, _last_use, _served_model
+    global _owns_engine, _last_use
     # A dead handle must not send a release down the owned path: with a replacement on
     # the port that would report a stop failure for an engine we never owned.
     _reconcile_exited_tree()
@@ -1227,7 +1428,7 @@ async def _release_locked() -> dict[str, Any]:
                 code=CODE_FOREIGN_ENGINE,
             )
         # Nothing running and nothing owned: an idempotent success.
-        return {"ok": True, **_snapshot(up=False)}
+        return {"ok": True, **_snapshot(up=False, model=None)}
     await _stop_tree("release requested")
     if await _port_answers():
         raise BasaltLifecycleError(
@@ -1237,8 +1438,7 @@ async def _release_locked() -> dict[str, Any]:
         )
     _owns_engine = False
     _last_use = None
-    _served_model = None
-    return {"ok": True, **_snapshot(up=False)}
+    return {"ok": True, **_snapshot(up=False, model=None)}
 
 
 # ── idle watcher + shutdown ──────────────────────────────────────────
@@ -1315,7 +1515,7 @@ async def shutdown_async() -> None:
     shutdown must never be blocked by an engine that will not stop: the drain is
     bounded and its failure is logged, not raised.
     """
-    global _watcher_task, _owns_engine, _last_use, _served_model
+    global _watcher_task, _owns_engine, _last_use
     task, _watcher_task = _watcher_task, None
     if task is not None:
         task.cancel()
@@ -1330,4 +1530,3 @@ async def shutdown_async() -> None:
         return
     _owns_engine = False
     _last_use = None
-    _served_model = None

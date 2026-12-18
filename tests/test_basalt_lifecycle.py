@@ -22,6 +22,7 @@ import json
 import signal
 from pathlib import Path
 
+import httpx
 import pytest
 from caretaker import basalt as basalt_mod
 from caretaker import server
@@ -60,7 +61,6 @@ def _fresh_state(monkeypatch):
     basalt_mod._anchor_seen = False
     basalt_mod._owns_engine = False
     basalt_mod._ready = False
-    basalt_mod._served_model = None
     basalt_mod._last_use = None
     basalt_mod._watcher_task = None
     basalt_mod._capture_task = None
@@ -1370,6 +1370,9 @@ def _patch_a_start(monkeypatch, order):
     async def ready(*a, **kw):
         return True
 
+    async def loaded_model():
+        return "qwen4-35b-a3b"
+
     async def noop(*a, **kw):
         return None
 
@@ -1380,6 +1383,7 @@ def _patch_a_start(monkeypatch, order):
     monkeypatch.setattr(basalt_mod, "_port_answers", answers)
     monkeypatch.setattr(basalt_mod, "_validate_launch", lambda: None)
     monkeypatch.setattr(basalt_mod, "_wait_until_ready", ready)
+    monkeypatch.setattr(basalt_mod, "_current_loaded_model", loaded_model)
     monkeypatch.setattr(basalt_mod, "_refuse_if_strata_warm", noop)
     monkeypatch.setattr(basalt_mod, "_unload_llama", noop)
     monkeypatch.setattr(basalt_mod.asyncio, "create_subprocess_exec", spawn)
@@ -1445,9 +1449,13 @@ async def test_a_serving_basalt_does_not_evict_strata(monkeypatch):
     async def serves(_url=None):
         return True
 
+    async def loaded_model():
+        return "qwen4-35b-a3b"
+
     monkeypatch.setattr(basalt_mod, "_serving", serves)
     monkeypatch.setattr(basalt_mod, "_port_serves", serves)
     monkeypatch.setattr(basalt_mod, "_port_answers", serves)
+    monkeypatch.setattr(basalt_mod, "_current_loaded_model", loaded_model)
     monkeypatch.setattr(basalt_mod, "_owns_engine", True, raising=False)
 
     await basalt_mod.ensure_basalt("qwen4-35b-a3b")
@@ -1767,3 +1775,432 @@ def test_the_status_route_carries_the_build(monkeypatch):
     body = response.json()
     assert body["version"] == "v0.7.3"
     assert body["binary"] == str(basalt_mod.binary_path())
+
+
+# ── the router's model switch (caretaker #91) ────────────────────────
+#
+# Basalt's router config declares two models; after a swap the loaded one is
+# not necessarily ``entries[0]`` of ``/v1/models``. ``ensure`` must read every
+# entry for readiness, switch through the engine's own ``/v1/load`` when the
+# requested model differs, and report the model the engine really serves.
+
+
+def _multi_payload(models: list[tuple[str, str]]) -> dict:
+    return {
+        "object": "list",
+        "data": [
+            {"id": model_id, "object": "model", "status": {"value": status}}
+            for model_id, status in models
+        ],
+    }
+
+
+async def _owned_serving_engine(
+    monkeypatch, models: list[tuple[str, str]]
+) -> dict:
+    """Mock the engine HTTP/state for an owned, serving basalt tree."""
+    state: dict = {"payload": _multi_payload(models), "loads": []}
+
+    async def models_payload():
+        return state["payload"]
+
+    async def engine_load(model, timeout):
+        state["loads"].append((model, timeout))
+        for entry in state["payload"]["data"]:
+            entry["status"] = {
+                "value": "loaded" if entry["id"] == model else "unloaded"
+            }
+
+    monkeypatch.setattr(basalt_mod, "_models_payload", models_payload, raising=False)
+    monkeypatch.setattr(basalt_mod, "_engine_load", engine_load, raising=False)
+    basalt_mod._owns_engine = True
+    basalt_mod._process = _FakeProcess()
+    basalt_mod._pgid = 4242
+    basalt_mod._anchor_seen = True
+    return state
+
+
+def _mock_engine_http(monkeypatch, handler) -> None:
+    real_client = httpx.AsyncClient
+
+    def factory(*args, **kwargs):
+        return real_client(
+            transport=httpx.MockTransport(handler), trust_env=False, **kwargs
+        )
+
+    monkeypatch.setattr(basalt_mod.httpx, "AsyncClient", factory)
+
+
+def test_status_verdict_reads_every_entry_not_only_the_first():
+    """The router lists every model; a loaded second entry is still ready."""
+    payload = _multi_payload(
+        [
+            ("qwen4-35b-a3b", "unloaded"),
+            ("qwen4-35b-a3b-abliterated", "loaded"),
+        ]
+    )
+    assert basalt_mod._status_verdict(payload) is True
+    assert (
+        basalt_mod._status_verdict(
+            _multi_payload([("qwen4-35b-a3b", "loading"), ("other", "unloaded")])
+        )
+        is False
+    )
+
+
+def test_normalise_model_strips_only_the_basalt_suffix():
+    assert basalt_mod._normalise_model("qwen4-35b-a3b@basalt") == "qwen4-35b-a3b"
+    assert basalt_mod._normalise_model("  qwen4-35b-a3b  ") == "qwen4-35b-a3b"
+    assert (
+        basalt_mod._normalise_model("qwen4-35b-a3b@llama")
+        == "qwen4-35b-a3b@llama"
+    )
+    assert basalt_mod._normalise_model(None) is None
+
+
+async def test_is_serving_handles_a_loaded_second_entry(monkeypatch):
+    async def payload():
+        return _multi_payload(
+            [
+                ("qwen4-35b-a3b", "unloaded"),
+                ("qwen4-35b-a3b-abliterated", "loaded"),
+            ]
+        )
+
+    monkeypatch.setattr(basalt_mod, "_models_payload", payload)
+    basalt_mod._anchor_seen = True
+
+    assert await basalt_mod._serving() is True
+
+
+async def test_a_swapped_engine_is_serving_and_does_not_hit_start_conflict(
+    monkeypatch,
+):
+    """After a swap, own tree + second entry loaded must be a 200, not 503."""
+    state = await _owned_serving_engine(
+        monkeypatch,
+        [
+            ("qwen4-35b-a3b", "unloaded"),
+            ("qwen4-35b-a3b-abliterated", "loaded"),
+        ],
+    )
+
+    result = await basalt_mod.ensure_basalt("qwen4-35b-a3b-abliterated")
+
+    assert result["ok"] is True
+    assert result["ready"] is True
+    assert result["model"] == "qwen4-35b-a3b-abliterated"
+    assert state["loads"] == []
+
+
+async def test_ensure_switches_a_serving_engine_to_the_requested_model(monkeypatch):
+    """A different model triggers the engine's load endpoint and reports it."""
+    state = await _owned_serving_engine(
+        monkeypatch,
+        [
+            ("qwen4-35b-a3b", "loaded"),
+            ("qwen4-35b-a3b-abliterated", "unloaded"),
+        ],
+    )
+
+    result = await basalt_mod.ensure_basalt("qwen4-35b-a3b-abliterated")
+
+    assert [model for model, _ in state["loads"]] == ["qwen4-35b-a3b-abliterated"]
+    assert state["loads"][0][1] > 0
+    statuses = {
+        entry["id"]: entry["status"]["value"] for entry in state["payload"]["data"]
+    }
+    assert statuses == {
+        "qwen4-35b-a3b": "unloaded",
+        "qwen4-35b-a3b-abliterated": "loaded",
+    }
+    assert result["ok"] is True
+    assert result["model"] == "qwen4-35b-a3b-abliterated"
+
+
+async def test_ensure_switches_away_from_a_second_entry_model(monkeypatch):
+    """The issue's live state: entry 1 loaded, request entry 0."""
+    state = await _owned_serving_engine(
+        monkeypatch,
+        [
+            ("qwen4-35b-a3b", "unloaded"),
+            ("qwen4-35b-a3b-abliterated", "loaded"),
+        ],
+    )
+
+    result = await basalt_mod.ensure_basalt("qwen4-35b-a3b")
+
+    assert [model for model, _ in state["loads"]] == ["qwen4-35b-a3b"]
+    assert result["ok"] is True
+    assert result["model"] == "qwen4-35b-a3b"
+
+
+async def test_ensure_same_model_is_idempotent_and_makes_no_load_call(monkeypatch):
+    state = await _owned_serving_engine(
+        monkeypatch,
+        [
+            ("qwen4-35b-a3b", "unloaded"),
+            ("qwen4-35b-a3b-abliterated", "loaded"),
+        ],
+    )
+
+    result = await basalt_mod.ensure_basalt("qwen4-35b-a3b-abliterated")
+    assert result["ok"] is True
+    assert result["model"] == "qwen4-35b-a3b-abliterated"
+    assert state["loads"] == []
+
+    again = await basalt_mod.ensure_basalt(None)
+    assert again["ok"] is True
+    assert again["model"] == "qwen4-35b-a3b-abliterated"
+    assert state["loads"] == []
+
+
+async def test_ensure_normalises_an_engine_suffix_before_compare_and_load(
+    monkeypatch,
+):
+    state = await _owned_serving_engine(
+        monkeypatch,
+        [
+            ("qwen4-35b-a3b", "loaded"),
+            ("qwen4-35b-a3b-abliterated", "unloaded"),
+        ],
+    )
+
+    same = await basalt_mod.ensure_basalt("qwen4-35b-a3b@basalt")
+    assert same["model"] == "qwen4-35b-a3b"
+    assert state["loads"] == []
+
+    switched = await basalt_mod.ensure_basalt("qwen4-35b-a3b-abliterated@basalt")
+    assert [model for model, _ in state["loads"]] == ["qwen4-35b-a3b-abliterated"]
+    assert switched["model"] == "qwen4-35b-a3b-abliterated"
+
+
+async def test_status_reports_the_model_actually_loaded(monkeypatch):
+    state = await _owned_serving_engine(
+        monkeypatch,
+        [
+            ("qwen4-35b-a3b", "loaded"),
+            ("qwen4-35b-a3b-abliterated", "unloaded"),
+        ],
+    )
+    await basalt_mod.ensure_basalt("qwen4-35b-a3b")
+
+    # A request named the other model, so the engine swapped on its own.
+    state["payload"] = _multi_payload(
+        [
+            ("qwen4-35b-a3b", "unloaded"),
+            ("qwen4-35b-a3b-abliterated", "loaded"),
+        ]
+    )
+
+    snapshot = await basalt_mod.status_basalt()
+
+    assert snapshot["up"] is True
+    assert snapshot["ready"] is True
+    assert snapshot["model"] == "qwen4-35b-a3b-abliterated"
+
+
+async def test_status_falls_back_to_health_when_the_listing_omits_the_loaded_id(
+    monkeypatch,
+):
+    async def payload():
+        return {
+            "object": "list",
+            "data": [{"object": "model", "status": {"value": "loaded"}}],
+        }
+
+    async def health():
+        return {"status": "ok", "loaded": True, "model": "qwen4-35b-a3b"}
+
+    monkeypatch.setattr(basalt_mod, "_models_payload", payload)
+    monkeypatch.setattr(basalt_mod, "_health_payload", health)
+    basalt_mod._anchor_seen = True
+
+    snapshot = await basalt_mod.status_basalt()
+
+    assert snapshot["ready"] is True
+    assert snapshot["model"] == "qwen4-35b-a3b"
+
+
+async def test_ensure_asks_the_engine_to_load_the_bare_model_over_http(monkeypatch):
+    state = {
+        "payload": _multi_payload(
+            [
+                ("qwen4-35b-a3b", "loaded"),
+                ("qwen4-35b-a3b-abliterated", "unloaded"),
+            ]
+        ),
+        "requests": [],
+    }
+
+    def handler(request):
+        state["requests"].append((request.method, request.url.path, request.content))
+        if request.method == "GET" and request.url.path == "/v1/models":
+            return httpx.Response(200, json=state["payload"])
+        if request.method == "POST" and request.url.path == "/v1/load":
+            body = json.loads(request.content)
+            for entry in state["payload"]["data"]:
+                entry["status"] = {
+                    "value": "loaded" if entry["id"] == body["model"] else "unloaded"
+                }
+            return httpx.Response(
+                200, json={"status": "loaded", "model": body["model"]}
+            )
+        if request.method == "GET" and request.url.path == "/health":
+            loaded = [
+                entry["id"]
+                for entry in state["payload"]["data"]
+                if entry["status"]["value"] == "loaded"
+            ]
+            return httpx.Response(
+                200,
+                json={
+                    "status": "ok",
+                    "loaded": bool(loaded),
+                    "model": loaded[0] if loaded else None,
+                },
+            )
+        return httpx.Response(404, json={"error": {"message": "not found"}})
+
+    _mock_engine_http(monkeypatch, handler)
+    basalt_mod._owns_engine = True
+    basalt_mod._process = _FakeProcess()
+    basalt_mod._pgid = 4242
+    basalt_mod._anchor_seen = True
+
+    result = await basalt_mod.ensure_basalt("qwen4-35b-a3b-abliterated@basalt")
+
+    load_bodies = [
+        json.loads(content)
+        for method, path, content in state["requests"]
+        if method == "POST" and path == "/v1/load"
+    ]
+    assert load_bodies == [{"model": "qwen4-35b-a3b-abliterated"}]
+    assert result["ok"] is True
+    assert result["model"] == "qwen4-35b-a3b-abliterated"
+
+
+async def test_a_refused_engine_load_is_a_typed_failure(monkeypatch):
+    state = {
+        "payload": _multi_payload(
+            [
+                ("qwen4-35b-a3b", "loaded"),
+                ("qwen4-35b-a3b-abliterated", "unloaded"),
+            ]
+        ),
+        "requests": [],
+    }
+
+    def handler(request):
+        state["requests"].append((request.method, request.url.path, request.content))
+        if request.method == "GET" and request.url.path == "/v1/models":
+            return httpx.Response(200, json=state["payload"])
+        if request.method == "POST" and request.url.path == "/v1/load":
+            return httpx.Response(404, json={"error": {"message": "model not found"}})
+        return httpx.Response(404, json={"error": {"message": "not found"}})
+
+    _mock_engine_http(monkeypatch, handler)
+    basalt_mod._owns_engine = True
+    basalt_mod._process = _FakeProcess()
+    basalt_mod._pgid = 4242
+    basalt_mod._anchor_seen = True
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        await basalt_mod.ensure_basalt("qwen4-35b-a3b-abliterated")
+
+    assert excinfo.value.code == "basalt_model_load_failed"
+    assert "404" in str(excinfo.value)
+    assert "model not found" in str(excinfo.value)
+    assert [
+        (method, path)
+        for method, path, _ in state["requests"]
+        if method == "POST" and path == "/v1/load"
+    ] == [("POST", "/v1/load")]
+    assert basalt_mod._ready is False
+
+
+async def test_an_unreachable_engine_load_is_a_typed_failure(monkeypatch):
+    def handler(request):
+        raise httpx.ConnectError("connection refused", request=request)
+
+    _mock_engine_http(monkeypatch, handler)
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        await basalt_mod._engine_load("qwen4-35b-a3b", 1.0)
+
+    assert excinfo.value.code == "basalt_model_load_failed"
+
+
+async def test_ensure_switch_is_bounded_by_the_ready_timeout(monkeypatch):
+    state = await _owned_serving_engine(
+        monkeypatch,
+        [
+            ("qwen4-35b-a3b", "loaded"),
+            ("qwen4-35b-a3b-abliterated", "unloaded"),
+        ],
+    )
+    monkeypatch.setattr(basalt_mod, "ready_timeout", lambda: 0.05)
+
+    async def claims_success_but_keeps_old_model(model, timeout):
+        state["loads"].append((model, timeout))
+
+    monkeypatch.setattr(
+        basalt_mod, "_engine_load", claims_success_but_keeps_old_model
+    )
+
+    started = basalt_mod.time.monotonic()
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        await basalt_mod.ensure_basalt("qwen4-35b-a3b-abliterated")
+    elapsed = basalt_mod.time.monotonic() - started
+
+    assert excinfo.value.code == "basalt_not_ready"
+    assert elapsed < 1.0
+    assert state["loads"], "the engine load was attempted"
+    assert 0 < state["loads"][0][1] <= 0.05
+
+
+async def test_a_cold_start_also_loads_the_requested_model(monkeypatch):
+    """The engine's start default is not the request: switch after readiness."""
+    state: dict = {"payload": None, "loads": []}
+
+    async def models_payload():
+        return state["payload"]
+
+    async def engine_load(model, timeout):
+        state["loads"].append((model, timeout))
+        state["payload"] = _multi_payload(
+            [("qwen4-35b-a3b", "unloaded"), (model, "loaded")]
+        )
+
+    async def spawn(*args, **kwargs):
+        state["payload"] = _multi_payload(
+            [
+                ("qwen4-35b-a3b", "loaded"),
+                ("qwen4-35b-a3b-abliterated", "unloaded"),
+            ]
+        )
+        return _FakeProcess()
+
+    async def ready_now(*args, **kwargs):
+        return True
+
+    async def no_op(*args, **kwargs):
+        return None
+
+    async def no_answers(*args, **kwargs):
+        return False
+
+    monkeypatch.setattr(basalt_mod, "_models_payload", models_payload, raising=False)
+    monkeypatch.setattr(basalt_mod, "_engine_load", engine_load, raising=False)
+    monkeypatch.setattr(basalt_mod.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(basalt_mod, "_wait_until_ready", ready_now)
+    monkeypatch.setattr(basalt_mod, "_validate_launch", lambda: None)
+    monkeypatch.setattr(basalt_mod, "_refuse_if_strata_warm", no_op)
+    monkeypatch.setattr(basalt_mod, "_unload_llama", no_op)
+    monkeypatch.setattr(basalt_mod, "_port_answers", no_answers)
+
+    result = await basalt_mod.ensure_basalt("qwen4-35b-a3b-abliterated")
+
+    assert [model for model, _ in state["loads"]] == ["qwen4-35b-a3b-abliterated"]
+    assert result["ok"] is True
+    assert result["model"] == "qwen4-35b-a3b-abliterated"
