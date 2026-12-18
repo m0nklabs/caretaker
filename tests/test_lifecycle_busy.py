@@ -804,16 +804,18 @@ async def test_a_basalt_ensure_charges_the_strata_eviction_to_the_budget(
     async def _up() -> dict:
         return {"up": True}
 
-    async def _busy_release(*, wait_budget: float | None = None) -> dict:
+    @contextlib.asynccontextmanager
+    async def _busy_admission(wait_budget: float | None = None):
         seen.append(wait_budget)
         raise LifecycleBusyError(
             "strata busy",
             holder="another strata lifecycle operation",
             wait_budget=wait_budget or 0.0,
         )
+        yield {}  # pragma: no cover - unreachable, the reservation refused
 
     monkeypatch.setattr(strata, "status_strata", _up)
-    monkeypatch.setattr(strata, "release_strata", _busy_release)
+    monkeypatch.setattr(strata, "admit_release", _busy_admission)
 
     with pytest.raises(LifecycleBusyError) as caught:
         await basalt_mod.ensure_basalt(wait_budget=5.0)
@@ -822,6 +824,49 @@ async def test_a_basalt_ensure_charges_the_strata_eviction_to_the_budget(
     assert len(seen) == 1
     assert seen[0] is not None
     assert seen[0] < 5.0
+
+
+async def test_a_busy_basalt_lock_refuses_before_strata_is_stopped(
+    monkeypatch: pytest.MonkeyPatch, basalt_surface: None
+) -> None:
+    """The mirror of the llama case: a warm Strata must not be evicted for nothing.
+
+    Round 3 fixed the strata→basalt direction. The mirror is the same defect: the
+    strata eviction ran first and only then did the bounded ``_lock`` acquisition
+    fail, so ``409 lifecycle_busy`` answered a request that had already stopped
+    the serving engine. Both reservations now come first (caretaker#65 review 4).
+    """
+    monkeypatch.setattr(basalt_mod, "_lock", asyncio.Lock())
+    stopped: list[dict] = []
+
+    async def _up() -> dict:
+        return {"up": True}
+
+    @contextlib.asynccontextmanager
+    async def _admission(wait_budget: float | None = None):
+        yield _stop
+
+    async def _stop(*_args: object, **_kwargs: object) -> dict:
+        stopped.append({"ok": True})
+        return {"ok": True}
+
+    monkeypatch.setattr(strata, "status_strata", _up)
+    monkeypatch.setattr(strata, "admit_release", _admission)
+    # The plain release seam is patched as well: this pin is about the ORDER (nothing
+    # destructive before the admission), so it has to fail for that reason on any
+    # wiring — including one that stops Strata through the release itself.
+    monkeypatch.setattr(strata, "release_strata", _stop)
+
+    async with basalt_mod._lock:  # another basalt operation owns that surface
+        started = time.monotonic()
+        with pytest.raises(LifecycleBusyError) as caught:
+            await basalt_mod.ensure_basalt("qwen4-35b-a3b", wait_budget=0.05)
+        elapsed = time.monotonic() - started
+
+    assert caught.value.holder == "another basalt lifecycle operation"
+    assert "basalt lifecycle lock" in str(caught.value)
+    assert elapsed < 1.0, f"the admission must be bounded, took {elapsed:.3f}s"
+    assert stopped == [], "the refusal stopped the serving Strata engine"
 
 
 # ------------------------------------- review round 2: fairness and holder identity

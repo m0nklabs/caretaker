@@ -875,64 +875,95 @@ async def _refuse_if_strata_warm() -> None:
     )
 
 
-async def _release_strata_before_start(budget: AdmissionBudget | None = None) -> None:
-    """Release a warm Strata engine before this start — outside the module lock.
+async def _strata_eviction_needed() -> bool:
+    """Preflight: is a warm Strata in the way of this start?
 
-    Strata needs both cards, so it cannot stay while basalt allocates. But the release
-    takes *strata's* lifecycle lock, and strata's own ensure holds that lock while it
-    takes **this module's** lock (`_release_basalt`). Doing this eviction under `_lock`
-    would therefore give the two engines the opposite lock order, and a concurrent pair
-    would deadlock the control API.
+    Nothing is touched here, and the three "no" answers are deliberate (they were
+    the early-outs of the release this reserves):
 
-    Called BEFORE `_lock` is acquired, so the order is always
-    ``(no lock) → strata lifecycle → basalt module lock`` and no cycle is expressible.
-    The in-lock ``_refuse_if_strata_warm`` stays as the backstop for the race this
-    opens: a strata that reappears between this call and the start still refuses, typed.
-
-    Three cases where nothing is released, each deliberate:
-
-    - basalt already serves: the caller asked for something that is already there, and
-      evicting the other engine would cost production for a no-op;
-    - the launch spec is invalid: a config error must not take the host's other engine
-      down for a start that was never going to happen;
+    - basalt already serves: the caller asked for something that is already there,
+      and evicting the other engine would cost production for a no-op;
+    - the launch spec is invalid: a config error must not take the host's other
+      engine down for a start that was never going to happen (the in-lock path
+      raises the typed refusal);
     - strata is not reachable or not up: nothing to release.
 
-    ``budget`` is this ensure's request-scoped admission budget (caretaker#65):
-    waiting for strata's surface lock spends what is left of it. A strata
-    lifecycle operation still running past the budget raises
-    :class:`~caretaker.manager_llamacpp.LifecycleBusyError`, which is deliberately
-    NOT swallowed like the refusals above: "busy, retry" is the truthful answer
-    for a request that could not establish the engine is gone in time.
+    A probe that cannot be answered answers False as well: an unprovable probe must
+    not block a start.
     """
     from . import strata as _strata
 
     try:
         if await _serving():
-            return
+            return False
     except Exception:  # noqa: BLE001 — an unprovable probe must not block a start
-        return
+        return False
     try:
         _validate_launch()
     except BasaltLifecycleError:
-        # The in-lock path raises the typed error; destroying another engine first
-        # would be the expensive way to report a config mistake.
-        return
+        return False
     try:
         snapshot = await _strata.status_strata()
     except _strata.StrataLifecycleError:
-        return
-    if not snapshot.get("up"):
-        return
-    try:
-        await _strata.release_strata(
-            wait_budget=None if budget is None else budget.remaining()
+        return False
+    return bool(snapshot.get("up"))
+
+
+async def _release_strata_and_take_lock(budget: AdmissionBudget) -> None:
+    """Evict a warm Strata and take ``_lock``, with BOTH admissions first.
+
+    Strata needs both cards, so it cannot stay while basalt allocates. But the
+    release takes *strata's* lifecycle lock, and strata's own ensure holds that
+    lock while it takes **this module's** lock (``_release_basalt``). Doing this
+    eviction under ``_lock`` alone would give the two engines the opposite lock
+    order, and a concurrent pair would deadlock the control API; so the order is
+    always ``strata lifecycle → basalt module lock``, never the reverse.
+
+    Both reservations are established **before** anything is destroyed
+    (caretaker#65 review 4): a ``_lock`` that stays busy past the request's budget
+    must refuse with the Strata engine still serving, not answer ``409
+    lifecycle_busy`` for a start that already evicted it. The strata reservation is
+    dropped as soon as the stop is done, so the long start holds only ``_lock``.
+
+    The in-lock ``_refuse_if_strata_warm`` stays as the backstop for a strata that
+    reappears between the stop and the spawn.
+    """
+    from . import strata as _strata
+
+    if not await _strata_eviction_needed():
+        await budget.acquire(
+            _lock,
+            holder="another basalt lifecycle operation",
+            lock_label="basalt lifecycle lock",
         )
-    except LifecycleBusyError:
-        raise
-    except _strata.StrataLifecycleError:
-        # A strata that will not release is the in-lock refusal's problem: it answers
-        # with the typed conflict instead of this function guessing a second message.
         return
+
+    reservation = _strata.admit_release(budget.remaining())
+    stop_strata = await reservation.__aenter__()
+    try:
+        # Bounded, and BEFORE the stop: this is the refusal that must not cost an
+        # engine. Out of allowance here means Strata is still serving.
+        await budget.acquire(
+            _lock,
+            holder="another basalt lifecycle operation",
+            lock_label="basalt lifecycle lock",
+        )
+    except BaseException:
+        await reservation.__aexit__(None, None, None)
+        raise
+    try:
+        await stop_strata()
+    except _strata.StrataLifecycleError:
+        # A strata that will not release is the in-lock refusal's problem: it
+        # answers with the typed conflict instead of guessing a second message.
+        pass
+    except BaseException:
+        # An unexpected failure while stopping must not leak the module lock.
+        _lock.release()
+        raise
+    finally:
+        # The start does not need Strata's lock; a 240 s start must not hold it.
+        await reservation.__aexit__(None, None, None)
 
 
 async def _unload_llama(budget: AdmissionBudget | None = None) -> None:
@@ -1060,6 +1091,21 @@ def _reconcile_exited_tree() -> None:
     _tail.clear()
 
 
+@contextlib.asynccontextmanager
+async def _evicted_for_start(budget: AdmissionBudget) -> AsyncIterator[None]:
+    """Run the caller's start with a warm Strata evicted and ``_lock`` held.
+
+    All the ordering lives in :func:`_release_strata_and_take_lock`; this wrapper
+    only owns the lock's lifetime, so ``ensure_basalt`` reads as one ``async with``
+    around the body it always had.
+    """
+    await _release_strata_and_take_lock(budget)
+    try:
+        yield
+    finally:
+        _lock.release()
+
+
 async def ensure_basalt(
     model: str | None = None, *, wait_budget: float | None = None
 ) -> dict[str, Any]:
@@ -1081,14 +1127,9 @@ async def ensure_basalt(
     global _owns_engine, _served_model, _last_use, _ready, _process, _capture_task
     global _pgid, _anchor_seen, _launch_version, _launch_version_known
     budget = AdmissionBudget(wait_budget, operation="ensure_basalt")
-    # The strata eviction comes first, outside this module's lock: the reverse
-    # order is the deadlock documented on ``_release_strata_before_start``.
-    await _release_strata_before_start(budget)
-    async with budget.hold(
-        _lock,
-        holder="another basalt lifecycle operation",
-        lock_label="basalt lifecycle lock",
-    ):
+    # Both admissions come first (strata's lock, then this module's — the only order
+    # that cannot deadlock), because the strata eviction is destructive.
+    async with _evicted_for_start(budget):
         # Reconcile *before* the readiness branch: a dead tree whose group is gone must
         # not lend its ownership, and its latched anchor must not vouch for whatever
         # answers on the port next.

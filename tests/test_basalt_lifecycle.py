@@ -1395,23 +1395,27 @@ def _patch_a_start(monkeypatch, order):
     monkeypatch.setattr(basalt_mod.asyncio, "create_subprocess_exec", spawn)
 
 
-def _strata(monkeypatch, order, *, up=True, fail=False, probe=None):
+def _strata(monkeypatch, order, *, up=True, probe=None):
     from caretaker import strata as strata_mod
 
     async def status_strata():
         return {"up": up}
 
-    async def release_strata(*_args: object, **_kwargs: object):
-        # Takes the ensure's remaining admission budget (caretaker#65).
-        if probe is not None:
-            probe()
-        if fail:
-            raise RuntimeError("strata will not stop")
-        order.append("strata_release")
-        return {"ok": True}
+    @contextlib.asynccontextmanager
+    async def admit_release(wait_budget=None):
+        # The eviction reserves strata's lifecycle lock BEFORE it stops anything
+        # (caretaker#65 review 4); the reservation takes the ensure's remaining
+        # admission budget (pinned in tests/test_lifecycle_busy.py).
+        async def _release() -> dict:
+            if probe is not None:
+                probe()
+            order.append("strata_release")
+            return {"ok": True}
+
+        yield _release
 
     monkeypatch.setattr(strata_mod, "status_strata", status_strata)
-    monkeypatch.setattr(strata_mod, "release_strata", release_strata)
+    monkeypatch.setattr(strata_mod, "admit_release", admit_release)
 
 
 async def test_ensure_releases_strata_before_starting_basalt(monkeypatch):
@@ -1438,13 +1442,34 @@ async def test_the_strata_release_runs_with_no_basalt_lock_held(monkeypatch):
     concurrent pair would deadlock the control API.
     """
     order: list[str] = []
-    seen: list[bool] = []
+    seen: list[tuple[str, bool]] = []
+
+    @contextlib.asynccontextmanager
+    async def _admit(wait_budget=None):
+        # Recorded as the reservation is taken: this module's lock must not be held
+        # yet, because strata's lock has to be acquired first.
+        seen.append(("admit", basalt_mod._lock.locked()))
+
+        async def _release() -> dict:
+            # The destructive stop runs with BOTH reservations held.
+            seen.append(("stop", basalt_mod._lock.locked()))
+            order.append("strata_release")
+            return {"ok": True}
+
+        yield _release
+
+    from caretaker import strata as strata_mod
+
+    async def status_strata():
+        return {"up": True}
+
     _patch_a_start(monkeypatch, order)
-    _strata(monkeypatch, order, probe=lambda: seen.append(basalt_mod._lock.locked()))
+    monkeypatch.setattr(strata_mod, "status_strata", status_strata)
+    monkeypatch.setattr(strata_mod, "admit_release", _admit)
 
     await basalt_mod.ensure_basalt("qwen4-35b-a3b")
 
-    assert seen == [False], "the sibling must be released with no basalt lock held"
+    assert seen == [("admit", False), ("stop", True)], seen
 
 
 async def test_a_serving_basalt_does_not_evict_strata(monkeypatch):

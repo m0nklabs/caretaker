@@ -1680,6 +1680,36 @@ async def _ensure_locked(
     return {**_snapshot(up=True), "ok": True, "already_running": False}
 
 
+@contextlib.asynccontextmanager
+async def admit_release(
+    wait_budget: float | None = None,
+) -> AsyncIterator[Callable[[], Awaitable[dict]]]:
+    """Reserve the Strata release, then hand the release itself back.
+
+    Split out of :func:`release_strata` for the cross-engine eviction
+    (caretaker#65): ``basalt`` must establish this reservation **before** it
+    stops a warm Strata, because the stop is destructive — a busy basalt lock has
+    to refuse while Strata is still serving. The caller runs the returned
+    callable inside the reservation and drops it straight after the stop, so the
+    following (long) start does not hold Strata's lifecycle lock.
+
+    ``wait_budget`` bounds the wait for the lifecycle lock; past it the admission
+    raises :class:`~caretaker.manager_llamacpp.LifecycleBusyError` and nothing has
+    been stopped. ``None`` keeps the historical unbounded wait.
+    """
+    async with AdmissionBudget(wait_budget, operation="release_strata").hold(
+        _lifecycle_lock,
+        holder="another strata lifecycle operation",
+        lock_label="strata lifecycle lock",
+    ):
+
+        async def _release() -> dict:
+            """Stop the engine now; the lifecycle lock is held by ``admit_release``."""
+            return await _stop_locked()
+
+        yield _release
+
+
 async def release_strata(*, wait_budget: float | None = None) -> dict:
     """Stop the Strata engine (freeing its VRAM); idempotent and lock-serialized.
 
@@ -1693,16 +1723,11 @@ async def release_strata(*, wait_budget: float | None = None) -> dict:
     start cannot wait for longer than the caller allows; past it the release
     raises :class:`~caretaker.manager_llamacpp.LifecycleBusyError` instead of
     queueing. ``None`` (the release route, the idle watcher, the Comfy eviction
-    hook) keeps the historical wait.
+    hook) keeps the historical wait. A caller with its own destructive step to run
+    first uses :func:`admit_release` directly.
     """
-    async with AdmissionBudget(
-        wait_budget, operation="release_strata"
-    ).hold(
-        _lifecycle_lock,
-        holder="another strata lifecycle operation",
-        lock_label="strata lifecycle lock",
-    ):
-        return await _stop_locked()
+    async with admit_release(wait_budget) as release:
+        return await release()
 
 
 async def _stop_locked() -> dict:
