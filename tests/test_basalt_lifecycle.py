@@ -2530,3 +2530,117 @@ async def test_a_cold_start_initial_probe_after_the_deadline_is_refused(
     assert signals == [signal.SIGTERM], "the spawned tree was drained"
     assert basalt_mod._owns_engine is False
     assert basalt_mod._process is None
+
+
+async def test_a_warm_initial_probe_is_bounded_by_the_ready_timeout(monkeypatch):
+    """The warm loaded-model probe must not run past the wake budget."""
+    state = await _owned_serving_engine(
+        monkeypatch,
+        [
+            ("qwen4-35b-a3b", "loaded"),
+            ("qwen4-35b-a3b-abliterated", "unloaded"),
+        ],
+    )
+    monkeypatch.setattr(basalt_mod, "ready_timeout", lambda: 0.05)
+
+    async def slow_probe():
+        await asyncio.sleep(1.0)
+        return "qwen4-35b-a3b"
+
+    monkeypatch.setattr(basalt_mod, "_current_loaded_model", slow_probe)
+
+    started = basalt_mod.time.monotonic()
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        await basalt_mod.ensure_basalt("qwen4-35b-a3b-abliterated")
+    elapsed = basalt_mod.time.monotonic() - started
+
+    assert excinfo.value.code == basalt_mod.CODE_NOT_READY
+    assert elapsed < 0.5, "the warm initial probe cannot run past the deadline"
+    assert state["loads"] == [], "no load may be attempted after a timed-out probe"
+
+
+async def test_a_concurrent_ensure_gets_a_typed_busy_answer_within_the_deadline(
+    monkeypatch,
+):
+    state = await _owned_serving_engine(
+        monkeypatch,
+        [
+            ("qwen4-35b-a3b", "loaded"),
+            ("qwen4-35b-a3b-abliterated", "unloaded"),
+        ],
+    )
+    clock = _FakeClock()
+    monkeypatch.setattr(basalt_mod, "time", clock)
+    budget = {"value": 240.0}
+    monkeypatch.setattr(basalt_mod, "ready_timeout", lambda: budget["value"])
+    load_started = asyncio.Event()
+    release_load = asyncio.Event()
+
+    async def slow_load(model, timeout):
+        state["loads"].append((model, timeout))
+        load_started.set()
+        await release_load.wait()
+        for entry in state["payload"]["data"]:
+            entry["status"] = {
+                "value": "loaded" if entry["id"] == model else "unloaded"
+            }
+
+    monkeypatch.setattr(basalt_mod, "_engine_load", slow_load)
+    first = asyncio.create_task(
+        basalt_mod.ensure_basalt("qwen4-35b-a3b-abliterated")
+    )
+    try:
+        await asyncio.wait_for(load_started.wait(), timeout=1.0)
+        budget["value"] = 0.01
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+            await asyncio.wait_for(
+                basalt_mod.ensure_basalt("qwen4-35b-a3b"), timeout=0.5
+            )
+        elapsed = loop.time() - started
+
+        assert excinfo.value.code == basalt_mod.CODE_LIFECYCLE_BUSY
+        assert elapsed < 0.5
+        assert basalt_mod._lock.locked() is True
+
+        release_load.set()
+        result = await asyncio.wait_for(first, timeout=1.0)
+        assert result["ok"] is True
+        assert result["model"] == "qwen4-35b-a3b-abliterated"
+        assert basalt_mod._lock.locked() is False
+
+        budget["value"] = 240.0
+        later = await basalt_mod.ensure_basalt("qwen4-35b-a3b-abliterated")
+        assert later["ok"] is True
+        assert later["model"] == "qwen4-35b-a3b-abliterated"
+    finally:
+        release_load.set()
+        if not first.done():
+            first.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await first
+
+
+def test_the_basalt_ensure_route_answers_a_busy_lock_as_409(monkeypatch):
+    async def busy(model=None):
+        raise basalt_mod.BasaltLifecycleError(
+            "basalt ensure is busy with another lifecycle operation",
+            code=basalt_mod.CODE_LIFECYCLE_BUSY,
+        )
+
+    monkeypatch.setenv("CARETAKER_KEY", "test-secret")
+    monkeypatch.setattr(basalt_mod, "ensure_basalt", busy)
+
+    response = TestClient(server.app).post(
+        "/basalt/ensure",
+        headers={"Authorization": "Bearer test-secret"},
+        json={"model": "qwen4-35b-a3b"},
+    )
+
+    assert response.status_code == 409, response.text
+    assert response.headers.get("Retry-After") == "5"
+    assert response.json() == {
+        "error": basalt_mod.CODE_LIFECYCLE_BUSY,
+        "message": "basalt ensure is busy with another lifecycle operation",
+    }

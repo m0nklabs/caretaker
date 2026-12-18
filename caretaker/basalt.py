@@ -44,7 +44,7 @@ import re
 import signal
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
 
@@ -62,6 +62,7 @@ CODE_STOP_FAILED = "basalt_stop_failed"
 CODE_FOREIGN_ENGINE = "basalt_foreign_engine"
 CODE_NOT_READY = "basalt_not_ready"
 CODE_MODEL_LOAD_FAILED = "basalt_model_load_failed"
+CODE_LIFECYCLE_BUSY = "basalt_lifecycle_busy"
 
 #: Supervisor output anchors. ``ready`` means "the HTTP server is up", which is
 #: *not* readiness; ``kv`` is printed after the weights are resident and the KV
@@ -1240,6 +1241,35 @@ def _reconcile_exited_tree() -> None:
     _tail.clear()
 
 
+@contextlib.asynccontextmanager
+async def _admitted_lock(deadline: float) -> AsyncIterator[None]:
+    """Take the basalt lifecycle lock within the request's remaining budget.
+
+    A warm switch can hold this lock for the whole engine load (measured ~41 s).
+    Queueing a second ensure behind it without a bound recreates caretaker#65 on
+    this surface: the caller's transport times out before the lock is ever taken.
+    The caller's own ``CARETAKER_BASALT_READY_TIMEOUT`` deadline bounds the
+    admission wait, and an expiry is a distinct ``basalt_lifecycle_busy`` answer
+    (never ``basalt_start_conflict``, which means "release and retry" and must
+    not tempt a caller to kill an in-flight switch). The lock is released on
+    every acquired path.
+    """
+    try:
+        await asyncio.wait_for(
+            _lock.acquire(), timeout=max(0.0, deadline - time.monotonic())
+        )
+    except TimeoutError as exc:
+        raise BasaltLifecycleError(
+            "basalt ensure is busy with another lifecycle operation; retry after "
+            "it finishes",
+            code=CODE_LIFECYCLE_BUSY,
+        ) from exc
+    try:
+        yield
+    finally:
+        _lock.release()
+
+
 async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
     """Start the engine if it is not serving, or switch it to ``model``; idempotent.
 
@@ -1254,9 +1284,11 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
     """
     global _owns_engine, _last_use, _ready, _process, _capture_task
     global _pgid, _anchor_seen, _launch_version, _launch_version_known
+    budget = ready_timeout()
+    deadline = time.monotonic() + budget
     target = _normalise_model(model)
     await _release_strata_before_start()
-    async with _lock:
+    async with _admitted_lock(deadline):
         # Reconcile *before* the readiness branch: a dead tree whose group is gone must
         # not lend its ownership, and its latched anchor must not vouch for whatever
         # answers on the port next.
@@ -1275,11 +1307,24 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
             # or cancelled: refresh the idle clock before awaiting model selection so
             # an owned tree cannot be left without a release clock while it is busy.
             _last_use = time.monotonic()
-            loaded = await _current_loaded_model()
-            if target is not None and loaded != target:
-                await _switch_model(
-                    target, deadline=time.monotonic() + ready_timeout()
+            try:
+                loaded = await asyncio.wait_for(
+                    _current_loaded_model(),
+                    timeout=max(0.0, deadline - time.monotonic()),
                 )
+            except TimeoutError as exc:
+                raise BasaltLifecycleError(
+                    f"basalt model probe exceeded the {budget:g}s budget",
+                    code=CODE_NOT_READY,
+                ) from exc
+            if time.monotonic() >= deadline:
+                raise BasaltLifecycleError(
+                    f"basalt reported a loaded model only after the "
+                    f"{budget:g}s budget expired",
+                    code=CODE_NOT_READY,
+                )
+            if target is not None and loaded != target:
+                await _switch_model(target, deadline=deadline)
                 loaded = target
             # Refresh again on success: a 41 s swap (or even a slow same-model
             # probe) can outlive the idle budget, and a watcher already waiting
@@ -1357,7 +1402,6 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
                 _capture_output(proc.stdout, proc), name="basalt-output"
             )
 
-        started_at = time.monotonic()
         try:
             became_ready = await _wait_until_ready()
         except asyncio.CancelledError:
@@ -1370,8 +1414,6 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
 
         if became_ready:
             try:
-                budget = ready_timeout()
-                deadline = started_at + budget
                 try:
                     loaded = await asyncio.wait_for(
                         _current_loaded_model(),

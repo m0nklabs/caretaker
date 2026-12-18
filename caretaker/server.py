@@ -57,6 +57,9 @@ from .tts import tts_status as _tts_status
 from .vram import VramLimitExceededError
 
 CARETAKER_KEY_ENV = "CARETAKER_KEY"
+#: Seconds the typed busy answer asks the caller to wait before retrying: short
+#: enough to catch the end of a long basalt switch, long enough not to hammer it.
+BASALT_BUSY_RETRY_AFTER_SECONDS = 5
 
 logger = logging.getLogger(__name__)
 
@@ -483,7 +486,10 @@ async def basalt_ensure_route(request: Request) -> JSONResponse:
     ``POST /v1/load`` to switch (the router unloads the old model first) and waits
     for the requested model to be the loaded one within the readiness budget; an
     ``@basalt`` suffix is normalised. The same model, or no model, is idempotent.
-    A cold start still unloads llama-server first (exclusive).
+    A cold start still unloads llama-server first (exclusive). If another lifecycle
+    operation holds the lock past this request's readiness budget, the answer is
+    ``409 basalt_lifecycle_busy`` with ``Retry-After`` (never ``503`` or
+    ``basalt_start_conflict``, which would blame or kill the in-flight switch).
     """
     raw = await request.body()
     model: str | None = None
@@ -501,6 +507,12 @@ async def basalt_ensure_route(request: Request) -> JSONResponse:
     try:
         return JSONResponse(content=await _basalt.ensure_basalt(model))
     except _basalt.BasaltLifecycleError as exc:
+        if exc.code == _basalt.CODE_LIFECYCLE_BUSY:
+            return JSONResponse(
+                status_code=status.HTTP_409_CONFLICT,
+                headers={"Retry-After": str(BASALT_BUSY_RETRY_AFTER_SECONDS)},
+                content={"error": exc.code, "message": str(exc)},
+            )
         # Flat machine-readable body — the repo contract, no "detail" wrapper. A start
         # that was refused, timed out or could not unload llama-server is not a 200
         # with ok=false: the engine is not serving.
