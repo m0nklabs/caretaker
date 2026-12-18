@@ -991,6 +991,17 @@ class _ProxySession:
             return bool(eof)
         return bool(at_eof()) if at_eof is not None else False
 
+    def request_is_over(self) -> bool:
+        """True only when this session's request can no longer change.
+
+        The idle boundary may reclaim a session only on this answer: the peer is
+        finished *and drained* (no request byte is left unread) and the framer is
+        not inside a request. A half-close with bytes still buffered is an upload
+        in flight, and folding it there closes the very hold that keeps the idle
+        stop off that upload — the watcher would then stop Comfy underneath it
+        (caretaker#62 review round 2)."""
+        return self.client_gone(drained=True) and not self.sniff.in_message
+
     def attach_slot(self, sem: asyncio.Semaphore) -> None:
         self._sem = sem
 
@@ -1713,7 +1724,7 @@ def _release_slot(sem: asyncio.Semaphore) -> None:
 
 
 def _reconcile_slot_accounting() -> int:
-    """Fold slots no live connection can release, and report the contradiction.
+    """Fold slots whose request is over, and report the contradiction.
 
     ``slot_active`` is the number of proxied connections that hold a concurrency
     permit, and a permit may only be held while a session that can release it
@@ -1725,9 +1736,12 @@ def _reconcile_slot_accounting() -> int:
 
     Two shapes are repaired, and both are logged rather than silently patched:
 
-    * a registered session whose client is already gone can never use its slot
-      again — its request side is folded here (idempotent with the session's own
-      release, which the pump still performs);
+    * a registered session whose request is over — drained EOF *and* a completed
+      request (``request_is_over()``) — can never use its slot again, so its
+      request side is folded here (idempotent with the session's own release,
+      which the pump still performs). Anything less than that is an upload still
+      in flight: folding it would drop the deferral that keeps the idle stop off
+      a client's unfinished request (caretaker#62 review round 2);
     * a counter larger than the sessions that hold it is phantom: the surplus
       permits are returned to the shared semaphore so a queued client is served.
 
@@ -1736,7 +1750,7 @@ def _reconcile_slot_accounting() -> int:
     before = _slot_active
     folded = 0
     for session in list(_live_sessions):
-        if session.holds_slot() and session.client_gone():
+        if session.holds_slot() and session.request_is_over():
             session.release_request_side()
             folded += 1
     holders = sum(1 for session in _live_sessions if session.holds_slot())
@@ -2009,13 +2023,26 @@ async def shutdown_async() -> None:
                 await _close_proxy_sessions()
                 await server.wait_closed()
         except TimeoutError:
-            # The listening socket is closed either way, the sessions are folded
-            # or aborted by their own cancellation, and anything still running is
-            # abandoned rather than allowed to hold the process (caretaker#62).
+            # A handler that is already inside its own ``close()`` is not
+            # cancelled from here — that close returns immediately because the
+            # session is marked closed, and it may be waiting out the whole
+            # connection-idle allowance (or for ever, when that is zero). So the
+            # remaining sessions are aborted explicitly, which is what releases
+            # those sockets and lets the handlers finish: the deadline has to
+            # cancel work it does not own, not just report it (caretaker#62
+            # review round 2).
+            remaining = list(_live_sessions)
+            for session in remaining:
+                session.release_request_side()
+                session.abort_transports()
+            settle_deadline = time.monotonic() + 1.0
+            while _live_sessions and time.monotonic() < settle_deadline:
+                await asyncio.sleep(0.02)
             logger.warning(
                 "⚠️ Comfy wake proxy: shutdown did not finish within %.0fs — "
-                "the remaining connections were aborted",
+                "aborted %d remaining connection(s)",
                 budget,
+                len(remaining),
             )
         except Exception:
             logger.debug("Comfy proxy shutdown did not complete cleanly", exc_info=True)
