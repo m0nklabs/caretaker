@@ -1208,30 +1208,48 @@ async def _strata_eviction_needed(
         return True
     if _lock.locked():
         return True
-    probe_deadline = deadline
+    serving_deadline = deadline
     if remaining is not None:
         budget_deadline = time.monotonic() + remaining
-        probe_deadline = (
+        serving_deadline = (
             budget_deadline if deadline is None else min(deadline, budget_deadline)
         )
     try:
-        if await _bounded_probe(_serving(), probe_deadline, "readiness probe"):
-            return False
-    except BasaltLifecycleError:
-        raise
+        if serving_deadline is not None:
+            async with asyncio.timeout(
+                max(0.0, serving_deadline - time.monotonic())
+            ):
+                serving = await _serving()
+        else:
+            serving = await _serving()
+    except TimeoutError:
+        # Inconclusive inside the allowance. Assume the eviction may be needed and let
+        # the reservations decide: they answer the typed busy answer when a lock is held,
+        # and a stop of an absent engine is a no-op. Raising here instead would answer
+        # basalt_not_ready for a request that only ever needed a different lock (#90
+        # review 13).
+        return True
     except Exception:  # noqa: BLE001 — an unprovable probe must not block a start
+        return False
+    if serving:
         return False
     try:
         _validate_launch()
     except BasaltLifecycleError:
         return False
+    # Refresh the allowance: the readiness probe above has already spent some of it, and
+    # two slow probes must not add up to twice the caller's budget (#90 review 13).
+    remaining = budget.remaining()
+    if remaining is not None and remaining <= 0:
+        return True
+    strata_deadline = None if remaining is None else time.monotonic() + remaining
     try:
-        if remaining is None:
+        if strata_deadline is None:
             snapshot = await _strata.status_strata()
         else:
-            # The probe carries its own timeout, but it must not outlive the request's
-            # allowance before the reservations even start (caretaker#65 review 6).
-            async with asyncio.timeout(remaining):
+            async with asyncio.timeout(
+                max(0.0, strata_deadline - time.monotonic())
+            ):
                 snapshot = await _strata.status_strata()
     except (TimeoutError, _strata.StrataLifecycleError):
         # Unknowable within the allowance: same reasoning as above — assume it may be
@@ -1572,7 +1590,25 @@ async def _evicted_for_start(
         await _close_strata()
         raise
     try:
-        if await _bounded_probe(_serving(), deadline, "readiness probe"):
+        # The re-check is a probe like the preflight's: bounded by what is left of the
+        # admission allowance (min with the readiness deadline) and skipped once it is
+        # spent — an inconclusive answer means "let the ordered reservations decide",
+        # never "raise basalt_not_ready" (caretaker#65 reviews 12 and 13).
+        remaining = budget.remaining()
+        serving_now = False
+        if remaining is None or remaining > 0:
+            probe_deadline = (
+                deadline
+                if remaining is None
+                else min(deadline, time.monotonic() + remaining)
+            )
+            try:
+                serving_now = await _bounded_probe(
+                    _serving(), probe_deadline, "readiness probe"
+                )
+            except BasaltLifecycleError:
+                serving_now = False
+        if serving_now:
             # An earlier ensure finished starting while this request queued for the
             # lock: the eviction is moot and the body's fast path answers it. Stopping
             # Strata and reserving llama here would cost an engine — or refuse an

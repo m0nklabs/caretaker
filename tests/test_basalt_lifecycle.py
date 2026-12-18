@@ -2783,6 +2783,95 @@ def test_the_basalt_ensure_route_answers_a_busy_lock_as_409(monkeypatch):
     assert "basalt lifecycle lock" in body["message"]
 
 
+async def test_two_slow_preflight_probes_do_not_spend_two_budgets(monkeypatch):
+    """The allowance is refreshed between probes, so they cannot add up (review 13)."""
+    from caretaker import strata as strata_mod
+
+    order: list[str] = []
+    _patch_a_start(monkeypatch, order)
+
+    async def slow_serving():
+        await asyncio.sleep(5.0)
+        return False
+
+    async def slow_strata():
+        await asyncio.sleep(5.0)
+        return {"up": True}
+
+    async def stop_locked():
+        order.append("strata_release")
+        return {"ok": True}
+
+    class _HeldLlama:
+        def admit_unload(self, *, wait_budget: float | None = None):
+            raise LifecycleBusyError(
+                "unload was not started: switch_model model-a holds the lifecycle lock",
+                holder="switch_model model-a",
+                wait_budget=wait_budget,
+            )
+
+    monkeypatch.setattr(basalt_mod, "_serving", slow_serving)
+    monkeypatch.setattr(basalt_mod, "_manager", lambda: _HeldLlama())
+    monkeypatch.setattr(strata_mod, "status_strata", slow_strata)
+    monkeypatch.setattr(strata_mod, "_stop_locked", stop_locked)
+    monkeypatch.setattr(basalt_mod, "ready_timeout", lambda: 240.0)
+    monkeypatch.setattr(basalt_mod, "_lock", asyncio.Lock())
+
+    started = basalt_mod.time.monotonic()
+    with pytest.raises(LifecycleBusyError):
+        await asyncio.wait_for(
+            basalt_mod.ensure_basalt("qwen4-35b-a3b", wait_budget=0.3), timeout=3.0
+        )
+    elapsed = basalt_mod.time.monotonic() - started
+
+    assert elapsed < 0.8, f"the two probes spent {elapsed:.2f}s of a 0.3s budget"
+    assert order == [], "nothing may be stopped, unloaded or started"
+
+
+async def test_an_inconclusive_readiness_probe_still_answers_busy(monkeypatch):
+    """A slow probe with a held llama lock is busy, never basalt_not_ready (review 13)."""
+    from caretaker import strata as strata_mod
+
+    order: list[str] = []
+    _patch_a_start(monkeypatch, order)
+
+    async def slow_serving():
+        await asyncio.sleep(5.0)
+        return False
+
+    async def up():
+        return {"up": True}
+
+    async def stop_locked():
+        order.append("strata_release")
+        return {"ok": True}
+
+    class _HeldLlama:
+        """A llama lifecycle that holds its lock: ``admit_unload`` refuses at once."""
+
+        def admit_unload(self, *, wait_budget: float | None = None):
+            raise LifecycleBusyError(
+                "unload was not started: switch_model model-a holds the lifecycle lock",
+                holder="switch_model model-a",
+                wait_budget=wait_budget,
+            )
+
+    monkeypatch.setattr(basalt_mod, "_serving", slow_serving)
+    monkeypatch.setattr(basalt_mod, "_manager", lambda: _HeldLlama())
+    monkeypatch.setattr(strata_mod, "status_strata", up)
+    monkeypatch.setattr(strata_mod, "_stop_locked", stop_locked)
+    monkeypatch.setattr(basalt_mod, "ready_timeout", lambda: 240.0)
+    monkeypatch.setattr(basalt_mod, "_lock", asyncio.Lock())
+
+    with pytest.raises(LifecycleBusyError) as caught:
+        await asyncio.wait_for(
+            basalt_mod.ensure_basalt("qwen4-35b-a3b", wait_budget=0.2), timeout=3.0
+        )
+
+    assert caught.value.holder == "switch_model model-a"
+    assert order == [], "the refusal must not stop or start anything"
+
+
 async def test_a_slow_readiness_probe_cannot_delay_the_busy_answer(monkeypatch):
     """A held lock must be answered from the budget, not after a slow /v1/models.
 
