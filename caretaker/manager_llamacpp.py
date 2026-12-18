@@ -31,7 +31,7 @@ import sys
 import time
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -3246,6 +3246,34 @@ class Caretaker:
         self.current_vision_enabled = False
         self.launched_context = None
 
+    @asynccontextmanager
+    async def admit_unload(
+        self, *, wait_budget: float | None = None
+    ) -> AsyncIterator[Callable[[], Awaitable[None]]]:
+        """Reserve the unload, then hand back "unload now".
+
+        Split out of :meth:`unload` for the cross-engine eviction (caretaker#65):
+        ``basalt`` must establish this reservation **before** it stops a warm
+        Strata, so a llama lifecycle that stays busy past the request's budget
+        refuses while Strata is still serving — and then run the unload under the
+        held reservation. Calling :meth:`unload` there instead would re-acquire the
+        same non-reentrant lifecycle lock and deadlock.
+
+        ``wait_budget`` bounds the wait for the lifecycle lock; past it the
+        reservation raises :class:`LifecycleBusyError` and nothing has been
+        unloaded. ``None`` keeps the historical unbounded wait.
+        """
+        async with self._hold_lifecycle("unload", wait_budget=wait_budget):
+
+            async def _unload_now() -> None:
+                """Unload now; the lifecycle lock is held by ``admit_unload``."""
+                self._maybe_reload_config()
+                self._lifecycle_generation += 1
+                self._watchdog_retry_model = None
+                await self._unload_locked()
+
+            yield _unload_now
+
     async def unload(self, *, wait_budget: float | None = None) -> None:
         """Stop llama-server to free all VRAM. Guard against double-unload.
 
@@ -3255,12 +3283,11 @@ class Caretaker:
         :class:`LifecycleBusyError` instead of queueing past the caller's
         deadline. ``None`` (the Comfy eviction hook, internal callers) waits as
         long as the in-flight operation takes.
+        A caller that has its own destructive step to run first uses
+        :meth:`admit_unload` directly.
         """
-        async with self._hold_lifecycle("unload", wait_budget=wait_budget):
-            self._maybe_reload_config()
-            self._lifecycle_generation += 1
-            self._watchdog_retry_model = None
-            await self._unload_locked()
+        async with self.admit_unload(wait_budget=wait_budget) as unload_now:
+            await unload_now()
 
     async def _settle_unloaded(self, previous_model: str | None) -> None:
         """Converge bookkeeping to "nothing loaded" (lifecycle lock held)."""

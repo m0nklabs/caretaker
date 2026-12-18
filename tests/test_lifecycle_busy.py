@@ -826,6 +826,97 @@ async def test_a_basalt_ensure_charges_the_strata_eviction_to_the_budget(
     assert seen[0] < 5.0
 
 
+async def test_a_busy_llama_lock_refuses_before_strata_is_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, basalt_surface: None
+) -> None:
+    """Review round 5: the last refusable admission, one link further down.
+
+    Rounds 3 and 4 fixed the refusals that came after an eviction. The remaining
+    one was the llama lifecycle: a warm Strata was stopped and *then* the unload's
+    bounded admission failed, so `409 lifecycle_busy` again answered a request
+    that had already cost the host its serving engine.
+    """
+    proc = FakeServerProcess()  # health_ok True: an actively serving backend
+    mgr = _make_manager(tmp_path, process=proc)
+    monkeypatch.setattr(basalt_mod, "_manager", lambda: mgr)
+    stopped: list[dict] = []
+
+    async def _up() -> dict:
+        return {"up": True}
+
+    @contextlib.asynccontextmanager
+    async def _admission(wait_budget: float | None = None):
+        async def _stop() -> dict:
+            stopped.append({"ok": True})
+            return {"ok": True}
+
+        yield _stop
+
+    async def _noop() -> None:
+        return None
+
+    # The in-lock backstop is not the subject here: with a strata that reports "up"
+    # for the whole test it would refuse before the unload was ever reached, and the
+    # ordering this pin is about would go unexercised.
+    monkeypatch.setattr(basalt_mod, "_refuse_if_strata_warm", _noop)
+    monkeypatch.setattr(strata, "status_strata", _up)
+    monkeypatch.setattr(strata, "admit_release", _admission)
+
+    holder = mgr._hold_lifecycle("switch_model model-a")
+    await holder.__aenter__()
+    try:
+        started = time.monotonic()
+        with pytest.raises(LifecycleBusyError) as caught:
+            await basalt_mod.ensure_basalt("qwen4-35b-a3b", wait_budget=0.05)
+        elapsed = time.monotonic() - started
+    finally:
+        await holder.__aexit__(None, None, None)
+
+    assert caught.value.holder == "switch_model model-a"
+    assert "lifecycle lock" in str(caught.value)
+    assert elapsed < 1.0, f"the admission must be bounded, took {elapsed:.3f}s"
+    assert stopped == [], "the refusal stopped the serving Strata engine"
+    assert proc.stop_calls == 0, "the refusal unloaded llama-server"
+
+
+async def test_the_llama_unload_reservation_is_charged_to_the_budget(
+    monkeypatch: pytest.MonkeyPatch, basalt_surface: None
+) -> None:
+    """The llama reservation takes the request's remaining budget, not a fresh one."""
+    seen: list[float | None] = []
+
+    class _Manager:
+        def admit_unload(self, *, wait_budget: float | None = None):
+            seen.append(wait_budget)
+            raise LifecycleBusyError(
+                "unload busy",
+                holder="switch_model model-a",
+                wait_budget=wait_budget or 0.0,
+            )
+
+    async def _up() -> dict:
+        return {"up": True}
+
+    @contextlib.asynccontextmanager
+    async def _admission(wait_budget: float | None = None):
+        async def _stop() -> dict:
+            return {"ok": True}
+
+        yield _stop
+
+    monkeypatch.setattr(basalt_mod, "_manager", lambda: _Manager())
+    monkeypatch.setattr(strata, "status_strata", _up)
+    monkeypatch.setattr(strata, "admit_release", _admission)
+
+    with pytest.raises(LifecycleBusyError) as caught:
+        await basalt_mod.ensure_basalt("qwen4-35b-a3b", wait_budget=5.0)
+
+    assert caught.value.holder == "switch_model model-a"
+    assert len(seen) == 1
+    assert seen[0] is not None
+    assert seen[0] < 5.0
+
+
 async def test_a_busy_basalt_lock_refuses_before_strata_is_stopped(
     monkeypatch: pytest.MonkeyPatch, basalt_surface: None
 ) -> None:

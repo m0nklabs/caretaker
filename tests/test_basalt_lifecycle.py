@@ -247,6 +247,7 @@ async def test_start_is_refused_next_to_a_warm_strata_engine(monkeypatch):
     from caretaker import strata as strata_mod
 
     monkeypatch.setattr(strata_mod, "status_strata", warm_strata)
+    _patch_manager_admission(monkeypatch)
 
     with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
         await basalt_mod.ensure_basalt("qwen4-35b-a3b")
@@ -1363,6 +1364,34 @@ async def test_release_reconciles_before_deciding_who_owns_the_port(monkeypatch)
 # ── sibling eviction: strata goes when basalt is asked for ──
 
 
+def _patch_manager_admission(monkeypatch, order=None):
+    """Stand-in for ``Caretaker.admit_unload`` (caretaker#65 review 5).
+
+    The basalt ensure reserves the llama unload before it stops a warm Strata, so
+    the reservation is on the path of every start now; this double admits it
+    without touching a real manager.
+    """
+
+    class _Admission:
+        async def __aenter__(self):
+            if order is not None:
+                order.append("llama_admit")
+
+            async def _unload() -> None:
+                return None
+
+            return _unload
+
+        async def __aexit__(self, *_exc: object) -> None:
+            return None
+
+    class _Manager:
+        def admit_unload(self, *, wait_budget: float | None = None) -> _Admission:
+            return _Admission()
+
+    monkeypatch.setattr(basalt_mod, "_manager", lambda: _Manager())
+
+
 def _patch_a_start(monkeypatch, order):
     """Make a full cold start succeed with the real helper names this file uses."""
     proc = _FakeProcess()
@@ -1392,6 +1421,8 @@ def _patch_a_start(monkeypatch, order):
     monkeypatch.setattr(basalt_mod, "_wait_until_ready", ready)
     monkeypatch.setattr(basalt_mod, "_refuse_if_strata_warm", noop)
     monkeypatch.setattr(basalt_mod, "_unload_llama", noop)
+
+    _patch_manager_admission(monkeypatch, order)
     monkeypatch.setattr(basalt_mod.asyncio, "create_subprocess_exec", spawn)
 
 
@@ -1434,12 +1465,13 @@ async def test_ensure_releases_strata_before_starting_basalt(monkeypatch):
     assert order.index("strata_release") < order.index("start")
 
 
-async def test_the_strata_release_runs_with_no_basalt_lock_held(monkeypatch):
+async def test_the_strata_reservation_is_taken_before_the_basalt_lock(monkeypatch):
     """The anti-deadlock property, asserted instead of written in a comment.
 
-    Strata's ensure holds ITS lifecycle lock and takes this module's lock. If this
-    eviction ran under `_lock`, the two engines would hold the opposite order and a
-    concurrent pair would deadlock the control API.
+    Strata's ensure holds ITS lifecycle lock, then takes this module's, then the
+    llama lifecycle lock. So this eviction must take the strata reservation FIRST
+    and this module's lock second — and the destructive stop then runs with both
+    held. Any other order is the cycle.
     """
     order: list[str] = []
     seen: list[tuple[str, bool]] = []

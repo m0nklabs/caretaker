@@ -909,64 +909,47 @@ async def _strata_eviction_needed() -> bool:
     return bool(snapshot.get("up"))
 
 
-async def _release_strata_and_take_lock(budget: AdmissionBudget) -> None:
-    """Evict a warm Strata and take ``_lock``, with BOTH admissions first.
+@contextlib.asynccontextmanager
+async def _reserved_llama_unload(
+    budget: AdmissionBudget,
+) -> AsyncIterator[Callable[[], Awaitable[None]]]:
+    """Reserve the llama unload and hand back a one-shot "unload now, then release".
 
-    Strata needs both cards, so it cannot stay while basalt allocates. But the
-    release takes *strata's* lifecycle lock, and strata's own ensure holds that
-    lock while it takes **this module's** lock (``_release_basalt``). Doing this
-    eviction under ``_lock`` alone would give the two engines the opposite lock
-    order, and a concurrent pair would deadlock the control API; so the order is
-    always ``strata lifecycle → basalt module lock``, never the reverse.
-
-    Both reservations are established **before** anything is destroyed
-    (caretaker#65 review 4): a ``_lock`` that stays busy past the request's budget
-    must refuse with the Strata engine still serving, not answer ``409
-    lifecycle_busy`` for a start that already evicted it. The strata reservation is
-    dropped as soon as the stop is done, so the long start holds only ``_lock``.
-
-    The in-lock ``_refuse_if_strata_warm`` stays as the backstop for a strata that
-    reappears between the stop and the spawn.
+    Taken BEFORE the strata stop (caretaker#65 review 5) so a llama lifecycle that
+    stays busy past this request's budget refuses with the Strata engine still
+    serving. What is reserved is the lock, not the stop: the unload itself runs
+    later, under it, and the callable drops the reservation as soon as the unload is
+    done — the long start must hold only ``_lock``. This context manager drops it
+    again on the way out (idempotently), so a body that never reaches its unload
+    cannot leak the lifecycle lock.
     """
-    from . import strata as _strata
+    admission = _manager().admit_unload(wait_budget=budget.remaining())
+    unload_now = await admission.__aenter__()
+    released = False
 
-    if not await _strata_eviction_needed():
-        await budget.acquire(
-            _lock,
-            holder="another basalt lifecycle operation",
-            lock_label="basalt lifecycle lock",
-        )
-        return
+    async def _release() -> None:
+        nonlocal released
+        if not released:
+            released = True
+            await admission.__aexit__(None, None, None)
 
-    reservation = _strata.admit_release(budget.remaining())
-    stop_strata = await reservation.__aenter__()
+    async def _unload() -> None:
+        try:
+            await unload_now()
+        finally:
+            await _release()
+
     try:
-        # Bounded, and BEFORE the stop: this is the refusal that must not cost an
-        # engine. Out of allowance here means Strata is still serving.
-        await budget.acquire(
-            _lock,
-            holder="another basalt lifecycle operation",
-            lock_label="basalt lifecycle lock",
-        )
-    except BaseException:
-        await reservation.__aexit__(None, None, None)
-        raise
-    try:
-        await stop_strata()
-    except _strata.StrataLifecycleError:
-        # A strata that will not release is the in-lock refusal's problem: it
-        # answers with the typed conflict instead of guessing a second message.
-        pass
-    except BaseException:
-        # An unexpected failure while stopping must not leak the module lock.
-        _lock.release()
-        raise
+        yield _unload
     finally:
-        # The start does not need Strata's lock; a 240 s start must not hold it.
-        await reservation.__aexit__(None, None, None)
+        await _release()
 
 
-async def _unload_llama(budget: AdmissionBudget | None = None) -> None:
+async def _unload_llama(
+    budget: AdmissionBudget | None = None,
+    *,
+    unload: Callable[[], Awaitable[None]] | None = None,
+) -> None:
     """Unload llama-server before a start: the overlap does not fit.
 
     ``budget`` is this ensure's request-scoped admission budget (caretaker#65):
@@ -977,12 +960,20 @@ async def _unload_llama(budget: AdmissionBudget | None = None) -> None:
     ``LifecycleBusyError`` is re-raised as itself — nothing was unloaded, so
     wrapping it into ``basalt_stop_failed`` would report a failure that did not
     happen.
+
+    ``unload`` is a reservation already taken by ``_evicted_for_start`` (caretaker#65
+    review 5): the destructive step then runs under it instead of asking the manager
+    for the same non-reentrant lock again. Its failures map exactly like the
+    manager's.
     """
     manager = _manager()
     try:
-        await manager.unload(
-            wait_budget=None if budget is None else budget.remaining()
-        )
+        if unload is not None:
+            await unload()
+        else:
+            await manager.unload(
+                wait_budget=None if budget is None else budget.remaining()
+            )
     except LifecycleBusyError:
         raise
     except Exception as exc:
@@ -1092,18 +1083,77 @@ def _reconcile_exited_tree() -> None:
 
 
 @contextlib.asynccontextmanager
-async def _evicted_for_start(budget: AdmissionBudget) -> AsyncIterator[None]:
+async def _evicted_for_start(
+    budget: AdmissionBudget,
+) -> AsyncIterator[Callable[[], Awaitable[None]] | None]:
     """Run the caller's start with a warm Strata evicted and ``_lock`` held.
 
-    All the ordering lives in :func:`_release_strata_and_take_lock`; this wrapper
-    only owns the lock's lifetime, so ``ensure_basalt`` reads as one ``async with``
-    around the body it always had.
+    Every refusable admission on the path is established before the first
+    destructive step (caretaker#65 rounds 4 and 5), in the only order that cannot
+    deadlock: ``strata lifecycle → basalt module lock → llama lifecycle`` — the
+    direction strata's own ensure uses when it holds its lock, takes this module's
+    and then unloads llama-server. Taking the llama reservation any earlier would
+    invert the existing basalt-to-llama edge and close a cycle.
+
+    Yields the reserved llama unload for the body to run instead of calling the
+    manager again (the lifecycle lock is not reentrant), or ``None`` when there was
+    nothing to evict — that path keeps the bounded admission ``manager.unload`` takes
+    right before its own destructive step.
     """
-    await _release_strata_and_take_lock(budget)
+    from . import strata as _strata
+
+    if not await _strata_eviction_needed():
+        await budget.acquire(
+            _lock,
+            holder="another basalt lifecycle operation",
+            lock_label="basalt lifecycle lock",
+        )
+        try:
+            yield None
+        finally:
+            _lock.release()
+        return
+
+    strata_admission = _strata.admit_release(budget.remaining())
+    stop_strata = await strata_admission.__aenter__()
+    strata_open = True
+
+    async def _close_strata() -> None:
+        nonlocal strata_open
+        if strata_open:
+            strata_open = False
+            await strata_admission.__aexit__(None, None, None)
+
     try:
-        yield
+        # Bounded, and before anything is destroyed: a busy module lock must refuse
+        # with Strata still serving.
+        await budget.acquire(
+            _lock,
+            holder="another basalt lifecycle operation",
+            lock_label="basalt lifecycle lock",
+        )
+    except BaseException:
+        await _close_strata()
+        raise
+    try:
+        # The llama admission is the last refusable one, so it comes last — and still
+        # BEFORE the stop, which is the first destructive step.
+        async with _reserved_llama_unload(budget) as unload:
+            try:
+                await stop_strata()
+            except _strata.StrataLifecycleError:
+                # A strata that will not release is the in-lock refusal's problem: it
+                # answers with the typed conflict instead of guessing a second message.
+                pass
+            finally:
+                # The start does not need Strata's lock; a 240 s start must not hold it.
+                await _close_strata()
+            yield unload
     finally:
-        _lock.release()
+        try:
+            await _close_strata()  # no-op when the stop already dropped it
+        finally:
+            _lock.release()
 
 
 async def ensure_basalt(
@@ -1129,7 +1179,7 @@ async def ensure_basalt(
     budget = AdmissionBudget(wait_budget, operation="ensure_basalt")
     # Both admissions come first (strata's lock, then this module's — the only order
     # that cannot deadlock), because the strata eviction is destructive.
-    async with _evicted_for_start(budget):
+    async with _evicted_for_start(budget) as reserved_unload:
         # Reconcile *before* the readiness branch: a dead tree whose group is gone must
         # not lend its ownership, and its latched anchor must not vouch for whatever
         # answers on the port next.
@@ -1179,7 +1229,7 @@ async def ensure_basalt(
 
         _validate_launch()
         await _refuse_if_strata_warm()
-        await _unload_llama(budget)
+        await _unload_llama(budget, unload=reserved_unload)
 
         # Which build this start runs is decided now, before the spawn: the readiness
         # wait below can take minutes, and an upgrade landing in it must not be frozen
