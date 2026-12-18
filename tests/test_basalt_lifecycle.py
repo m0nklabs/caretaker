@@ -570,7 +570,7 @@ async def test_a_cancelled_ensure_drains_the_tree_it_spawned(monkeypatch):
     async def no_serves():
         return False
 
-    async def never_ready():
+    async def never_ready(*args, **kwargs):
         await asyncio.sleep(3600)
         return False
 
@@ -578,7 +578,7 @@ async def test_a_cancelled_ensure_drains_the_tree_it_spawned(monkeypatch):
         stopped.append(reason)
         return True
 
-    async def no_op_async():
+    async def no_op_async(*args, **kwargs):
         return None
 
     monkeypatch.setattr(basalt_mod.asyncio, "create_subprocess_exec", spawn)
@@ -677,7 +677,7 @@ async def test_an_invalid_timeout_is_refused_before_anything_is_spawned(tmp_path
     async def no_serves():
         return False
 
-    async def no_op_async():
+    async def no_op_async(*args, **kwargs):
         return None
 
     monkeypatch.setattr(basalt_mod.asyncio, "create_subprocess_exec", spawn)
@@ -848,7 +848,7 @@ async def test_a_start_that_cannot_be_cleaned_up_reports_the_stop_failure(monkey
     async def no_serves():
         return False
 
-    async def never_ready():
+    async def never_ready(*args, **kwargs):
         return False
 
     async def failing_stop(reason: str) -> bool:
@@ -856,7 +856,7 @@ async def test_a_start_that_cannot_be_cleaned_up_reports_the_stop_failure(monkey
             "the group survived", code=basalt_mod.CODE_STOP_FAILED
         )
 
-    async def no_op_async():
+    async def no_op_async(*args, **kwargs):
         return None
 
     monkeypatch.setattr(basalt_mod.asyncio, "create_subprocess_exec", spawn)
@@ -922,7 +922,7 @@ async def test_cancellation_during_the_timeout_cleanup_still_escalates(monkeypat
     async def no_serves():
         return False
 
-    async def never_ready():
+    async def never_ready(*args, **kwargs):
         return False
 
     async def slow_stop(reason: str) -> bool:
@@ -930,7 +930,7 @@ async def test_cancellation_during_the_timeout_cleanup_still_escalates(monkeypat
         finished.append(1)
         return True
 
-    async def no_op_async():
+    async def no_op_async(*args, **kwargs):
         return None
 
     monkeypatch.setattr(basalt_mod.asyncio, "create_subprocess_exec", spawn)
@@ -1084,7 +1084,7 @@ async def test_a_second_cancellation_does_not_escape_the_drain(monkeypatch):
     async def no_serves():
         return False
 
-    async def never_ready():
+    async def never_ready(*args, **kwargs):
         await asyncio.sleep(3600)
         return False
 
@@ -1093,7 +1093,7 @@ async def test_a_second_cancellation_does_not_escape_the_drain(monkeypatch):
         finished.append(1)
         return True
 
-    async def no_op_async():
+    async def no_op_async(*args, **kwargs):
         return None
 
     monkeypatch.setattr(basalt_mod.asyncio, "create_subprocess_exec", spawn)
@@ -1395,7 +1395,7 @@ def _strata(monkeypatch, order, *, up=True, fail=False, probe=None):
     async def status_strata():
         return {"up": up}
 
-    async def release_strata():
+    async def stop_locked():
         if probe is not None:
             probe()
         if fail:
@@ -1404,7 +1404,7 @@ def _strata(monkeypatch, order, *, up=True, fail=False, probe=None):
         return {"ok": True}
 
     monkeypatch.setattr(strata_mod, "status_strata", status_strata)
-    monkeypatch.setattr(strata_mod, "release_strata", release_strata)
+    monkeypatch.setattr(strata_mod, "_stop_locked", stop_locked)
 
 
 async def test_ensure_releases_strata_before_starting_basalt(monkeypatch):
@@ -2677,3 +2677,156 @@ def test_the_basalt_ensure_route_answers_a_busy_lock_as_409(monkeypatch):
         "error": basalt_mod.CODE_LIFECYCLE_BUSY,
         "message": "basalt ensure is busy with another lifecycle operation",
     }
+
+
+async def test_a_held_lock_is_refused_before_the_basalt_preflight(monkeypatch):
+    """The immediate 409 must not wait for /v1/models or a Strata probe."""
+    from caretaker import strata as strata_mod
+
+    probed: list[str] = []
+
+    async def slow_serving(*args, **kwargs):
+        probed.append("serving")
+        await asyncio.sleep(1.0)
+        return True
+
+    async def status_strata():
+        probed.append("strata")
+        return {"up": True}
+
+    monkeypatch.setattr(basalt_mod, "_serving", slow_serving)
+    monkeypatch.setattr(strata_mod, "status_strata", status_strata)
+
+    await basalt_mod._lock.acquire()
+    try:
+        started = basalt_mod.time.monotonic()
+        with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+            await basalt_mod.ensure_basalt("qwen4-35b-a3b")
+        elapsed = basalt_mod.time.monotonic() - started
+    finally:
+        basalt_mod._lock.release()
+
+    assert excinfo.value.code == basalt_mod.CODE_LIFECYCLE_BUSY
+    assert elapsed < 0.2
+    assert probed == [], "no preflight probe may run while the lock is held"
+
+
+async def test_cold_readiness_is_bounded_by_what_preparation_left(monkeypatch):
+    """The readiness wait gets the remaining shared deadline, not a fresh budget."""
+    state: dict = {"payload": None}
+    _patch_cold_start(monkeypatch, state)
+    clock = _FakeClock()
+    monkeypatch.setattr(basalt_mod, "time", clock)
+    monkeypatch.setattr(basalt_mod, "ready_timeout", lambda: 10.0)
+    signals: list[int] = []
+    monkeypatch.setattr(basalt_mod, "_signal_group", lambda sig: signals.append(sig))
+    monkeypatch.setattr(basalt_mod, "_group_alive", lambda: False)
+    waited: list[float | None] = []
+
+    async def slow_prep(*args, **kwargs):
+        clock.now += 6.0
+
+    async def capture_wait(timeout=None):
+        waited.append(timeout)
+        return False
+
+    monkeypatch.setattr(basalt_mod, "_unload_llama", slow_prep)
+    monkeypatch.setattr(basalt_mod, "_wait_until_ready", capture_wait)
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        await basalt_mod.ensure_basalt("qwen4-35b-a3b")
+
+    assert excinfo.value.code == basalt_mod.CODE_NOT_READY
+    assert waited == [pytest.approx(4.0, abs=0.05)]
+    assert "within 10s" in str(excinfo.value)
+    assert signals == [signal.SIGTERM], "the spawned tree was drained"
+    assert basalt_mod._owns_engine is False
+    assert basalt_mod._process is None
+
+
+async def test_wait_until_ready_stays_inside_its_remaining_budget(monkeypatch):
+    """A slow readiness probe and the poll sleep are both bounded by the timeout."""
+    calls: list[int] = []
+
+    async def slow_serving():
+        calls.append(1)
+        await asyncio.sleep(1.0)
+        return True
+
+    monkeypatch.setattr(basalt_mod, "_serving", slow_serving)
+
+    started = basalt_mod.time.monotonic()
+    ready = await basalt_mod._wait_until_ready(0.05)
+    elapsed = basalt_mod.time.monotonic() - started
+
+    assert ready is False
+    assert elapsed < 0.3, "readiness cannot outlive the remaining budget"
+    assert calls == [1]
+
+
+async def test_a_held_strata_lock_is_bounded_by_the_ensure_deadline(monkeypatch):
+    """A busy Strata lock answers typed busy within the bound and stops nothing."""
+    from caretaker import strata as strata_mod
+
+    order: list[str] = []
+    _patch_a_start(monkeypatch, order)
+    _strata(monkeypatch, order)
+    monkeypatch.setattr(basalt_mod, "ready_timeout", lambda: 0.1)
+
+    await strata_mod._lifecycle_lock.acquire()
+    try:
+        started = basalt_mod.time.monotonic()
+        with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+            await asyncio.wait_for(
+                basalt_mod.ensure_basalt("qwen4-35b-a3b"), timeout=0.5
+            )
+        elapsed = basalt_mod.time.monotonic() - started
+    finally:
+        strata_mod._lifecycle_lock.release()
+
+    assert excinfo.value.code == basalt_mod.CODE_LIFECYCLE_BUSY
+    assert elapsed < 0.5
+    assert order == [], "the blocked ensure must not stop or start anything"
+    assert basalt_mod._lock.locked() is False
+
+    monkeypatch.setattr(basalt_mod, "ready_timeout", lambda: 240.0)
+    result = await basalt_mod.ensure_basalt("qwen4-35b-a3b")
+    assert result["ok"] is True
+    assert "strata_release" in order
+    assert order.index("strata_release") < order.index("start")
+
+
+async def test_a_strata_stop_once_started_is_not_cancelled_midway(monkeypatch):
+    """Once the destructive Strata stop begins, cancellation waits for it to finish."""
+    from caretaker import strata as strata_mod
+
+    order: list[str] = []
+    _patch_a_start(monkeypatch, order)
+    _strata(monkeypatch, order)
+    stop_started = asyncio.Event()
+    release_stop = asyncio.Event()
+
+    async def slow_stop():
+        stop_started.set()
+        await release_stop.wait()
+        order.append("strata_release")
+        return {"ok": True}
+
+    monkeypatch.setattr(strata_mod, "_stop_locked", slow_stop)
+
+    task = asyncio.create_task(basalt_mod.ensure_basalt("qwen4-35b-a3b"))
+    try:
+        await asyncio.wait_for(stop_started.wait(), timeout=1.0)
+        task.cancel()
+        await asyncio.sleep(0.02)
+        assert task.done() is False, "the stop must finish before cancellation propagates"
+        assert strata_mod._lifecycle_lock.locked() is True
+        assert basalt_mod._lock.locked() is False
+    finally:
+        release_stop.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert order == ["strata_release"]
+    assert strata_mod._lifecycle_lock.locked() is False

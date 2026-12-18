@@ -78,7 +78,7 @@ dying tree.
 | `basalt_not_configured` | binary, config, model file or port setting is unusable | fix the configuration |
 | `basalt_not_ready` | the start, or a model switch's confirmation, exceeded `CARETAKER_BASALT_READY_TIMEOUT` (default 240 s) | read the returned tail or model; a failed start is stopped, not left behind |
 | `basalt_model_load_failed` | the running engine refused or failed `POST /v1/load` for the requested model | read the engine detail in the message; no success is reported |
-| `basalt_lifecycle_busy` | another lifecycle operation currently holds the lock (409 with `Retry-After`) | retry after the in-flight operation; it was not cancelled or waited on |
+| `basalt_lifecycle_busy` | another lifecycle operation currently holds the basalt lock (or the Strata lock during preflight) (409 with `Retry-After`) | retry after the in-flight operation; it was not cancelled or waited on |
 | `basalt_stop_failed` | the group survived `SIGKILL`, or llama did not unload, or the port still answers after the stop | the memory is still held; do not start another engine |
 
 ## Configuration
@@ -127,9 +127,14 @@ by `CARETAKER_BASALT_READY_TIMEOUT`. The same model, or no model, makes no load 
 All ensures are serialised by the basalt lifecycle lock. Admission is fail-fast: a
 concurrent ensure that finds the lock held answers `409 basalt_lifecycle_busy`
 immediately with `Retry-After` and the flat `{"error", "message"}` body instead of
-queueing behind a long switch, leaving the in-flight operation untouched. The warm
-initial model probe, the switch probes and the cold-start model selection are all
-bounded by the one deadline computed when ensure starts.
+queueing behind a long switch, leaving the in-flight operation untouched. That held
+lock check runs before the Strata preflight probes, so a slow `/v1/models` cannot
+delay the refusal. The single deadline computed when ensure starts bounds the Strata
+preflight probes and its lifecycle-lock wait (a lock that stays held until the deadline
+answers the same typed busy), the warm initial model probe, the cold-start readiness
+wait and probes, and the cold-start model selection and confirmation. Once a Strata
+stop has begun it runs to completion under Strata's lock and is not cancelled by the
+deadline or a caller cancellation.
 
 ## Residual bounds, stated rather than hidden
 

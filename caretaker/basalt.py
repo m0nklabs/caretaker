@@ -1055,17 +1055,32 @@ async def _stop_tree(reason: str) -> bool:
 # ── exclusivity ──────────────────────────────────────────────────────
 
 
-async def _refuse_if_strata_warm() -> None:
+async def _refuse_if_strata_warm(deadline: float | None = None) -> None:
     """Refuse to start next to a warm Strata engine.
 
     Strata needs both cards; a basalt start would either fail to allocate or evict
     it. This is a *refusal*, not arbitration: the caller releases Strata explicitly,
     so the decision stays visible in one place instead of being taken by whichever
     engine was asked last.
+
+    The readiness probe is bounded by the ensure's remaining budget when one is
+    passed: a slow sibling probe must not outlive the wake deadline.
     """
     from . import strata as _strata
 
-    snapshot = await _strata.status_strata()
+    if deadline is None:
+        deadline = time.monotonic() + ready_timeout()
+    try:
+        snapshot = await asyncio.wait_for(
+            _strata.status_strata(),
+            timeout=max(0.0, deadline - time.monotonic()),
+        )
+    except TimeoutError as exc:
+        raise BasaltLifecycleError(
+            "could not determine whether a Strata engine is warm within the "
+            "basalt wake budget; refusing to start next to it",
+            code=CODE_NOT_READY,
+        ) from exc
     if not snapshot.get("up"):
         return
     raise BasaltLifecycleError(
@@ -1075,7 +1090,7 @@ async def _refuse_if_strata_warm() -> None:
     )
 
 
-async def _release_strata_before_start() -> None:
+async def _release_strata_before_start(deadline: float) -> None:
     """Release a warm Strata engine before this start — outside the module lock.
 
     Strata needs both cards, so it cannot stay while basalt allocates. But the release
@@ -1096,11 +1111,20 @@ async def _release_strata_before_start() -> None:
     - the launch spec is invalid: a config error must not take the host's other engine
       down for a start that was never going to happen;
     - strata is not reachable or not up: nothing to release.
+
+    Every sibling probe and the wait for Strata's lifecycle lock are bounded by the
+    ensure's remaining deadline. The stop itself is protected once begun: it runs to
+    completion through ``_await_shielded`` and the lock is returned only afterwards,
+    so neither the deadline nor a cancellation can cut a SIGTERM/SIGKILL drain in half.
+    Lock contention that outlives the deadline is the typed busy answer, never an
+    unbounded wait (the local stand-in for the #90 ``admit_release`` reservation).
     """
     from . import strata as _strata
 
     try:
-        if await _serving():
+        if await asyncio.wait_for(
+            _serving(), timeout=max(0.0, deadline - time.monotonic())
+        ):
             return
     except Exception:  # noqa: BLE001 — an unprovable probe must not block a start
         return
@@ -1111,17 +1135,33 @@ async def _release_strata_before_start() -> None:
         # would be the expensive way to report a config mistake.
         return
     try:
-        snapshot = await _strata.status_strata()
-    except _strata.StrataLifecycleError:
+        snapshot = await asyncio.wait_for(
+            _strata.status_strata(),
+            timeout=max(0.0, deadline - time.monotonic()),
+        )
+    except (TimeoutError, _strata.StrataLifecycleError):
         return
     if not snapshot.get("up"):
         return
+    if time.monotonic() >= deadline:
+        return
     try:
-        await _strata.release_strata()
+        await asyncio.wait_for(
+            _strata._lifecycle_lock.acquire(),
+            timeout=max(0.0, deadline - time.monotonic()),
+        )
+    except TimeoutError as exc:
+        raise _lifecycle_busy() from exc
+    try:
+        # The stop has begun; protect its escalation from cancellation. The lock
+        # stays held until the drain finishes, then is handed back.
+        await _await_shielded(_strata._stop_locked())
     except _strata.StrataLifecycleError:
         # A strata that will not release is the in-lock refusal's problem: it answers
         # with the typed conflict instead of this function guessing a second message.
         return
+    finally:
+        _strata._lifecycle_lock.release()
 
 
 async def _unload_llama() -> None:
@@ -1250,6 +1290,13 @@ def _lifecycle_busy() -> BasaltLifecycleError:
     )
 
 
+def _refuse_if_lock_held() -> None:
+    """Fail fast before any probe when another lifecycle operation holds the lock."""
+    if _lock.locked():
+        logger.info("basalt: ensure refused while lifecycle lock is held")
+        raise _lifecycle_busy()
+
+
 async def _abandon_lock_probe(probe: asyncio.Task[bool]) -> None:
     """Cancel a lock-acquire probe, draining it and releasing a lock it took.
 
@@ -1278,9 +1325,7 @@ async def _fail_fast_lock() -> AsyncIterator[None]:
     probe is cancelled, drained (releasing a lock it took) and refused as busy.
     The lock is released on every acquired path.
     """
-    if _lock.locked():
-        logger.info("basalt: ensure refused while lifecycle lock is held")
-        raise _lifecycle_busy()
+    _refuse_if_lock_held()
     probe = asyncio.ensure_future(_lock.acquire())
     try:
         await asyncio.sleep(0)
@@ -1312,10 +1357,21 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
     """
     global _owns_engine, _last_use, _ready, _process, _capture_task
     global _pgid, _anchor_seen, _launch_version, _launch_version_known
+    # A held lock must refuse before the Strata preflight probes anything: during a
+    # switch a slow /v1/models would otherwise delay the advertised immediate 409.
+    # The atomic probe inside `_fail_fast_lock` stays the authoritative acquisition;
+    # Strata eviction still runs outside the Basalt lock to keep the lock order.
+    _refuse_if_lock_held()
     budget = ready_timeout()
     deadline = time.monotonic() + budget
     target = _normalise_model(model)
-    await _release_strata_before_start()
+    await _release_strata_before_start(deadline)
+    if time.monotonic() >= deadline:
+        raise BasaltLifecycleError(
+            f"basalt did not start within {budget:g}s: the wake budget was spent "
+            "before the start could begin",
+            code=CODE_NOT_READY,
+        )
     async with _fail_fast_lock():
         # Reconcile *before* the readiness branch: a dead tree whose group is gone must
         # not lend its ownership, and its latched anchor must not vouch for whatever
@@ -1391,7 +1447,7 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
             )
 
         _validate_launch()
-        await _refuse_if_strata_warm()
+        await _refuse_if_strata_warm(deadline)
         await _unload_llama()
 
         # Which build this start runs is decided now, before the spawn: the readiness
@@ -1431,7 +1487,9 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
             )
 
         try:
-            became_ready = await _wait_until_ready()
+            became_ready = await _wait_until_ready(
+                max(0.0, deadline - time.monotonic())
+            )
         except asyncio.CancelledError:
             # A cancelled ensure must not leave an owned tree behind: no caller is left
             # to release it, and the idle watcher only ages a tree that saw an ensure.
@@ -1505,28 +1563,45 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
             # the leak behind a milder error. `_last_use` is unset on this path, so the
             # idle watcher will not retry either.
             raise BasaltLifecycleError(
-                f"basalt did not become ready within {ready_timeout():g}s and could not "
+                f"basalt did not become ready within {budget:g}s and could not "
                 f"be stopped ({exc}) — its VRAM is still held; last output: {detail}",
                 code=CODE_STOP_FAILED,
             ) from exc
         raise BasaltLifecycleError(
-            f"basalt did not become ready within {ready_timeout():g}s; last output: {detail}",
+            f"basalt did not become ready within {budget:g}s; last output: {detail}",
             code=CODE_NOT_READY,
         )
 
 
-async def _wait_until_ready() -> bool:
-    """Poll until the engine is serving, the tree exits, or the budget runs out."""
-    deadline = time.monotonic() + ready_timeout()
+async def _wait_until_ready(timeout: float | None = None) -> bool:
+    """Poll until the engine is serving, the tree exits, or the budget runs out.
+
+    ``timeout`` is the remaining slice of the ensure's shared deadline; omitting it
+    keeps the historical fresh ``ready_timeout()`` for direct callers. Both the
+    readiness probe and the poll sleep stay inside the deadline so startup cannot
+    run past the budget only to stop the engine once the probe returns.
+    """
+    budget = ready_timeout() if timeout is None else max(0.0, timeout)
+    deadline = time.monotonic() + budget
     while time.monotonic() < deadline:
         proc = _process
         if proc is not None and proc.returncode is not None:
             # It died while starting (bad config, OOM, missing model): no point in
             # waiting out the rest of the budget.
             return False
-        if await _serving():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        try:
+            serving = await asyncio.wait_for(_serving(), timeout=remaining)
+        except TimeoutError:
+            return False
+        if serving and time.monotonic() < deadline:
             return True
-        await asyncio.sleep(0.5)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        await asyncio.sleep(min(0.5, remaining))
     return False
 
 
