@@ -1309,6 +1309,12 @@ async def ensure_basalt(
         # cleanup really is due, or just before the unload itself. A busy llama lock then
         # cannot mask a persistent refusal (a launch config error, an occupied port, an
         # owned unready tree), and a no-op request does not hold the lock at all.
+        # Both readiness shortcuts above can have skipped the preflight, and this body
+        # can become not-serving after the reconciliation: ask again here, still before
+        # anything destructive, so a state change cannot unload llama or spawn for a
+        # start that is impossible right now (caretaker#65 review 10). The port refusal
+        # stays deferred when our own orphan is due, exactly as in the preflight.
+        await _refuse_impossible_start()
         async with contextlib.AsyncExitStack() as exits:
             unload = reserved_unload
             orphan = _orphan_cleanup_due()

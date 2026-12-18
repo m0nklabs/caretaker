@@ -725,7 +725,7 @@ async def test_concurrent_basalt_ensures_share_one_budget(
     )
 
 
-async def test_a_busy_basalt_lock_refuses_before_llama_is_unloaded(
+async def test_ensure_strata_keeps_llama_when_basalt_lock_is_busy(
     tmp_path: Path, patch_paths: None, monkeypatch: pytest.MonkeyPatch, strata_surface: Any
 ) -> None:
     """A busy refusal must cost no engine (caretaker#65 review 3).
@@ -852,6 +852,54 @@ def _patch_manager_admission(monkeypatch: pytest.MonkeyPatch, order=None) -> Non
             return None
 
     monkeypatch.setattr(basalt_mod, "_manager", lambda: _Manager())
+
+
+async def test_a_state_change_after_the_shortcuts_still_refuses_before_the_unload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, basalt_surface: None
+) -> None:
+    """Reconciliation can turn a "serving" shortcut into a cold start (review round 10).
+
+    ``_evicted_for_start`` saw ``_serving()`` true and skipped the persistent
+    refusals; the body's reconciliation then found the tree gone. Without asking again
+    the cold path would unload llama and try to launch onto an occupied port.
+    """
+    proc = FakeServerProcess()
+    mgr = _make_manager(tmp_path, process=proc)
+    monkeypatch.setattr(basalt_mod, "_manager", lambda: mgr)
+    unloaded: list[float | None] = []
+    state = {"serving": True}
+
+    async def _serving() -> bool:
+        return state["serving"]
+
+    def _reconcile() -> None:
+        # What the real one does when the launcher's group is gone: nothing of ours is
+        # left, so the next probe cannot report a serving engine.
+        state["serving"] = False
+
+    async def _occupied() -> bool:
+        return True  # somebody else serves the port from here on
+
+    async def _unload(budget=None, *, unload=None) -> None:
+        unloaded.append(budget)
+        raise RuntimeError("the unload must not run")
+
+    monkeypatch.setattr(basalt_mod, "_serving", _serving)
+    monkeypatch.setattr(basalt_mod, "_reconcile_exited_tree", _reconcile)
+    monkeypatch.setattr(basalt_mod, "_port_answers", _occupied)
+    monkeypatch.setattr(basalt_mod, "_unload_llama", _unload)
+
+    async def _down() -> dict:
+        return {"up": False}
+
+    monkeypatch.setattr(strata, "status_strata", _down)
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as caught:
+        await basalt_mod.ensure_basalt("qwen4-35b-a3b", wait_budget=5.0)
+
+    assert caught.value.code == basalt_mod.CODE_FOREIGN_ENGINE
+    assert unloaded == [], "llama was unloaded for a start that could not happen"
+    assert proc.stop_calls == 0
 
 
 async def test_an_owned_orphan_is_cleaned_before_the_port_is_called_foreign(
