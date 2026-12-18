@@ -1281,6 +1281,11 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
                     target, deadline=time.monotonic() + ready_timeout()
                 )
                 loaded = target
+            # Refresh again on success: a 41 s swap (or even a slow same-model
+            # probe) can outlive the idle budget, and a watcher already waiting
+            # for the lock would otherwise release the freshly ensured model as
+            # soon as this ensure returns.
+            _last_use = time.monotonic()
             _ready = True
             return {"ok": True, **_snapshot(up=True, model=loaded)}
 
@@ -1365,9 +1370,27 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
 
         if became_ready:
             try:
-                loaded = await _current_loaded_model()
+                budget = ready_timeout()
+                deadline = started_at + budget
+                try:
+                    loaded = await asyncio.wait_for(
+                        _current_loaded_model(),
+                        timeout=max(0.0, deadline - time.monotonic()),
+                    )
+                except TimeoutError as exc:
+                    raise BasaltLifecycleError(
+                        f"basalt did not report a loaded model within the "
+                        f"{budget:g}s budget",
+                        code=CODE_NOT_READY,
+                    ) from exc
+                if time.monotonic() >= deadline:
+                    raise BasaltLifecycleError(
+                        f"basalt reported a loaded model only after the "
+                        f"{budget:g}s budget expired",
+                        code=CODE_NOT_READY,
+                    )
                 if target is not None and loaded != target:
-                    await _switch_model(target, deadline=started_at + ready_timeout())
+                    await _switch_model(target, deadline=deadline)
                     loaded = target
             except asyncio.CancelledError:
                 # A cancelled ensure must not leave the newly spawned tree behind,
