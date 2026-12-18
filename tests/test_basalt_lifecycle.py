@@ -3089,6 +3089,11 @@ async def test_a_warm_ready_listing_without_a_model_id_still_returns_ok(monkeypa
         "data": [{"object": "model", "status": {"value": "loaded"}}],
     }
 
+    async def health_without_model():
+        return {"status": "ok", "loaded": False}
+
+    monkeypatch.setattr(basalt_mod, "_health_payload", health_without_model)
+
     result = await basalt_mod.ensure_basalt()
 
     assert result["ok"] is True
@@ -3112,8 +3117,156 @@ async def test_a_cold_ready_listing_without_a_model_id_still_returns_ok(monkeypa
 
     monkeypatch.setattr(basalt_mod.asyncio, "create_subprocess_exec", spawn_no_id)
 
+    async def health_without_model():
+        return {"status": "ok", "loaded": False}
+
+    monkeypatch.setattr(basalt_mod, "_health_payload", health_without_model)
+
     result = await basalt_mod.ensure_basalt()
 
     assert result["ok"] is True
     assert result["ready"] is True
     assert result["model"] is None
+
+
+async def test_a_warm_same_model_ready_listing_without_id_uses_health_without_reload(
+    monkeypatch,
+):
+    """A ready listing without an id resolves through /health; no reload."""
+    state = await _owned_serving_engine(
+        monkeypatch,
+        [("qwen4-35b-a3b", "loaded")],
+    )
+    state["payload"] = {
+        "object": "list",
+        "data": [{"object": "model", "status": {"value": "loaded"}}],
+    }
+
+    async def health():
+        return {"status": "ok", "loaded": True, "model": "qwen4-35b-a3b"}
+
+    async def redundant_load(model, timeout):
+        state["loads"].append((model, timeout))
+        raise AssertionError("the already-loaded model must not be reloaded")
+
+    monkeypatch.setattr(basalt_mod, "_health_payload", health)
+    monkeypatch.setattr(basalt_mod, "_engine_load", redundant_load)
+
+    result = await basalt_mod.ensure_basalt("qwen4-35b-a3b")
+
+    assert result["ok"] is True
+    assert result["ready"] is True
+    assert result["model"] == "qwen4-35b-a3b"
+    assert state["loads"] == []
+
+
+async def test_a_cold_same_model_ready_listing_without_id_uses_health_without_reload(
+    monkeypatch,
+):
+    """Cold start treats the /health-identified default as already requested."""
+    state: dict = {"payload": None}
+    _patch_cold_start(monkeypatch, state)
+    monkeypatch.setattr(basalt_mod, "_signal_group", lambda sig: None)
+    monkeypatch.setattr(basalt_mod, "_group_alive", lambda: False)
+
+    async def spawn_no_id(*args, **kwargs):
+        state["spawned"] = True
+        state["payload"] = {
+            "object": "list",
+            "data": [{"object": "model", "status": {"value": "loaded"}}],
+        }
+        return _FakeProcess(exits=True)
+
+    async def health():
+        return {"status": "ok", "loaded": True, "model": "qwen4-35b-a3b"}
+
+    async def redundant_load(model, timeout):
+        state["loads"] = [(model, timeout)]
+        raise AssertionError("the already-loaded model must not be reloaded")
+
+    monkeypatch.setattr(basalt_mod.asyncio, "create_subprocess_exec", spawn_no_id)
+    monkeypatch.setattr(basalt_mod, "_health_payload", health)
+    monkeypatch.setattr(basalt_mod, "_engine_load", redundant_load)
+
+    result = await basalt_mod.ensure_basalt("qwen4-35b-a3b")
+
+    assert result["ok"] is True
+    assert result["model"] == "qwen4-35b-a3b"
+    assert state.get("loads", []) == []
+
+
+async def test_a_slow_health_probe_on_the_final_model_probe_is_bounded(monkeypatch):
+    """A stalled /health fallback cannot outlive the final probe deadline."""
+    state = await _owned_serving_engine(
+        monkeypatch,
+        [("qwen4-35b-a3b", "loaded")],
+    )
+    state["payload"] = {
+        "object": "list",
+        "data": [{"object": "model", "status": {"value": "loaded"}}],
+    }
+
+    async def slow_health():
+        await asyncio.sleep(1.0)
+        return {"status": "ok", "loaded": True, "model": "qwen4-35b-a3b"}
+
+    async def redundant_load(model, timeout):
+        state["loads"].append((model, timeout))
+        raise AssertionError("must not reload after a bounded health probe")
+
+    monkeypatch.setattr(basalt_mod, "_health_payload", slow_health)
+    monkeypatch.setattr(basalt_mod, "_engine_load", redundant_load)
+    monkeypatch.setattr(basalt_mod, "ready_timeout", lambda: 0.05)
+
+    started = basalt_mod.time.monotonic()
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        await basalt_mod.ensure_basalt("qwen4-35b-a3b")
+    elapsed = basalt_mod.time.monotonic() - started
+
+    assert excinfo.value.code == basalt_mod.CODE_NOT_READY
+    assert elapsed < 0.5
+    assert state["loads"] == []
+    assert basalt_mod._ready is False
+
+
+async def test_a_cold_slow_health_probe_is_bounded_and_drains_the_tree(monkeypatch):
+    """A stalled /health fallback on cold start is bounded and drains the tree."""
+    state: dict = {"payload": None}
+    _patch_cold_start(monkeypatch, state)
+    signals: list[int] = []
+    monkeypatch.setattr(basalt_mod, "_signal_group", lambda sig: signals.append(sig))
+    monkeypatch.setattr(basalt_mod, "_group_alive", lambda: False)
+
+    async def spawn_no_id(*args, **kwargs):
+        state["spawned"] = True
+        state["payload"] = {
+            "object": "list",
+            "data": [{"object": "model", "status": {"value": "loaded"}}],
+        }
+        return _FakeProcess(exits=True)
+
+    async def slow_health():
+        await asyncio.sleep(1.0)
+        return {"status": "ok", "loaded": True, "model": "qwen4-35b-a3b"}
+
+    async def redundant_load(model, timeout):
+        state["loads"] = [(model, timeout)]
+        raise AssertionError("must not reload after a bounded health probe")
+
+    monkeypatch.setattr(basalt_mod.asyncio, "create_subprocess_exec", spawn_no_id)
+    monkeypatch.setattr(basalt_mod, "_health_payload", slow_health)
+    monkeypatch.setattr(basalt_mod, "_engine_load", redundant_load)
+    monkeypatch.setattr(basalt_mod, "ready_timeout", lambda: 0.05)
+
+    started = basalt_mod.time.monotonic()
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        await basalt_mod.ensure_basalt("qwen4-35b-a3b")
+    elapsed = basalt_mod.time.monotonic() - started
+
+    assert excinfo.value.code == basalt_mod.CODE_NOT_READY
+    assert elapsed < 0.5
+    assert state.get("spawned") is True
+    assert signals == [signal.SIGTERM], "the spawned tree was drained"
+    assert basalt_mod._owns_engine is False
+    assert basalt_mod._process is None
+    assert state.get("loads", []) == []

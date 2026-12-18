@@ -487,7 +487,24 @@ async def _probe_loaded_model(deadline: float) -> tuple[str | None, bool]:
             code=CODE_NOT_READY,
         ) from exc
     ready = _status_verdict(payload) is True
-    return _loaded_model_from_payload(payload), ready
+    loaded = _loaded_model_from_payload(payload)
+    if loaded is None and ready:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise BasaltLifecycleError(
+                f"basalt model probe exceeded the {ready_timeout():g}s budget",
+                code=CODE_NOT_READY,
+            )
+        try:
+            loaded = await asyncio.wait_for(
+                _loaded_model(payload), timeout=remaining
+            )
+        except TimeoutError as exc:
+            raise BasaltLifecycleError(
+                f"basalt model probe exceeded the {ready_timeout():g}s budget",
+                code=CODE_NOT_READY,
+            ) from exc
+    return loaded, ready
 
 
 async def _bounded_model_probe(deadline: float) -> tuple[str | None, bool]:
