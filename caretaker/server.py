@@ -22,7 +22,8 @@ only, and the other engine surface serves its own models.
 A concurrent ensure does not queue behind another lifecycle operation without a
 bound. The llama lifecycle lock serialises model switches and unloads, and a
 switch may take minutes; an ensure that would have to wait longer than its budget
-(``CARETAKER_LIFECYCLE_WAIT_SECONDS``, default 150 s, ``0`` = never queue) is
+(``CARETAKER_LIFECYCLE_WAIT_SECONDS``, default 2 s — shorter than a caller's
+control timeout on purpose, ``0`` = never queue) is
 answered ``409 {"error": "lifecycle_busy", "message": ..., "holder": ...,
 "retry_after_seconds": N}`` with a ``Retry-After`` header naming the operation in
 flight — never an unbounded wait, and never a 200 (caretaker#65). The same answer
@@ -72,14 +73,19 @@ CARETAKER_KEY_ENV = "CARETAKER_KEY"
 logger = logging.getLogger(__name__)
 
 #: Admission budget for an ensure that arrives while a lifecycle operation runs.
-#: A policy number rather than a deployment constant: it sits above the daemon's
-#: own readiness window (``health_polls``, 120 s by default) and the worst switch
-#: measured on this host (127 s, 2026-12-09), so a legitimate switch still serves
-#: a concurrent ensure with a 200 — and below the caller's activation deadline
-#: (Guardian's ``caretaker.activation_deadline_seconds``, 180 s since guardian#192),
-#: so an operation that outlives its budget answers the caller with a typed 409
-#: instead of a client-side transport error.
-DEFAULT_LIFECYCLE_WAIT_SECONDS = 150.0
+#: A policy number rather than a deployment constant, and deliberately *shorter*
+#: than the 5 s control timeout every caller already uses for answered calls
+#: (Guardian's ``caretaker.client_timeout_seconds``): the request must be able to
+#: answer the typed 409 before the client gives up, because a wait longer than the
+#: caller's transport timeout is exactly the client-side error this knob removes
+#: (caretaker#65; the 2 s default is the review's own suggestion).
+#:
+#: Deployments that verified a longer client timeout for an ACTIVATION — Guardian
+#: measures ``/ensure`` against ``caretaker.activation_deadline_seconds`` (180 s)
+#: rather than the control timeout — can raise this explicitly through
+#: ``CARETAKER_LIFECYCLE_WAIT_SECONDS`` so a legitimate long switch is waited out
+#: instead of refused. That is a deployment-config decision, not a default.
+DEFAULT_LIFECYCLE_WAIT_SECONDS = 2.0
 
 #: Seconds the typed busy answer asks the caller to wait before retrying: short
 #: enough to catch the end of a long switch, long enough not to hammer it.

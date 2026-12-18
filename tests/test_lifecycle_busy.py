@@ -531,6 +531,25 @@ async def test_basalt_ensure_hands_its_budget_to_the_llama_unload(
 
 
 # ------------------------------------------------------------------- the knob
+def test_the_shipped_budget_answers_before_a_callers_control_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The default must let the typed 409 out before the client gives up (round 11).
+
+    A caller's ordinary control call uses a 5 s timeout, so a default at or above it
+    would make a concurrent ensure wait past the client's own deadline — the
+    transport error this knob exists to remove. Deployments with a verified longer
+    activation budget raise the knob explicitly instead.
+    """
+    monkeypatch.delenv("CARETAKER_LIFECYCLE_WAIT_SECONDS", raising=False)
+
+    budget = server.lifecycle_wait_seconds()
+
+    assert budget == 2.0
+    assert budget < 5.0, "the shipped budget must fit inside a 5 s control timeout"
+
+
+# ------------------------------------------------------------------- the knob
 def test_lifecycle_wait_budget_is_read_at_call_time(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -538,8 +557,8 @@ def test_lifecycle_wait_budget_is_read_at_call_time(
     monkeypatch.delenv("CARETAKER_LIFECYCLE_WAIT_SECONDS", raising=False)
     assert server.lifecycle_wait_seconds() == server.DEFAULT_LIFECYCLE_WAIT_SECONDS
 
-    monkeypatch.setenv("CARETAKER_LIFECYCLE_WAIT_SECONDS", "2.5")
-    assert server.lifecycle_wait_seconds() == 2.5
+    monkeypatch.setenv("CARETAKER_LIFECYCLE_WAIT_SECONDS", "150")
+    assert server.lifecycle_wait_seconds() == 150.0
 
     monkeypatch.setenv("CARETAKER_LIFECYCLE_WAIT_SECONDS", "0")
     assert server.lifecycle_wait_seconds() == 0
