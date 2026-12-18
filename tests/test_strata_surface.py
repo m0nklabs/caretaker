@@ -198,11 +198,8 @@ class _FakeManager:
         self.events = events if events is not None else []
         self.models = _CATALOG if models is None else models
         self.unloads = 0
-        #: Every llama-unload admission budget the surface passed (caretaker#65).
-        self.wait_budgets: list[float | None] = []
 
     async def unload(self, *, wait_budget: float | None = None) -> None:
-        self.wait_budgets.append(wait_budget)
         self.events.append("unload")
         self.unloads += 1
         if self.error is not None:

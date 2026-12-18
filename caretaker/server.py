@@ -155,12 +155,8 @@ def lifecycle_wait_seconds() -> float:
     try:
         value = float(raw)
     except ValueError:
-        logger.warning(
-            "invalid CARETAKER_LIFECYCLE_WAIT_SECONDS=%r; using default %s",
-            raw,
-            DEFAULT_LIFECYCLE_WAIT_SECONDS,
-        )
-        return DEFAULT_LIFECYCLE_WAIT_SECONDS
+        # One validity check below covers a parse failure too: nan fails it.
+        value = math.nan
     if not math.isfinite(value) or value < 0:
         logger.warning(
             "invalid CARETAKER_LIFECYCLE_WAIT_SECONDS=%r; using default %s",

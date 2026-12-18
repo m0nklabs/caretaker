@@ -38,7 +38,7 @@ import asyncio
 import contextlib
 import logging
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -127,7 +127,7 @@ def _manager(tmp_path: Path, models: dict[str, Any] | None = None) -> tuple[Care
 
 # -------------------------------------------------------------------- fixtures
 @pytest.fixture(autouse=True)
-def control_key(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[None]:
+def control_key(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """The routes' auth gate, and no injected manager left behind for other tests."""
     monkeypatch.setenv("CARETAKER_KEY", "test-secret")
     yield
@@ -178,7 +178,7 @@ def strata_surface(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:
 
 
 @pytest.fixture
-def basalt_surface(monkeypatch: pytest.MonkeyPatch) -> Any:
+def basalt_surface(monkeypatch: pytest.MonkeyPatch) -> None:
     """A basalt surface that would start here, minus the engine itself.
 
     The installation and the port probes are answered for the test: the subject
