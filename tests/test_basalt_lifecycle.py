@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import signal
 from pathlib import Path
 
@@ -2953,3 +2954,53 @@ async def test_an_exhausted_budget_is_refused_before_spawning_basalt(
     assert basalt_mod._lock.locked() is False
     assert stops == []
     assert signals == []
+
+
+async def test_cancellation_wins_when_the_shielded_strata_stop_fails(
+    monkeypatch, caplog
+):
+    """A failed shielded stop must not let a cancelled ensure continue to start."""
+    from caretaker import strata as strata_mod
+
+    caplog.set_level(logging.ERROR, logger="caretaker.basalt")
+    order: list[str] = []
+    _patch_a_start(monkeypatch, order)
+    _strata(monkeypatch, order)
+    stop_started = asyncio.Event()
+    release_stop = asyncio.Event()
+
+    async def failing_stop():
+        stop_started.set()
+        await release_stop.wait()
+        raise strata_mod.StrataLifecycleError(
+            "strata did not stop: its group survived",
+            code=strata_mod.CODE_STOP_FAILED,
+        )
+
+    async def fail_unload(*args, **kwargs):
+        order.append("llama_unload")
+
+    monkeypatch.setattr(strata_mod, "_stop_locked", failing_stop)
+    monkeypatch.setattr(basalt_mod, "_unload_llama", fail_unload)
+
+    task = asyncio.create_task(basalt_mod.ensure_basalt("qwen4-35b-a3b"))
+    try:
+        await asyncio.wait_for(stop_started.wait(), timeout=1.0)
+        task.cancel()
+        await asyncio.sleep(0.02)
+        assert task.done() is False, "the stop must finish before cancellation propagates"
+        assert strata_mod._lifecycle_lock.locked() is True
+        assert basalt_mod._lock.locked() is False
+    finally:
+        release_stop.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert "shielded cleanup failed" in caplog.text
+    assert "strata did not stop" in caplog.text
+    assert order == [], "the cancelled ensure must not unload llama or start basalt"
+    assert basalt_mod._process is None
+    assert basalt_mod._owns_engine is False
+    assert basalt_mod._lock.locked() is False
+    assert strata_mod._lifecycle_lock.locked() is False

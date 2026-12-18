@@ -980,6 +980,11 @@ async def _await_shielded(coro: Any) -> Any:
     Cancellations are absorbed in a loop rather than once: a caller that is cancelled
     again while the cleanup is finishing would otherwise cut the *recovery* await short,
     which is the same leak one step later.
+
+    A cleanup that fails while the caller is cancelled is retrieved and logged, but the
+    pending cancellation still wins: the caller gets ``CancelledError`` and cannot
+    mistake a failed cleanup for permission to continue its own work. A caller that was
+    not cancelled gets the cleanup's result or exception unchanged.
     """
     task = asyncio.create_task(coro)
     current = asyncio.current_task()
@@ -991,7 +996,26 @@ async def _await_shielded(coro: Any) -> Any:
             interrupted = True
             if current is not None:
                 current.uncancel()
+        except BaseException:
+            # The shielded cleanup itself failed. If this caller was cancelled too,
+            # retrieve and log the failure below and let the cancellation win; an
+            # un-cancelled caller gets the original error from task.result().
+            if not interrupted:
+                raise
+            break
     if interrupted:
+        if task.cancelled():
+            logger.error(
+                "basalt: shielded cleanup was cancelled while the request was cancelled"
+            )
+        else:
+            exc = task.exception()
+            if exc is not None:
+                logger.error(
+                    "basalt: shielded cleanup failed while the request was cancelled: %s",
+                    exc,
+                    exc_info=(type(exc), exc, exc.__traceback__),
+                )
         raise asyncio.CancelledError()
     return task.result()
 
