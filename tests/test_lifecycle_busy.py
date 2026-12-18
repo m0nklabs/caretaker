@@ -854,6 +854,76 @@ def _patch_manager_admission(monkeypatch: pytest.MonkeyPatch, order=None) -> Non
     monkeypatch.setattr(basalt_mod, "_manager", lambda: _Manager())
 
 
+async def test_an_owned_orphan_is_cleaned_before_the_port_is_called_foreign(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, basalt_surface: None
+) -> None:
+    """Our own exited launcher's descendants answer the port; that is not "foreign".
+
+    Calling it foreign in the preflight keeps the orphan resident and every later
+    ensure repeats the same refusal — so the cleanup runs first, behind its llama
+    admission, and the port is asked again afterwards (caretaker#65 review 9).
+    """
+    proc = FakeServerProcess()
+    mgr = _make_manager(tmp_path, process=proc)
+    monkeypatch.setattr(basalt_mod, "_manager", lambda: mgr)
+    cleaned: list[str] = []
+
+    async def _cleanup(reason: str) -> bool:
+        cleaned.append(reason)
+        monkeypatch.setattr(basalt_mod, "_owns_engine", False)
+        return True
+
+    async def _answers() -> bool:
+        return True  # the surviving descendant still answers
+
+    monkeypatch.setattr(basalt_mod, "_stop_tree", _cleanup)
+    monkeypatch.setattr(basalt_mod, "_group_alive", lambda: True)
+    monkeypatch.setattr(basalt_mod, "_port_answers", _answers)
+
+    class _DeadLauncher:
+        returncode = 1
+        pid = 4242
+
+    monkeypatch.setattr(basalt_mod, "_process", _DeadLauncher())
+    monkeypatch.setattr(basalt_mod, "_pgid", 4242)
+    monkeypatch.setattr(basalt_mod, "_owns_engine", True)
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as caught:
+        await basalt_mod.ensure_basalt("qwen4-35b-a3b", wait_budget=5.0)
+
+    assert cleaned == ["launcher exited while its engine survived"], cleaned
+    # Only after the cleanup does the still-answering port become foreign.
+    assert caught.value.code == basalt_mod.CODE_FOREIGN_ENGINE
+
+
+async def test_a_foreign_engine_without_an_owned_orphan_refuses_early(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, basalt_surface: None
+) -> None:
+    """The retained half of the rule: nothing of ours to clean up, so refuse at once."""
+    proc = FakeServerProcess()
+    mgr = _make_manager(tmp_path, process=proc)
+    monkeypatch.setattr(basalt_mod, "_manager", lambda: mgr)
+    cleaned: list[str] = []
+
+    async def _cleanup(reason: str) -> bool:
+        cleaned.append(reason)
+        return True
+
+    async def _answers() -> bool:
+        return True
+
+    monkeypatch.setattr(basalt_mod, "_stop_tree", _cleanup)
+    monkeypatch.setattr(basalt_mod, "_port_answers", _answers)
+    monkeypatch.setattr(basalt_mod, "_owns_engine", False)
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as caught:
+        await basalt_mod.ensure_basalt("qwen4-35b-a3b", wait_budget=5.0)
+
+    assert caught.value.code == basalt_mod.CODE_FOREIGN_ENGINE
+    assert cleaned == []
+    assert proc.stop_calls == 0
+
+
 async def test_an_impossible_start_refuses_before_strata_is_stopped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, basalt_surface: None
 ) -> None:

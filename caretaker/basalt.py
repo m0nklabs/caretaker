@@ -1121,6 +1121,15 @@ async def _llama_unload_held(
         yield unload
 
 
+def _orphan_cleanup_due() -> bool:
+    """True when this caretaker owns a launcher that exited but may still hold VRAM.
+
+    The group check is deliberately not part of this: a surviving descendant can keep
+    answering the port, and that is still ours to clean up — not a foreign engine.
+    """
+    return _owns_engine and _process is not None and _process.returncode is not None
+
+
 async def _refuse_impossible_start() -> None:
     """Refuse a start that cannot work, touching no other engine.
 
@@ -1147,9 +1156,12 @@ async def _refuse_impossible_start() -> None:
             "with one that is still allocating",
             code=CODE_START_CONFLICT,
         )
-    if await _port_answers():
+    if not _orphan_cleanup_due() and await _port_answers():
         # Something answers but we did not start it: never adopt it (its model is
-        # unprovable) and never kill it (it is not ours).
+        # unprovable) and never kill it (it is not ours). Deferred when our own launcher
+        # exited: its surviving descendants answer the port too, and calling that foreign
+        # would keep the orphan resident forever — the cleanup runs first, behind its
+        # admission, and asks again afterwards (caretaker#65 review 9).
         raise BasaltLifecycleError(
             "a basalt engine is already serving on "
             f"{base_url()} but this caretaker did not start it; refusing to adopt "
@@ -1299,7 +1311,8 @@ async def ensure_basalt(
         # owned unready tree), and a no-op request does not hold the lock at all.
         async with contextlib.AsyncExitStack() as exits:
             unload = reserved_unload
-            if _owns_engine and _process is not None and _process.returncode is not None:
+            orphan = _orphan_cleanup_due()
+            if orphan:
                 unload = await exits.enter_async_context(
                     _llama_unload_held(budget, reserved_unload)
                 )
@@ -1320,6 +1333,12 @@ async def ensure_basalt(
                     "with one that is still allocating",
                     code=CODE_START_CONFLICT,
                 )
+
+            if orphan:
+                # The preflight could not call the port foreign while our own orphan was
+                # still resident; with the cleanup done, the persistent refusals get their
+                # normal order and answer it now.
+                await _refuse_impossible_start()
 
             await _refuse_if_strata_warm()
             if unload is None:
