@@ -37,8 +37,10 @@ accepts the bare port hands the gateway a dead endpoint.
 
 Readiness requires **both**:
 
-1. `GET /v1/models` answers `200` and its status is a **positively known** serving
-   value (`ready`, `loaded`, `serving`, `idle`); and
+1. `GET /v1/models` answers `200` and at least one listed entry has a **positively
+   known** serving value (`ready`, `loaded`, `serving`, `idle`). The router lists
+   every configured model and after a swap the loaded model is whichever entry it
+   now serves, not necessarily the first; and
 2. the `[server] kv` line was printed for this start.
 
 It is an allowlist, not a denylist, and that distinction is load-bearing: with a
@@ -74,7 +76,9 @@ dying tree.
 | `basalt_foreign_engine` | the port answers but this caretaker has no handle on that tree | leave it alone; its model cannot be proven and it is not ours to kill |
 | `basalt_start_conflict` | a warm Strata engine (needs both cards), or an owned tree that is not ready yet | release the other engine first, or wait |
 | `basalt_not_configured` | binary, config, model file or port setting is unusable | fix the configuration |
-| `basalt_not_ready` | the start exceeded `CARETAKER_BASALT_READY_TIMEOUT` (default 240 s) | read the returned tail; the tree is stopped, not left behind |
+| `basalt_not_ready` | the start, or a model switch's confirmation, exceeded `CARETAKER_BASALT_READY_TIMEOUT` (default 240 s) | read the returned tail or model; a failed start is stopped, not left behind |
+| `basalt_model_load_failed` | the running engine refused or failed `POST /v1/load` for the requested model | read the engine detail in the message; no success is reported |
+| `basalt_lifecycle_busy` | another lifecycle operation currently holds the basalt lock (or the Strata lock during preflight) (409 with `Retry-After`) | retry after the in-flight operation; it was not cancelled or waited on |
 | `basalt_stop_failed` | the group survived `SIGKILL`, or llama did not unload, or the port still answers after the stop | the memory is still held; do not start another engine |
 
 ## Configuration
@@ -94,7 +98,7 @@ everything else beside it — `<root>/bin/basalt`, `<root>/basalt_config.json`,
 | `CARETAKER_BASALT_PYTHONPATH` | `<cwd>/.venv/lib/python3.14/site-packages` | required: the binary embeds CPython |
 | `CARETAKER_BASALT_BASE_URL` | derived from `server.host`/`server.port` | override for a test listener |
 | `CARETAKER_BASALT_IDLE_SECONDS` | `900` | release after this long without an ensure; `0` disables |
-| `CARETAKER_BASALT_READY_TIMEOUT` | `240` | start budget |
+| `CARETAKER_BASALT_READY_TIMEOUT` | `240` | start and model-switch budget |
 | `CARETAKER_BASALT_STOP_TIMEOUT` | `30` | budget for the tree to end on its own |
 | `CARETAKER_BASALT_KILL_TIMEOUT` | `10` | budget after `SIGKILL` |
 | `CARETAKER_BASALT_PROBE_TIMEOUT` | `5` | per readiness probe |
@@ -103,12 +107,42 @@ everything else beside it — `<root>/bin/basalt`, `<root>/basalt_config.json`,
 
 | route | purpose |
 |---|---|
-| `GET /basalt/status` | readiness, ownership, pid, idle timer, last output lines |
-| `POST /basalt/ensure` | start if not serving; idempotent; optional `{"model": …}` recorded for status only |
+| `GET /basalt/status` | readiness, ownership, pid, the model actually loaded, idle timer, last output lines |
+| `POST /basalt/ensure` | start if not serving, or switch a serving engine to `{"model": …}`; idempotent for the same model or no model |
 | `POST /basalt/release` | stop the owned tree, verify the port is closed |
 
 All three require the caretaker key. Lifecycle refusals are `503` with a flat
-`{"error": <code>, "message": …}` body, matching `/strata/*`.
+`{"error": <code>, "message": …}` body, matching `/strata/*`; the admission-busy
+answer is `409 basalt_lifecycle_busy` with `Retry-After` and the same flat body.
+
+`POST /basalt/ensure` accepts an optional `{"model": "<alias>"}`. A `<alias>@basalt`
+suffix is normalised before comparing with the engine's aliases or calling its
+`POST /v1/load`. When the engine serves a different model the switch is made through
+that engine endpoint — the router unloads (or parks) the old model before loading the
+requested one — and ensure waits for the requested alias to be the loaded one, bounded
+by `CARETAKER_BASALT_READY_TIMEOUT`. The same model, or no model, makes no load call.
+`GET /basalt/status` reports under `model` the alias the live `/v1/models` payload (or
+`/health`) reports loaded, not the last requested name.
+
+All ensures are serialised by the basalt lifecycle lock. Admission is fail-fast: a
+concurrent ensure that finds the lock held answers `409 basalt_lifecycle_busy`
+immediately with `Retry-After` and the flat `{"error", "message"}` body instead of
+queueing behind a long switch, leaving the in-flight operation untouched. That held
+lock check runs before the Strata preflight probes, so a slow `/v1/models` cannot
+delay the refusal. The single deadline computed when ensure starts bounds the Strata
+preflight probes and its lifecycle-lock wait (a lock that stays held until the deadline
+answers the same typed busy), the warm initial model probe, the cold-start readiness
+wait and probes (including the in-lock readiness and port probes), and the cold-start
+model selection and confirmation. Preparation that spends the whole budget is refused
+with `basalt_not_ready` before a tree is spawned. Once a Strata stop has begun it runs
+to completion under Strata's lock and is not cancelled by the deadline or a caller
+cancellation; if that stop fails while the request is cancelled, the failure is logged
+and the cancellation still wins, so the request never continues toward llama unload or
+a basalt start. Both the warm and cold-start paths validate readiness from the final
+model probe's own `/v1/models` payload: a ready listing that omits the model id resolves
+it through `/health` under the same deadline (and still answers `ok` with `model: null`
+when `/health` names no model), while an unloaded or unreachable final payload answers
+`basalt_not_ready` (and a cold start drains the tree it spawned).
 
 ## Residual bounds, stated rather than hidden
 
@@ -125,6 +159,8 @@ All three require the caretaker key. Lifecycle refusals are `503` with a flat
 - A crashed launcher whose group is gone is dropped on the next ensure instead of
   blocking it; a crashed launcher whose group survives is stopped first, never
   forgotten.
-- Basalt serves what its own config declares; the `model` field on `/basalt/ensure` is
-  recorded for the status surface and cannot select a different model. A second
-  controller for one process is exactly what this design avoids.
+- Basalt serves the models its own config declares; `/basalt/ensure` selects one of
+  them through the engine's own `POST /v1/load`, which swaps the router in place. The
+  old model is unloaded (or parked) by the engine before the requested one is served,
+  and caretaker only waits for the loaded alias to match within the wake budget. It
+  never runs a second controller or engine process for the same tree.

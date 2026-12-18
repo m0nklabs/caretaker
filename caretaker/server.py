@@ -57,6 +57,9 @@ from .tts import tts_status as _tts_status
 from .vram import VramLimitExceededError
 
 CARETAKER_KEY_ENV = "CARETAKER_KEY"
+#: Seconds the typed busy answer asks the caller to wait before retrying: short
+#: enough to catch the end of a long basalt switch, long enough not to hammer it.
+BASALT_BUSY_RETRY_AFTER_SECONDS = 5
 
 logger = logging.getLogger(__name__)
 
@@ -466,7 +469,7 @@ async def strata_release_route() -> JSONResponse:
 
 @app.get("/basalt/status", dependencies=[Depends(require_caretaker_key)])
 async def basalt_status_route() -> dict:
-    """Readiness of the basalt engine plus its idle timer.
+    """Readiness of the basalt engine, its idle timer and the actually loaded model.
 
     Never a refusal: this is the route an operator uses to find out why the engine
     does not release, so a broken knob is reported as text instead of a 503.
@@ -476,11 +479,17 @@ async def basalt_status_route() -> dict:
 
 @app.post("/basalt/ensure", dependencies=[Depends(require_caretaker_key)])
 async def basalt_ensure_route(request: Request) -> JSONResponse:
-    """Start the basalt engine on demand; llama-server is unloaded first (exclusive).
+    """Start the basalt engine on demand, or switch it to the requested model.
 
-    The body is optional: ``{"model": "<name>"}`` is recorded for the status surface
-    only. The engine serves what its own config declares, so the name cannot select
-    something else here — that would be a second controller for one process.
+    The body is optional: ``{"model": "<name>"}`` names the alias to serve. When the
+    engine is already serving a different model, ensure asks the engine's own
+    ``POST /v1/load`` to switch (the router unloads the old model first) and waits
+    for the requested model to be the loaded one within the readiness budget; an
+    ``@basalt`` suffix is normalised. The same model, or no model, is idempotent.
+    A cold start still unloads llama-server first (exclusive). If another lifecycle
+    operation holds the lock when this request arrives, the answer is
+    ``409 basalt_lifecycle_busy`` with ``Retry-After`` (never ``503`` or
+    ``basalt_start_conflict``, which would blame or kill the in-flight switch).
     """
     raw = await request.body()
     model: str | None = None
@@ -498,6 +507,12 @@ async def basalt_ensure_route(request: Request) -> JSONResponse:
     try:
         return JSONResponse(content=await _basalt.ensure_basalt(model))
     except _basalt.BasaltLifecycleError as exc:
+        if exc.code == _basalt.CODE_LIFECYCLE_BUSY:
+            return JSONResponse(
+                status_code=status.HTTP_409_CONFLICT,
+                headers={"Retry-After": str(BASALT_BUSY_RETRY_AFTER_SECONDS)},
+                content={"error": exc.code, "message": str(exc)},
+            )
         # Flat machine-readable body — the repo contract, no "detail" wrapper. A start
         # that was refused, timed out or could not unload llama-server is not a 200
         # with ok=false: the engine is not serving.

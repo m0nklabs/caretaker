@@ -44,11 +44,13 @@ import re
 import signal
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
 
 import httpx
+
+from .manager_llamacpp import parse_model_id
 
 logger = logging.getLogger("caretaker.basalt")
 
@@ -59,6 +61,8 @@ CODE_START_CONFLICT = "basalt_start_conflict"
 CODE_STOP_FAILED = "basalt_stop_failed"
 CODE_FOREIGN_ENGINE = "basalt_foreign_engine"
 CODE_NOT_READY = "basalt_not_ready"
+CODE_MODEL_LOAD_FAILED = "basalt_model_load_failed"
+CODE_LIFECYCLE_BUSY = "basalt_lifecycle_busy"
 
 #: Supervisor output anchors. ``ready`` means "the HTTP server is up", which is
 #: *not* readiness; ``kv`` is printed after the weights are resident and the KV
@@ -71,8 +75,11 @@ SERVING_ANCHOR = "[server] kv"
 #: engine's private wording, or a missing field for success.
 _READY_STATUSES = frozenset({"ready", "loaded", "serving", "idle"})
 
-#: Statuses that mean "not yet" — useful only for the message, never for a verdict.
-_NOT_READY_STATUSES = frozenset({"loading", "starting", "initializing", "placing"})
+#: Statuses that mean "not serving" — useful only for the message, never for a
+#: verdict. ``unloaded`` is a router's resting state, not a load in progress.
+_NOT_READY_STATUSES = frozenset(
+    {"loading", "starting", "initializing", "placing", "unloaded"}
+)
 
 TAIL_LINES = 200
 
@@ -312,7 +319,6 @@ _pgid: int | None = None
 _anchor_seen = False
 _owns_engine = False
 _ready = False
-_served_model: str | None = None
 _last_use: float | None = None
 _watcher_task: asyncio.Task[None] | None = None
 _capture_task: asyncio.Task[None] | None = None
@@ -350,30 +356,54 @@ def _tail_has(anchor: str) -> bool:
 # ── probing ──────────────────────────────────────────────────────────
 
 
-def _status_verdict(payload: Any) -> bool | None:
-    """Read the engine's own "am I ready" answer.
+def _status_value(entry: Any) -> str | None:
+    """The normalised status word of one ``/v1/models`` entry, when it has one."""
+    if not isinstance(entry, dict):
+        return None
+    status = entry.get("status")
+    value = status.get("value") if isinstance(status, dict) else status
+    if not isinstance(value, str):
+        return None
+    return value.strip().lower()
 
-    ``True`` only for a status that positively says serving, ``False`` for one that
-    says it is still working, and ``None`` when it says something we do not recognise
-    or nothing at all. ``None`` is deliberately *not* success: an allowlist cannot be
-    talked into "ready" by a status this code has never seen, which is how a failed
-    load used to read as a healthy one.
+
+def _status_verdict(payload: Any) -> bool | None:
+    """Read the engine's own "am I ready" answer from every listed model.
+
+    Basalt's router lists every configured model and the loaded one is not
+    necessarily the first: after a swap it is whichever alias the router now
+    serves. Any entry that positively says serving makes the payload ready; a
+    payload with no ready entry but one that says it is loading or unloaded is
+    ``False``; anything else is ``None``. ``None`` is deliberately *not* success:
+    an allowlist cannot be talked into "ready" by a status this code has never
+    seen, which is how a failed load used to read as a healthy one.
     """
     entries = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(entries, list) or not entries:
         return None
-    first = entries[0]
-    if not isinstance(first, dict):
+    saw_not_ready = False
+    for entry in entries:
+        normalised = _status_value(entry)
+        if normalised is None:
+            continue
+        if normalised in _READY_STATUSES:
+            return True
+        if normalised in _NOT_READY_STATUSES:
+            saw_not_ready = True
+    return False if saw_not_ready else None
+
+
+def _loaded_model_from_payload(payload: Any) -> str | None:
+    """The id of the entry the engine reports as loaded, or ``None``."""
+    entries = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(entries, list):
         return None
-    status = first.get("status")
-    value = status.get("value") if isinstance(status, dict) else status
-    if not isinstance(value, str):
-        return None
-    normalised = value.strip().lower()
-    if normalised in _READY_STATUSES:
-        return True
-    if normalised in _NOT_READY_STATUSES:
-        return False
+    for entry in entries:
+        if _status_value(entry) not in _READY_STATUSES or not isinstance(entry, dict):
+            continue
+        ident = entry.get("id")
+        if isinstance(ident, str) and ident.strip():
+            return ident.strip()
     return None
 
 
@@ -390,6 +420,235 @@ async def _models_payload() -> Any | None:
         return response.json()
     except Exception:  # noqa: BLE001 — a non-JSON body is not a readiness claim
         return None
+
+
+async def _health_payload() -> Any | None:
+    """``GET /health``, or ``None`` when the endpoint does not answer."""
+    try:
+        async with httpx.AsyncClient(timeout=probe_timeout()) as client:
+            response = await client.get(f"{base_url()}/health")
+    except Exception:  # noqa: BLE001 — every transport failure means "no answer"
+        return None
+    if response.status_code != 200:
+        return None
+    try:
+        return response.json()
+    except Exception:  # noqa: BLE001 — a non-JSON body is not a loaded claim
+        return None
+
+
+def _health_loaded_model(payload: Any) -> str | None:
+    """The model a ``/health`` answer reports loaded, when it claims loaded."""
+    if not isinstance(payload, dict) or payload.get("loaded") is not True:
+        return None
+    model = payload.get("model")
+    if isinstance(model, str) and model.strip():
+        return model.strip()
+    return None
+
+
+async def _loaded_model(payload: Any) -> str | None:
+    """Which model is loaded, from a ``/v1/models`` payload or ``/health``."""
+    model = _loaded_model_from_payload(payload)
+    if model is not None:
+        return model
+    if payload is not None and _status_verdict(payload) is True:
+        # The listing says something serves but did not name it; /health reports
+        # the loaded alias directly.
+        return _health_loaded_model(await _health_payload())
+    return None
+
+
+async def _current_loaded_model() -> str | None:
+    """Probe the engine and report which model it is actually serving."""
+    return await _loaded_model(await _models_payload())
+
+
+async def _probe_loaded_model(deadline: float) -> tuple[str | None, bool]:
+    """Probe once and return ``(loaded model, ready verdict)`` from the same payload.
+
+    Readiness is judged from the final ``/v1/models`` answer itself, not carried
+    over from an earlier probe. A ready listing that names no single loaded model
+    is ``(None, True)`` — the alias may legitimately be unknown — while an
+    unloaded, unrecognised or unreachable payload is ``(None, False)``. The
+    request is bounded by ``deadline``.
+    """
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise BasaltLifecycleError(
+            f"basalt model probe exceeded the {ready_timeout():g}s budget",
+            code=CODE_NOT_READY,
+        )
+    try:
+        payload = await asyncio.wait_for(_models_payload(), timeout=remaining)
+    except TimeoutError as exc:
+        raise BasaltLifecycleError(
+            f"basalt model probe exceeded the {ready_timeout():g}s budget",
+            code=CODE_NOT_READY,
+        ) from exc
+    ready = _status_verdict(payload) is True
+    loaded = _loaded_model_from_payload(payload)
+    if loaded is None and ready:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise BasaltLifecycleError(
+                f"basalt model probe exceeded the {ready_timeout():g}s budget",
+                code=CODE_NOT_READY,
+            )
+        try:
+            loaded = await asyncio.wait_for(
+                _loaded_model(payload), timeout=remaining
+            )
+        except TimeoutError as exc:
+            raise BasaltLifecycleError(
+                f"basalt model probe exceeded the {ready_timeout():g}s budget",
+                code=CODE_NOT_READY,
+            ) from exc
+    return loaded, ready
+
+
+async def _bounded_model_probe(deadline: float) -> tuple[str | None, bool]:
+    """Run :func:`_probe_loaded_model` under the same deadline even when replaced."""
+    try:
+        return await asyncio.wait_for(
+            _probe_loaded_model(deadline),
+            timeout=max(0.0, deadline - time.monotonic()),
+        )
+    except TimeoutError as exc:
+        raise BasaltLifecycleError(
+            f"basalt model probe exceeded the {ready_timeout():g}s budget",
+            code=CODE_NOT_READY,
+        ) from exc
+
+
+def _normalise_model(model: str | None) -> str | None:
+    """Strip whitespace and a ``@basalt`` engine suffix from a requested id.
+
+    Guardian sends ``<id>@basalt`` when the caller pinned the engine; the engine's
+    own aliases are bare (``qwen4-35b-a3b-abliterated``), so the suffix must not
+    reach the comparison or ``/v1/load``. A suffix naming another engine is kept
+    intact rather than silently reinterpreted for this surface.
+    """
+    if model is None:
+        return None
+    stripped = model.strip()
+    if not stripped:
+        return None
+    name, engine = parse_model_id(stripped)
+    if engine == "basalt" and name.strip():
+        return name.strip()
+    return stripped
+
+
+def _engine_load_detail(body: Any) -> str:
+    """The most useful word from an engine refusal body."""
+    if isinstance(body, dict):
+        error = body.get("error")
+        if isinstance(error, dict):
+            message = error.get("message")
+            if isinstance(message, str) and message.strip():
+                return message.strip()
+        if isinstance(error, str) and error.strip():
+            return error.strip()
+        status = body.get("status")
+        if isinstance(status, str) and status.strip():
+            return status.strip()
+    return "no detail"
+
+
+async def _engine_load(model: str, timeout: float) -> None:
+    """Ask the running engine to load ``model`` through its own ``/v1/load``.
+
+    ``/v1/load`` swaps the router ahead of a request and blocks until the model is
+    loaded (measured ~41 s on this host); the call is bounded by the remaining wake
+    budget, and any refusal or non-loaded answer is a typed failure rather than a
+    silent success.
+    """
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            response = await asyncio.wait_for(
+                client.post(f"{base_url()}/v1/load", json={"model": model}),
+                timeout=timeout,
+            )
+    except (TimeoutError, httpx.TimeoutException) as exc:
+        raise BasaltLifecycleError(
+            f"basalt did not load model {model!r} within the wake budget",
+            code=CODE_NOT_READY,
+        ) from exc
+    except Exception as exc:  # a transport failure is a load failure
+        raise BasaltLifecycleError(
+            f"basalt could not load model {model!r}: engine did not answer ({exc})",
+            code=CODE_MODEL_LOAD_FAILED,
+        ) from exc
+    try:
+        body = response.json()
+    except Exception:  # noqa: BLE001 — a non-JSON body is not a positive answer
+        body = None
+    if response.status_code != 200:
+        raise BasaltLifecycleError(
+            f"basalt could not load model {model!r}: engine answered HTTP "
+            f"{response.status_code} ({_engine_load_detail(body)})",
+            code=CODE_MODEL_LOAD_FAILED,
+        )
+    status = body.get("status") if isinstance(body, dict) else None
+    if not isinstance(status, str) or status.strip().lower() != "loaded":
+        raise BasaltLifecycleError(
+            f"basalt could not load model {model!r}: engine did not confirm the load "
+            f"({_engine_load_detail(body)})",
+            code=CODE_MODEL_LOAD_FAILED,
+        )
+
+
+async def _switch_model(model: str, *, deadline: float) -> None:
+    """Load ``model`` in the running engine before ``deadline``.
+
+    The engine's own ``/v1/load`` swaps the router: the old model is unloaded
+    before the requested one is served. A 200 answer is still confirmed against
+    the engine's own status so ensure never returns before the requested model is
+    the loaded one, and the whole wait is bounded by the caller's deadline.
+    """
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise BasaltLifecycleError(
+            f"basalt did not load model {model!r} within the "
+            f"{ready_timeout():g}s budget",
+            code=CODE_NOT_READY,
+        )
+    await _engine_load(model, remaining)
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise BasaltLifecycleError(
+                f"basalt did not report model {model!r} loaded within the "
+                f"{ready_timeout():g}s budget",
+                code=CODE_NOT_READY,
+            )
+        try:
+            loaded = await asyncio.wait_for(
+                _current_loaded_model(), timeout=remaining
+            )
+        except TimeoutError as exc:
+            raise BasaltLifecycleError(
+                f"basalt did not confirm model {model!r} within the "
+                f"{ready_timeout():g}s budget",
+                code=CODE_NOT_READY,
+            ) from exc
+        if loaded == model:
+            if time.monotonic() < deadline:
+                return
+            raise BasaltLifecycleError(
+                f"basalt confirmed model {model!r} only after the "
+                f"{ready_timeout():g}s budget expired",
+                code=CODE_NOT_READY,
+            )
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise BasaltLifecycleError(
+                f"basalt did not report model {model!r} loaded within the "
+                f"{ready_timeout():g}s budget (engine reports {loaded or 'no model'})",
+                code=CODE_NOT_READY,
+            )
+        await asyncio.sleep(min(0.5, remaining))
 
 
 def _is_serving(payload: Any) -> bool:
@@ -778,6 +1037,11 @@ async def _await_shielded(coro: Any) -> Any:
     Cancellations are absorbed in a loop rather than once: a caller that is cancelled
     again while the cleanup is finishing would otherwise cut the *recovery* await short,
     which is the same leak one step later.
+
+    A cleanup that fails while the caller is cancelled is retrieved and logged, but the
+    pending cancellation still wins: the caller gets ``CancelledError`` and cannot
+    mistake a failed cleanup for permission to continue its own work. A caller that was
+    not cancelled gets the cleanup's result or exception unchanged.
     """
     task = asyncio.create_task(coro)
     current = asyncio.current_task()
@@ -789,7 +1053,26 @@ async def _await_shielded(coro: Any) -> Any:
             interrupted = True
             if current is not None:
                 current.uncancel()
+        except BaseException:
+            # The shielded cleanup itself failed. If this caller was cancelled too,
+            # retrieve and log the failure below and let the cancellation win; an
+            # un-cancelled caller gets the original error from task.result().
+            if not interrupted:
+                raise
+            break
     if interrupted:
+        if task.cancelled():
+            logger.error(
+                "basalt: shielded cleanup was cancelled while the request was cancelled"
+            )
+        else:
+            exc = task.exception()
+            if exc is not None:
+                logger.error(
+                    "basalt: shielded cleanup failed while the request was cancelled: %s",
+                    exc,
+                    exc_info=(type(exc), exc, exc.__traceback__),
+                )
         raise asyncio.CancelledError()
     return task.result()
 
@@ -853,17 +1136,32 @@ async def _stop_tree(reason: str) -> bool:
 # ── exclusivity ──────────────────────────────────────────────────────
 
 
-async def _refuse_if_strata_warm() -> None:
+async def _refuse_if_strata_warm(deadline: float | None = None) -> None:
     """Refuse to start next to a warm Strata engine.
 
     Strata needs both cards; a basalt start would either fail to allocate or evict
     it. This is a *refusal*, not arbitration: the caller releases Strata explicitly,
     so the decision stays visible in one place instead of being taken by whichever
     engine was asked last.
+
+    The readiness probe is bounded by the ensure's remaining budget when one is
+    passed: a slow sibling probe must not outlive the wake deadline.
     """
     from . import strata as _strata
 
-    snapshot = await _strata.status_strata()
+    if deadline is None:
+        deadline = time.monotonic() + ready_timeout()
+    try:
+        snapshot = await asyncio.wait_for(
+            _strata.status_strata(),
+            timeout=max(0.0, deadline - time.monotonic()),
+        )
+    except TimeoutError as exc:
+        raise BasaltLifecycleError(
+            "could not determine whether a Strata engine is warm within the "
+            "basalt wake budget; refusing to start next to it",
+            code=CODE_NOT_READY,
+        ) from exc
     if not snapshot.get("up"):
         return
     raise BasaltLifecycleError(
@@ -873,7 +1171,7 @@ async def _refuse_if_strata_warm() -> None:
     )
 
 
-async def _release_strata_before_start() -> None:
+async def _release_strata_before_start(deadline: float) -> None:
     """Release a warm Strata engine before this start — outside the module lock.
 
     Strata needs both cards, so it cannot stay while basalt allocates. But the release
@@ -894,11 +1192,20 @@ async def _release_strata_before_start() -> None:
     - the launch spec is invalid: a config error must not take the host's other engine
       down for a start that was never going to happen;
     - strata is not reachable or not up: nothing to release.
+
+    Every sibling probe and the wait for Strata's lifecycle lock are bounded by the
+    ensure's remaining deadline. The stop itself is protected once begun: it runs to
+    completion through ``_await_shielded`` and the lock is returned only afterwards,
+    so neither the deadline nor a cancellation can cut a SIGTERM/SIGKILL drain in half.
+    Lock contention that outlives the deadline is the typed busy answer, never an
+    unbounded wait (the local stand-in for the #90 ``admit_release`` reservation).
     """
     from . import strata as _strata
 
     try:
-        if await _serving():
+        if await asyncio.wait_for(
+            _serving(), timeout=max(0.0, deadline - time.monotonic())
+        ):
             return
     except Exception:  # noqa: BLE001 — an unprovable probe must not block a start
         return
@@ -909,17 +1216,33 @@ async def _release_strata_before_start() -> None:
         # would be the expensive way to report a config mistake.
         return
     try:
-        snapshot = await _strata.status_strata()
-    except _strata.StrataLifecycleError:
+        snapshot = await asyncio.wait_for(
+            _strata.status_strata(),
+            timeout=max(0.0, deadline - time.monotonic()),
+        )
+    except (TimeoutError, _strata.StrataLifecycleError):
         return
     if not snapshot.get("up"):
         return
+    if time.monotonic() >= deadline:
+        return
     try:
-        await _strata.release_strata()
+        await asyncio.wait_for(
+            _strata._lifecycle_lock.acquire(),
+            timeout=max(0.0, deadline - time.monotonic()),
+        )
+    except TimeoutError as exc:
+        raise _lifecycle_busy() from exc
+    try:
+        # The stop has begun; protect its escalation from cancellation. The lock
+        # stays held until the drain finishes, then is handed back.
+        await _await_shielded(_strata._stop_locked())
     except _strata.StrataLifecycleError:
         # A strata that will not release is the in-lock refusal's problem: it answers
         # with the typed conflict instead of this function guessing a second message.
         return
+    finally:
+        _strata._lifecycle_lock.release()
 
 
 async def _unload_llama() -> None:
@@ -937,7 +1260,9 @@ async def _unload_llama() -> None:
 # ── public surface ───────────────────────────────────────────────────
 
 
-def _snapshot(*, up: bool, ready: bool | None = None) -> dict[str, Any]:
+def _snapshot(
+    *, up: bool, ready: bool | None = None, model: str | None = None
+) -> dict[str, Any]:
     """Report the surface without ever raising on an unusable knob.
 
     ``/basalt/status`` is the route an operator uses to find out *why* the engine
@@ -962,7 +1287,7 @@ def _snapshot(*, up: bool, ready: bool | None = None) -> dict[str, Any]:
         "ready": _ready if ready is None else ready,
         "owned": _owns_engine,
         "pid": pid,
-        "model": _served_model,
+        "model": model,
         "idle_seconds": idle,
         "idle_error": idle_error,
         "idle_remaining_seconds": (
@@ -996,7 +1321,11 @@ async def status_basalt() -> dict[str, Any]:
     _reconcile_exited_tree()
     payload = await _models_payload()
     up = payload is not None
-    snapshot = _snapshot(up=up, ready=_is_serving(payload))
+    snapshot = _snapshot(
+        up=up,
+        ready=_is_serving(payload),
+        model=await _loaded_model(payload),
+    )
     snapshot["version"] = await _reported_version(up=up)
     return snapshot
 
@@ -1033,21 +1362,122 @@ def _reconcile_exited_tree() -> None:
     _tail.clear()
 
 
+def _lifecycle_busy() -> BasaltLifecycleError:
+    """Typed refusal when another lifecycle operation holds the basalt lock."""
+    return BasaltLifecycleError(
+        "basalt ensure is busy with another lifecycle operation; retry after "
+        "it finishes",
+        code=CODE_LIFECYCLE_BUSY,
+    )
+
+
+def _refuse_if_lock_held() -> None:
+    """Fail fast before any probe when another lifecycle operation holds the lock."""
+    if _lock.locked():
+        logger.info("basalt: ensure refused while lifecycle lock is held")
+        raise _lifecycle_busy()
+
+
+def _require_start_budget(deadline: float, budget: float) -> None:
+    """Refuse before the destructive spawn when preparation spent the wake budget."""
+    if time.monotonic() >= deadline:
+        raise BasaltLifecycleError(
+            f"basalt did not start within {budget:g}s: the wake budget was "
+            "exhausted before the spawn",
+            code=CODE_NOT_READY,
+        )
+
+
+async def _abandon_lock_probe(probe: asyncio.Task[bool]) -> None:
+    """Cancel a lock-acquire probe, draining it and releasing a lock it took.
+
+    A probe that acquired a free, unwaited lock reports True and holds it; a
+    cancelled request must hand that lock back rather than leak it to a release
+    that will never come. A probe that was queued holds nothing; draining it
+    stops it from taking the lock later.
+    """
+    probe.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        if await probe:
+            _lock.release()
+
+
+@contextlib.asynccontextmanager
+async def _fail_fast_lock() -> AsyncIterator[None]:
+    """Take the basalt lifecycle lock only when it is free; never queue behind a switch.
+
+    A warm switch can hold this lock for the whole engine load (measured ~41 s).
+    Queueing a second ensure behind it recreates caretaker#65 on this surface:
+    Guardian's client times out long before the lock is taken. A held lock
+    therefore answers immediately with the distinct ``basalt_lifecycle_busy``
+    code (never ``basalt_start_conflict``, which would tempt a caller to kill the
+    in-flight switch). For the unlocked case one loop turn decides without
+    queueing: an unwaited free lock is acquired, while a pending waiter means the
+    probe is cancelled, drained (releasing a lock it took) and refused as busy.
+    The lock is released on every acquired path.
+    """
+    _refuse_if_lock_held()
+    probe = asyncio.ensure_future(_lock.acquire())
+    try:
+        await asyncio.sleep(0)
+    except BaseException:
+        await _abandon_lock_probe(probe)
+        raise
+    if probe.done() and not probe.cancelled() and probe.result():
+        try:
+            yield
+        finally:
+            _lock.release()
+        return
+    await _abandon_lock_probe(probe)
+    logger.info("basalt: ensure refused while lifecycle lock is held")
+    raise _lifecycle_busy()
+
+
 async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
-    """Start the engine if it is not serving; idempotent.
+    """Start the engine if it is not serving, or switch it to ``model``; idempotent.
 
     Serialised by a module lock so two concurrent callers cannot both spawn a tree —
     the failure mode that leaves one orphaned group holding the VRAM.
+
+    ``model`` may carry a ``@basalt`` engine suffix; it is normalised before the
+    engine's aliases are compared. When the engine already serves another model the
+    switch goes through the engine's own ``POST /v1/load`` and waits for the requested
+    model to be the loaded one, bounded by ``CARETAKER_BASALT_READY_TIMEOUT``. The
+    same model (or no model) is a no-op.
     """
-    global _owns_engine, _served_model, _last_use, _ready, _process, _capture_task
+    global _owns_engine, _last_use, _ready, _process, _capture_task
     global _pgid, _anchor_seen, _launch_version, _launch_version_known
-    await _release_strata_before_start()
-    async with _lock:
+    # A held lock must refuse before the Strata preflight probes anything: during a
+    # switch a slow /v1/models would otherwise delay the advertised immediate 409.
+    # The atomic probe inside `_fail_fast_lock` stays the authoritative acquisition;
+    # Strata eviction still runs outside the Basalt lock to keep the lock order.
+    _refuse_if_lock_held()
+    budget = ready_timeout()
+    deadline = time.monotonic() + budget
+    target = _normalise_model(model)
+    await _release_strata_before_start(deadline)
+    if time.monotonic() >= deadline:
+        raise BasaltLifecycleError(
+            f"basalt did not start within {budget:g}s: the wake budget was spent "
+            "before the start could begin",
+            code=CODE_NOT_READY,
+        )
+    async with _fail_fast_lock():
         # Reconcile *before* the readiness branch: a dead tree whose group is gone must
         # not lend its ownership, and its latched anchor must not vouch for whatever
         # answers on the port next.
         _reconcile_exited_tree()
-        if await _serving():
+        try:
+            serving = await asyncio.wait_for(
+                _serving(), timeout=max(0.0, deadline - time.monotonic())
+            )
+        except TimeoutError as exc:
+            raise BasaltLifecycleError(
+                f"basalt readiness probe exceeded the {budget:g}s budget",
+                code=CODE_NOT_READY,
+            ) from exc
+        if serving:
             if not _owns_engine:
                 # Serving, but we hold no handle: its model cannot be proven and it is
                 # not ours to keep, claim or kill.
@@ -1057,10 +1487,53 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
                     "adopt or replace a foreign engine",
                     code=CODE_FOREIGN_ENGINE,
                 )
+            # This ensure uses the engine even if the requested switch is refused
+            # or cancelled: refresh the idle clock before awaiting model selection so
+            # an owned tree cannot be left without a release clock while it is busy.
             _last_use = time.monotonic()
-            _served_model = model or _served_model
+            loaded, ready = await _bounded_model_probe(deadline)
+            if time.monotonic() >= deadline:
+                raise BasaltLifecycleError(
+                    f"basalt reported a loaded model only after the "
+                    f"{budget:g}s budget expired",
+                    code=CODE_NOT_READY,
+                )
+            if not ready:
+                raise BasaltLifecycleError(
+                    f"basalt is no longer serving within the {budget:g}s budget: "
+                    "the final model probe reported an unloaded or unreachable engine",
+                    code=CODE_NOT_READY,
+                )
+            if target is not None and loaded != target:
+                await _switch_model(target, deadline=deadline)
+                final_loaded, final_ready = await _bounded_model_probe(deadline)
+                if time.monotonic() >= deadline:
+                    raise BasaltLifecycleError(
+                        f"basalt reported a loaded model only after the "
+                        f"{budget:g}s budget expired",
+                        code=CODE_NOT_READY,
+                    )
+                if not final_ready:
+                    raise BasaltLifecycleError(
+                        f"basalt is no longer serving within the {budget:g}s budget: "
+                        "the final model probe reported an unloaded or unreachable "
+                        "engine",
+                        code=CODE_NOT_READY,
+                    )
+                if final_loaded is not None and final_loaded != target:
+                    raise BasaltLifecycleError(
+                        f"basalt did not report model {target!r} after the switch "
+                        f"(engine reports {final_loaded!r})",
+                        code=CODE_NOT_READY,
+                    )
+                loaded = final_loaded if final_loaded is not None else target
+            # Refresh again on success: a 41 s swap (or even a slow same-model
+            # probe) can outlive the idle budget, and a watcher already waiting
+            # for the lock would otherwise release the freshly ensured model as
+            # soon as this ensure returns.
+            _last_use = time.monotonic()
             _ready = True
-            return {"ok": True, **_snapshot(up=True)}
+            return {"ok": True, **_snapshot(up=True, model=loaded)}
 
         if _owns_engine and _process is not None and _process.returncode is not None:
             # The launcher ended but its group survives: a descendant is holding VRAM
@@ -1080,7 +1553,16 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
                 code=CODE_START_CONFLICT,
             )
 
-        if await _port_answers():
+        try:
+            port_answers = await asyncio.wait_for(
+                _port_answers(), timeout=max(0.0, deadline - time.monotonic())
+            )
+        except TimeoutError as exc:
+            raise BasaltLifecycleError(
+                f"basalt port probe exceeded the {budget:g}s budget",
+                code=CODE_NOT_READY,
+            ) from exc
+        if port_answers:
             # Something answers but we did not start it: never adopt it (its model is
             # unprovable) and never kill it (it is not ours).
             raise BasaltLifecycleError(
@@ -1091,13 +1573,15 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
             )
 
         _validate_launch()
-        await _refuse_if_strata_warm()
+        await _refuse_if_strata_warm(deadline)
         await _unload_llama()
+        _require_start_budget(deadline, budget)
 
         # Which build this start runs is decided now, before the spawn: the readiness
         # wait below can take minutes, and an upgrade landing in it must not be frozen
         # onto the process that is already starting.
         launch_version = await _launch_identity()
+        _require_start_budget(deadline, budget)
 
         _tail.clear()
         logger.info("basalt: starting %s", " ".join(_argv()))
@@ -1131,7 +1615,9 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
             )
 
         try:
-            became_ready = await _wait_until_ready()
+            became_ready = await _wait_until_ready(
+                max(0.0, deadline - time.monotonic())
+            )
         except asyncio.CancelledError:
             # A cancelled ensure must not leave an owned tree behind: no caller is left
             # to release it, and the idle watcher only ages a tree that saw an ensure.
@@ -1141,11 +1627,75 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
             raise
 
         if became_ready:
+            try:
+                loaded, ready = await _bounded_model_probe(deadline)
+                if time.monotonic() >= deadline:
+                    raise BasaltLifecycleError(
+                        f"basalt reported a loaded model only after the "
+                        f"{budget:g}s budget expired",
+                        code=CODE_NOT_READY,
+                    )
+                if not ready:
+                    raise BasaltLifecycleError(
+                        f"basalt is no longer serving within the {budget:g}s budget: "
+                        "the final model probe reported an unloaded or unreachable "
+                        "engine",
+                        code=CODE_NOT_READY,
+                    )
+                if target is not None and loaded != target:
+                    await _switch_model(target, deadline=deadline)
+                    final_loaded, final_ready = await _bounded_model_probe(deadline)
+                    if time.monotonic() >= deadline:
+                        raise BasaltLifecycleError(
+                            f"basalt reported a loaded model only after the "
+                            f"{budget:g}s budget expired",
+                            code=CODE_NOT_READY,
+                        )
+                    if not final_ready:
+                        raise BasaltLifecycleError(
+                            f"basalt is no longer serving within the {budget:g}s "
+                            "budget: the final model probe reported an unloaded or "
+                            "unreachable engine",
+                            code=CODE_NOT_READY,
+                        )
+                    if final_loaded is not None and final_loaded != target:
+                        raise BasaltLifecycleError(
+                            f"basalt did not report model {target!r} after the switch "
+                            f"(engine reports {final_loaded!r})",
+                            code=CODE_NOT_READY,
+                        )
+                    loaded = final_loaded if final_loaded is not None else target
+            except asyncio.CancelledError:
+                # A cancelled ensure must not leave the newly spawned tree behind,
+                # whether it was still waiting for readiness or already selecting
+                # the requested model. Shield the cleanup so cancellation cannot
+                # cut it off half-way, then re-raise the cancellation.
+                with contextlib.suppress(Exception):
+                    await _await_shielded(
+                        _stop_tree("ensure was cancelled during model selection")
+                    )
+                raise
+            except Exception as exc:
+                # The default model became ready but selecting or loading the
+                # requested one failed (or timed out). The tree is owned and has no
+                # idle clock yet, so it would hold its VRAM forever: stop it before
+                # re-raising the original error. A stop that itself fails is the
+                # more important report — its VRAM is still held.
+                try:
+                    await _await_shielded(
+                        _stop_tree("cold-start model selection failed")
+                    )
+                except BasaltLifecycleError as stop_exc:
+                    raise BasaltLifecycleError(
+                        f"{exc}; the newly started tree could not be stopped "
+                        f"({stop_exc}) — its VRAM is still held",
+                        code=CODE_STOP_FAILED,
+                    ) from stop_exc
+                raise
             _last_use = time.monotonic()
-            _served_model = model
             _ready = True
-            logger.info("basalt: ready on %s", base_url())
-            return {"ok": True, **_snapshot(up=True)}
+            logger.info("basalt: ready on %s (%s)", base_url(), loaded or "unknown model")
+            return {"ok": True, **_snapshot(up=True, model=loaded)}
 
         # A start that never becomes ready must not leave a tree behind: stop what we
         # spawned, then report the failure with the last output lines as evidence.
@@ -1158,28 +1708,45 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
             # the leak behind a milder error. `_last_use` is unset on this path, so the
             # idle watcher will not retry either.
             raise BasaltLifecycleError(
-                f"basalt did not become ready within {ready_timeout():g}s and could not "
+                f"basalt did not become ready within {budget:g}s and could not "
                 f"be stopped ({exc}) — its VRAM is still held; last output: {detail}",
                 code=CODE_STOP_FAILED,
             ) from exc
         raise BasaltLifecycleError(
-            f"basalt did not become ready within {ready_timeout():g}s; last output: {detail}",
+            f"basalt did not become ready within {budget:g}s; last output: {detail}",
             code=CODE_NOT_READY,
         )
 
 
-async def _wait_until_ready() -> bool:
-    """Poll until the engine is serving, the tree exits, or the budget runs out."""
-    deadline = time.monotonic() + ready_timeout()
+async def _wait_until_ready(timeout: float | None = None) -> bool:
+    """Poll until the engine is serving, the tree exits, or the budget runs out.
+
+    ``timeout`` is the remaining slice of the ensure's shared deadline; omitting it
+    keeps the historical fresh ``ready_timeout()`` for direct callers. Both the
+    readiness probe and the poll sleep stay inside the deadline so startup cannot
+    run past the budget only to stop the engine once the probe returns.
+    """
+    budget = ready_timeout() if timeout is None else max(0.0, timeout)
+    deadline = time.monotonic() + budget
     while time.monotonic() < deadline:
         proc = _process
         if proc is not None and proc.returncode is not None:
             # It died while starting (bad config, OOM, missing model): no point in
             # waiting out the rest of the budget.
             return False
-        if await _serving():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        try:
+            serving = await asyncio.wait_for(_serving(), timeout=remaining)
+        except TimeoutError:
+            return False
+        if serving and time.monotonic() < deadline:
             return True
-        await asyncio.sleep(0.5)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        await asyncio.sleep(min(0.5, remaining))
     return False
 
 
@@ -1214,7 +1781,7 @@ async def _release_if_idle() -> dict[str, Any] | None:
 
 async def _release_locked() -> dict[str, Any]:
     """The release itself; the caller holds the lifecycle lock."""
-    global _owns_engine, _last_use, _served_model
+    global _owns_engine, _last_use
     # A dead handle must not send a release down the owned path: with a replacement on
     # the port that would report a stop failure for an engine we never owned.
     _reconcile_exited_tree()
@@ -1227,7 +1794,7 @@ async def _release_locked() -> dict[str, Any]:
                 code=CODE_FOREIGN_ENGINE,
             )
         # Nothing running and nothing owned: an idempotent success.
-        return {"ok": True, **_snapshot(up=False)}
+        return {"ok": True, **_snapshot(up=False, model=None)}
     await _stop_tree("release requested")
     if await _port_answers():
         raise BasaltLifecycleError(
@@ -1237,8 +1804,7 @@ async def _release_locked() -> dict[str, Any]:
         )
     _owns_engine = False
     _last_use = None
-    _served_model = None
-    return {"ok": True, **_snapshot(up=False)}
+    return {"ok": True, **_snapshot(up=False, model=None)}
 
 
 # ── idle watcher + shutdown ──────────────────────────────────────────
@@ -1315,7 +1881,7 @@ async def shutdown_async() -> None:
     shutdown must never be blocked by an engine that will not stop: the drain is
     bounded and its failure is logged, not raised.
     """
-    global _watcher_task, _owns_engine, _last_use, _served_model
+    global _watcher_task, _owns_engine, _last_use
     task, _watcher_task = _watcher_task, None
     if task is not None:
         task.cancel()
@@ -1330,4 +1896,3 @@ async def shutdown_async() -> None:
         return
     _owns_engine = False
     _last_use = None
-    _served_model = None
