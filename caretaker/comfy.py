@@ -887,7 +887,7 @@ class _IdleHold:
         _open_holds.discard(self)
 
 
-async def _close_writer(writer: Any) -> None:
+async def _close_writer(writer: Any, *, grace: float = 1.0) -> None:
     """Close a socket and make sure it is really closed.
 
     ``close()`` alone schedules the FIN; not waiting leaves a socket that is
@@ -897,19 +897,28 @@ async def _close_writer(writer: Any) -> None:
     Waiting is not enough either: a *graceful* close completes only once the peer
     has accepted the data still buffered for it, so a peer that stopped reading
     keeps the socket (and the CLOSE-WAIT row, and the descriptor) alive for good
-    — the operator's second measured symptom. The one-second window is for that
-    final flush; past it the transport is aborted, which is the only way to
-    release a peer that will not read (caretaker#62)."""
+    — the operator's second measured symptom. ``grace`` is how long that final
+    flush may take before the transport is aborted, and it is not the same on
+    both ends of a session: a departed client's socket gets a second, while the
+    request side of Comfy gets the connection-silence budget, because a request
+    still queued there has to land before the socket goes — aborting it would
+    truncate an upload the client had already finished sending (caretaker#62
+    review)."""
     if writer is None:
         return
     try:
         writer.close()
         wait_closed = getattr(writer, "wait_closed", None)
         if wait_closed is not None:
-            await asyncio.wait_for(wait_closed(), timeout=1.0)
+            if grace > 0:
+                await asyncio.wait_for(wait_closed(), timeout=grace)
+            else:
+                await wait_closed()
             return
     except TimeoutError:
-        logger.debug("Comfy proxy: peer accepted no close within 1s — aborting the socket")
+        logger.debug(
+            "Comfy proxy: peer accepted no close within %.0fs — aborting the socket", grace
+        )
     except Exception:  # A socket that is already gone is not a problem.
         logger.debug("Comfy proxy: closing a socket failed", exc_info=True)
     abort = getattr(getattr(writer, "transport", None), "abort", None)
@@ -947,7 +956,7 @@ class _ProxySession:
         self._closed = False
         _live_sessions.add(self)
 
-    def client_gone(self) -> bool:
+    def client_gone(self, *, drained: bool = False) -> bool:
         """True when the peer closed its side and left us nothing to serve.
 
         ``_eof`` is set as soon as the peer's FIN arrives, even with request
@@ -957,6 +966,15 @@ class _ProxySession:
         semaphore drift check: without it the probe falls back to ``at_eof()``
         and, if that is missing too, to "still there".
 
+        ``drained=True`` answers the stricter question a *pump* has to ask: the
+        peer is finished *and* everything it sent has already been read. A FIN
+        that lands while request bytes are still buffered is a client that has
+        finished sending, not a request that may be dropped — those bytes are a
+        request Comfy has not seen yet, and treating the FIN as "nothing to
+        deliver" truncates a valid upload (caretaker#62 review). Before any byte
+        has been forwarded the raw answer still means "gave up", which is why
+        the wake and queue paths keep it.
+
         Deliberate limitation: a FIN that arrives *before* the request has been
         forwarded is indistinguishable from a client that gave up (``curl`` at
         its timeout, an abandoned ``nc``), and this treats it as gone. A client
@@ -965,10 +983,12 @@ class _ProxySession:
         transport = getattr(self.client_writer, "transport", None)
         if transport is not None and getattr(transport, "is_closing", lambda: False)():
             return True
+        at_eof = getattr(self.client_reader, "at_eof", None)
+        if drained and at_eof is not None:
+            return bool(at_eof())
         eof = getattr(self.client_reader, "_eof", None)
         if eof is not None:
             return bool(eof)
-        at_eof = getattr(self.client_reader, "at_eof", None)
         return bool(at_eof()) if at_eof is not None else False
 
     def attach_slot(self, sem: asyncio.Semaphore) -> None:
@@ -999,15 +1019,36 @@ class _ProxySession:
         if sem is not None:
             _release_slot(sem)
 
+    def abort_transports(self) -> None:
+        """Drop both sockets now, without waiting for a flush or a FIN handshake."""
+        for writer in (self.client_writer, self.upstream_writer):
+            abort = getattr(getattr(writer, "transport", None), "abort", None)
+            if abort is not None:
+                with contextlib.suppress(Exception):
+                    abort()
+
     async def close(self) -> None:
-        """Release what the connection held and close both sockets (idempotent)."""
+        """Release what the connection held and close both sockets (idempotent).
+
+        A cancelled close (a shutdown deadline, a dying task) cannot wait for a
+        graceful close any more, so both transports are aborted before the
+        session leaves the registry: an entry that is gone from that registry
+        must not still own a socket, or the slot accounting is reasoning about a
+        connection that is half there (caretaker#62 review)."""
         self.release_request_side()
         if self._closed:
             return
         self._closed = True
         try:
+            # The client's socket goes first and on a short leash — it is either
+            # gone or not reading. The request side gets the silence budget: bytes
+            # it has not accepted yet are part of a request the client finished
+            # sending, and dropping them truncates it (caretaker#62 review).
             await _close_writer(self.client_writer)
-            await _close_writer(self.upstream_writer)
+            await _close_writer(self.upstream_writer, grace=_conn_idle_seconds())
+        except BaseException:
+            self.abort_transports()
+            raise
         finally:
             # Only a folded session leaves the registry: while it is here the
             # slot-accounting check can see what the counter should be.
@@ -1068,7 +1109,7 @@ async def _pipe(
     open until the silence budget closes the connection, which is bounded by
     design: the alternative is either cutting live uploads or letting an idle
     socket pin the release forever."""
-    conn_idle = _env_int("CARETAKER_COMFY_CONN_IDLE_TIMEOUT", 300)
+    conn_idle = _conn_idle_seconds()
     eof = False
     try:
         while True:
@@ -1135,6 +1176,15 @@ def _max_concurrent() -> int:
 
 def _slot_wait_timeout() -> int:
     return _env_int("CARETAKER_COMFY_SLOT_WAIT_TIMEOUT", 300)
+
+
+def _conn_idle_seconds() -> int:
+    """The connection-silence budget (``CARETAKER_COMFY_CONN_IDLE_TIMEOUT``).
+
+    One number for every "this peer stopped making progress" decision: a silent
+    reader, a write that is not accepted, and the final flush of a request the
+    client already finished sending (0 = no limit)."""
+    return _env_int("CARETAKER_COMFY_CONN_IDLE_TIMEOUT", 300)
 
 
 def _close_grace() -> int:
@@ -1750,8 +1800,12 @@ async def _pump(session: _ProxySession) -> None:
     The wait is polled rather than one unbounded ``wait()``: when both
     directions are blocked writing to peers that stopped reading, the client's
     end of stream is never read, so the wait alone would never end even though
-    the client is gone. ``client_gone()`` is the independent signal, and the
-    slot it protects is folded the moment it answers yes (caretaker#62)."""
+    the client is gone. ``client_gone(drained=True)`` is the independent signal —
+    drained, because a FIN with request bytes still to forward is a client that
+    finished *sending*, not a request that may be dropped. What that signal folds
+    is the *slot*, never the pipe: the bytes the client already sent still have to
+    reach Comfy, and a peer that truly stopped reading is ended by the
+    connection-silence budget instead (caretaker#62, review round 1)."""
     to_upstream = asyncio.create_task(
         _pipe(
             session.client_reader,
@@ -1765,18 +1819,29 @@ async def _pump(session: _ProxySession) -> None:
     )
     try:
         done: set[asyncio.Task] = set()
+        released = False
         while True:
             done, _pending = await asyncio.wait(
                 {to_upstream, to_client},
                 timeout=_PUMP_POLL_SECONDS,
                 return_when=asyncio.FIRST_COMPLETED,
             )
-            if done or session.client_gone():
+            if done:
                 break
-        if to_upstream in done or session.client_gone():
-            # The client's side ended — by its own FIN, or because it is gone
-            # while both pipes are stuck: no more requests can arrive, so its
-            # hold and its slot go now rather than when Comfy speaks again.
+            if not released and session.client_gone(drained=True):
+                # The client is finished and everything it sent has been read:
+                # no more requests can arrive, so its hold and its slot go now
+                # instead of when Comfy speaks again. The pipes keep running —
+                # bytes already on their way to Comfy still have to be delivered,
+                # and cancelling them here truncates a valid upload. A peer that
+                # really stopped reading is the write side's business: the
+                # connection-silence budget ends it (caretaker#62 review).
+                session.release_request_side()
+                released = True
+        if to_upstream in done or session.client_gone(drained=True):
+            # The request direction ended, or the client's side is over and
+            # drained: no more requests can arrive, so its hold and its slot go
+            # now rather than when Comfy speaks again.
             session.release_request_side()
             # An INCOMPLETE request is over — nobody is left to read an answer,
             # and this is the socket that used to stay in CLOSE-WAIT. A complete
@@ -1934,24 +1999,26 @@ async def shutdown_async() -> None:
     server, _proxy_server = _proxy_server, None
     if server is not None:
         server.close()
-        await _close_proxy_sessions()
         budget = _proxy_shutdown_timeout()
         try:
-            if budget > 0:
-                await asyncio.wait_for(server.wait_closed(), timeout=budget)
-            else:
+            # ONE deadline covers folding the sessions and releasing the
+            # listener together: the per-writer allowances inside a session
+            # close must not be spent before the configured ceiling starts, or
+            # the advertised budget is not a bound at all (caretaker#62 review).
+            async with asyncio.timeout(budget if budget > 0 else None):
+                await _close_proxy_sessions()
                 await server.wait_closed()
         except TimeoutError:
-            # The listening socket is closed either way and the sessions are
-            # folded above; a handler that has not returned yet is abandoned
-            # rather than allowed to hold the process (caretaker#62).
+            # The listening socket is closed either way, the sessions are folded
+            # or aborted by their own cancellation, and anything still running is
+            # abandoned rather than allowed to hold the process (caretaker#62).
             logger.warning(
-                "⚠️ Comfy wake proxy: connections still open after %.0fs of shutdown — "
-                "abandoning them so the process can stop",
+                "⚠️ Comfy wake proxy: shutdown did not finish within %.0fs — "
+                "the remaining connections were aborted",
                 budget,
             )
         except Exception:
-            logger.debug("Comfy proxy wait_closed failed during shutdown", exc_info=True)
+            logger.debug("Comfy proxy shutdown did not complete cleanly", exc_info=True)
     _enabled = False
     # A re-armed lifecycle starts from a clean retry schedule, not from the
     # previous process generation's failure count.
