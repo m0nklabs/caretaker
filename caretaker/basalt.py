@@ -44,7 +44,7 @@ import re
 import signal
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
@@ -1229,6 +1229,36 @@ async def _wait_until_ready() -> bool:
     return False
 
 
+@contextlib.asynccontextmanager
+async def admit_release(
+    wait_budget: float | None = None,
+) -> AsyncIterator[Callable[[], Awaitable[dict[str, Any]]]]:
+    """Reserve the release of the engine, then hand the release itself back.
+
+    Split out of :func:`release_basalt` for the cross-engine eviction
+    (caretaker#65): ``strata`` must establish this admission **before** it
+    unloads llama-server, because both evictions are destructive and a busy
+    basalt must not turn into a refusal that has already cost the host its chat
+    engine. The caller runs the returned callable after its own destructive step
+    — inside the reservation, where it cannot be refused any more.
+
+    ``wait_budget`` bounds the wait for the module lock; past it the admission
+    raises :class:`~caretaker.manager_llamacpp.LifecycleBusyError` and nothing
+    has been attempted. ``None`` keeps the historical unbounded wait.
+    """
+    async with AdmissionBudget(wait_budget, operation="release_basalt").hold(
+        _lock,
+        holder="another basalt lifecycle operation",
+        lock_label="basalt lifecycle lock",
+    ):
+
+        async def _release() -> dict[str, Any]:
+            """Stop the engine now; the module lock is held by ``admit_release``."""
+            return await _await_shielded(_release_locked())
+
+        yield _release
+
+
 async def release_basalt(*, wait_budget: float | None = None) -> dict[str, Any]:
     """Stop the engine this caretaker owns; refuse to touch a foreign one.
 
@@ -1237,20 +1267,15 @@ async def release_basalt(*, wait_budget: float | None = None) -> dict[str, Any]:
     hand the lock back while a wedged engine still holds its VRAM, and with the idle
     release disabled nothing would ever come back for it.
 
-    ``wait_budget`` bounds the wait for the module lock (caretaker#65). ``strata``
-    passes what is left of its ensure's admission budget, so an eviction it asks
-    for as part of a start cannot outlive the caller's allowance; past it the
+    ``wait_budget`` bounds the wait for the module lock (caretaker#65); past it the
     release raises
     :class:`~caretaker.manager_llamacpp.LifecycleBusyError` instead of queueing.
-    ``None`` (the release route, the idle watcher, the Comfy eviction hook) keeps
-    the historical wait.
+    ``None`` (the release route, the idle watcher, the Comfy eviction hook) keeps the
+    historical wait. A caller that has its own destructive step to run first uses
+    :func:`admit_release` directly.
     """
-    async with AdmissionBudget(wait_budget, operation="release_basalt").hold(
-        _lock,
-        holder="another basalt lifecycle operation",
-        lock_label="basalt lifecycle lock",
-    ):
-        return await _await_shielded(_release_locked())
+    async with admit_release(wait_budget) as release:
+        return await release()
 
 
 async def _release_if_idle() -> dict[str, Any] | None:

@@ -131,13 +131,14 @@ catalog resolved against.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import math
 import os
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -1346,7 +1347,52 @@ async def _unload_llama(budget: AdmissionBudget | None = None) -> None:
         ) from exc
 
 
-async def _release_basalt(budget: AdmissionBudget | None = None) -> None:
+@contextlib.asynccontextmanager
+async def _admit_basalt_eviction(
+    budget: AdmissionBudget | None = None,
+) -> AsyncIterator[Callable[[], Awaitable[dict]]]:
+    """Reserve the Basalt eviction BEFORE llama-server is unloaded.
+
+    A cold Strata start evicts two engines, and **both evictions are
+    destructive**. The admission to basalt's lifecycle lock is therefore
+    established first: when another basalt operation holds it past this
+    request's budget, the refusal is honest — "not started, retry", with the
+    serving llama model still up. Establishing it *after* the unload (as the
+    first version did) answered the same ``409 lifecycle_busy`` for a start that
+    had already taken the host's chat engine down (caretaker#65 review 3).
+
+    The yielded callable performs the release under that held lock, so it cannot
+    be refused any more. The lock ORDER is unchanged and that is deliberate:
+    Strata's surface lock → basalt's module lock, never the reverse (basalt takes
+    Strata's lock *before* its own — see basalt's ``_release_strata_before_start``
+    and caretaker#74). Holding basalt's lock across the llama unload adds no
+    cycle: ``ensure_basalt`` already holds it while unloading llama-server.
+
+    The eviction itself is :func:`_release_basalt`'s job.
+    """
+    from . import basalt as _basalt
+
+    # ``__aenter__``/``__aexit__`` instead of ``async with`` so that ONLY the
+    # admission is mapped here: an exception from the body (the llama unload, the
+    # start) is not a basalt-eviction failure and must not be reported as one.
+    admission = _basalt.admit_release(None if budget is None else budget.remaining())
+    try:
+        release = await admission.__aenter__()
+    except LifecycleBusyError:
+        raise
+    except Exception as exc:  # a broken admission must not cost a start either
+        raise StrataLifecycleError(
+            f"the Basalt engine could not be admitted for eviction ({exc}) — "
+            "refusing to start Strata next to it",
+            code=CODE_UNLOAD_FAILED,
+        ) from exc
+    try:
+        yield release
+    finally:
+        await admission.__aexit__(None, None, None)
+
+
+async def _release_basalt(release: Callable[[], Awaitable[dict]]) -> None:
     """Release a warm Basalt engine before a Strata start.
 
     The mirror direction of basalt's own exclusivity rule, and deliberately not the
@@ -1364,21 +1410,16 @@ async def _release_basalt(budget: AdmissionBudget | None = None) -> None:
     So: the engine that cannot share refuses; the engine that can share is evicted when
     something that needs the whole card is asked for.
 
-    ``budget`` is the ensure's request-scoped admission budget: waiting for
-    basalt's surface lock spends what is left of it (caretaker#65). A basalt
-    operation that is still running past the budget is answered with the typed
-    :class:`~caretaker.manager_llamacpp.LifecycleBusyError` — "busy, retry" is
-    the honest answer, and it is strictly better than the
-    ``strata_unload_failed`` this used to flatten every wait into.
+    ``release`` is the callable :func:`_admit_basalt_eviction` reserved, so the
+    wait for basalt's lock was charged to the request's budget *before* the llama
+    unload and this call itself cannot be refused any more (caretaker#65). What
+    it does NOT cover is a release that runs and fails (the engine will not stop);
+    that stays the typed ``strata_unload_failed`` refusal it always was.
     """
     from . import basalt as _basalt
 
     try:
-        await _basalt.release_basalt(
-            wait_budget=None if budget is None else budget.remaining()
-        )
-    except LifecycleBusyError:
-        raise
+        await release()
     except _basalt.BasaltLifecycleError as exc:
         if exc.code == _basalt.CODE_NOT_CONFIGURED:
             # A host that has never run basalt must still be able to run Strata.
@@ -1570,20 +1611,21 @@ async def _ensure_locked(
     # Both evictions run here, after the launch spec is validated and while
     # ``_lifecycle_lock`` is held — deliberately, because getting this wrong costs
     # the host a working engine for a start that was never going to happen.
-    await _unload_llama(budget)
-    # ⚠ ONE LEG OF A CYCLE. This call holds ``_lifecycle_lock`` and takes basalt's
-    # ``_lock``. Do NOT make basalt evict strata in return until the ordering lock
-    # agreed in caretaker#74 exists: basalt's ensure would then hold its lock and ask
-    # for this one, and two concurrent ensures would deadlock the control API.
-    # The reverse direction is safe today only because basalt *refuses* to start next
-    # to a warm strata (a typed refusal that takes no lock).
     #
-    # Known cost while that lock change is pending: a basalt engine mid-load holds its
-    # own ``_lock`` for ~30 s, and this call waits for it with the strata lifecycle
-    # lock held. That is caretaker#65 bounded by basalt's load rather than unbounded —
-    # smaller, same family, and it disappears when the eviction moves under the
-    # ordering lock.
-    await _release_basalt(budget)
+    # ORDER MATTERS: basalt's admission is established BEFORE llama-server is
+    # unloaded (caretaker#65 review 3). Both evictions are destructive, so a busy
+    # basalt lock must answer "not started, retry" while the serving llama model is
+    # still up — the earlier order unloaded llama first and refused afterwards.
+    # ⚠ ONE LEG OF A CYCLE, unchanged: this block holds ``_lifecycle_lock`` and takes
+    # basalt's ``_lock``. Do NOT make basalt evict strata in return until the ordering
+    # lock agreed in caretaker#74 exists: basalt's ensure would then hold its lock and
+    # ask for this one, and two concurrent ensures would deadlock the control API.
+    # The reverse direction is safe today only because basalt *refuses* to start next
+    # to a warm strata (a typed refusal that takes no lock). Holding basalt's lock
+    # across the llama unload adds no cycle: ``ensure_basalt`` already does.
+    async with _admit_basalt_eviction(budget) as release_basalt:
+        await _unload_llama(budget)
+        await _release_basalt(release_basalt)
 
     # Which build this start runs is decided now, before the spawn: the readiness
     # wait below can take a minute, and an upgrade landing in it must not be

@@ -276,6 +276,21 @@ async def _run_watcher(seconds: float) -> None:
             await task
 
 
+def _patch_basalt_admission(monkeypatch, release):
+    """Stand in for ``basalt.admit_release``: hold nothing, yield this release.
+
+    The cross-engine eviction admits basalt's lock BEFORE llama is unloaded
+    (caretaker#65), so the seam these tests own is the admission, not the release.
+    """
+    from caretaker import basalt as basalt_mod
+
+    @contextlib.asynccontextmanager
+    async def _admit(wait_budget=None):
+        yield release
+
+    monkeypatch.setattr(basalt_mod, "admit_release", _admit)
+
+
 # ------------------------------------------------------- exclusivity (hard rule)
 
 
@@ -1302,13 +1317,11 @@ async def test_ensure_releases_basalt_before_starting_strata(monkeypatch):
     monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
     monkeypatch.setattr(strata, "_manager_getter", lambda: _FakeManager(events=order))
 
-    from caretaker import basalt as basalt_mod
-
-    async def _release(*_args: object, **_kwargs: object) -> dict:
+    async def _release() -> dict:
         order.append("basalt_release")
         return {"ok": True}
 
-    monkeypatch.setattr(basalt_mod, "release_basalt", _release)
+    _patch_basalt_admission(monkeypatch, _release)
 
     await strata.ensure_strata()
 
@@ -1324,12 +1337,10 @@ async def test_ensure_refuses_to_start_when_the_basalt_release_fails(monkeypatch
     monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
     monkeypatch.setattr(strata, "_manager_getter", lambda: _FakeManager())
 
-    from caretaker import basalt as basalt_mod
-
-    async def _release(*_args: object, **_kwargs: object) -> dict:
+    async def _release() -> dict:
         raise RuntimeError("SIGKILL never reached the tree")
 
-    monkeypatch.setattr(basalt_mod, "release_basalt", _release)
+    _patch_basalt_admission(monkeypatch, _release)
 
     with pytest.raises(StrataLifecycleError) as info:
         await strata.ensure_strata()
@@ -1350,12 +1361,14 @@ async def test_a_host_without_basalt_still_starts_strata(monkeypatch):
     monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
     monkeypatch.setattr(strata, "_manager_getter", lambda: _FakeManager())
 
+    # The real release reports ``basalt_not_configured`` on this unconfigured
+    # install; that is exactly the case that must not block a strata start.
     from caretaker import basalt as basalt_mod
 
-    async def _release(*_args: object, **_kwargs: object) -> dict:
+    async def _release() -> dict:
         raise basalt_mod.BasaltLifecycleError("no config", code=basalt_mod.CODE_NOT_CONFIGURED)
 
-    monkeypatch.setattr(basalt_mod, "release_basalt", _release)
+    _patch_basalt_admission(monkeypatch, _release)
 
     result = await strata.ensure_strata()
 

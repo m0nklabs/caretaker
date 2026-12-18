@@ -725,10 +725,45 @@ async def test_concurrent_basalt_ensures_share_one_budget(
     )
 
 
-async def test_a_strata_ensure_charges_the_basalt_eviction_to_the_budget(
+async def test_a_busy_basalt_lock_refuses_before_llama_is_unloaded(
+    tmp_path: Path, patch_paths: None, monkeypatch: pytest.MonkeyPatch, strata_surface: Any
+) -> None:
+    """A busy refusal must cost no engine (caretaker#65 review 3).
+
+    The order was: unload llama-server (the serving chat model), then find
+    basalt's lock busy, then answer ``409 lifecycle_busy`` for a start that never
+    happened. Both evictions are destructive, so the basalt admission must come
+    first — the backend here must still be serving, untouched.
+    """
+    monkeypatch.setattr(basalt_mod, "_lock", asyncio.Lock())
+    proc = FakeServerProcess()  # health_ok True: an actively serving backend
+    mgr = _make_manager(
+        tmp_path,
+        process=proc,
+        models=dict(STRATA_CATALOG),
+        health_polls=3,
+        health_interval=0.0,
+    )
+    monkeypatch.setattr(strata, "_manager_getter", lambda: mgr)
+
+    async with basalt_mod._lock:  # another basalt operation owns that surface
+        started = time.monotonic()
+        with pytest.raises(LifecycleBusyError) as caught:
+            await strata.ensure_strata(wait_budget=0.05)
+        elapsed = time.monotonic() - started
+
+    assert caught.value.holder == "another basalt lifecycle operation"
+    assert "basalt lifecycle lock" in str(caught.value)
+    assert elapsed < 1.0, f"the admission must be bounded, took {elapsed:.3f}s"
+    assert proc.stop_calls == 0, "the refusal unloaded the serving llama model"
+    assert proc.events == [], proc.events
+    assert strata_surface.starts == 0
+
+
+async def test_the_basalt_eviction_admission_gets_the_remaining_budget(
     monkeypatch: pytest.MonkeyPatch, strata_surface: Any
 ) -> None:
-    """The eviction's surface lock is on the same request path and the same budget."""
+    """The eviction admission is charged to the request, not granted on top."""
     seen: list[float | None] = []
 
     class _Manager:
@@ -737,22 +772,23 @@ async def test_a_strata_ensure_charges_the_basalt_eviction_to_the_budget(
         async def unload(self, *, wait_budget: float | None = None) -> None:
             return None
 
-    async def _busy_release(*, wait_budget: float | None = None) -> dict:
+    @contextlib.asynccontextmanager
+    async def _busy_admission(wait_budget: float | None = None):
         seen.append(wait_budget)
         raise LifecycleBusyError(
             "basalt busy",
             holder="another basalt lifecycle operation",
             wait_budget=wait_budget or 0.0,
         )
+        yield {}  # pragma: no cover - unreachable, the admission refused
 
     monkeypatch.setattr(strata, "_manager_getter", lambda: _Manager())
-    monkeypatch.setattr(basalt_mod, "release_basalt", _busy_release)
+    monkeypatch.setattr(basalt_mod, "admit_release", _busy_admission)
 
     with pytest.raises(LifecycleBusyError) as caught:
         await strata.ensure_strata(wait_budget=5.0)
 
-    # Not wrapped into ``strata_unload_failed``, and not a fresh budget: the
-    # request's remaining allowance went with it.
+    # Not wrapped into ``strata_unload_failed``, and not a fresh budget.
     assert caught.value.holder == "another basalt lifecycle operation"
     assert len(seen) == 1
     assert seen[0] is not None
