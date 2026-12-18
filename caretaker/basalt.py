@@ -1121,6 +1121,44 @@ async def _llama_unload_held(
         yield unload
 
 
+async def _refuse_impossible_start() -> None:
+    """Refuse a start that cannot work, touching no other engine.
+
+    Runs under ``_lock`` and before any admission: a launch spec that cannot work, a
+    port somebody else serves, or a tree of ours that is not ready yet are all
+    *persistent* refusals, and a busy llama lifecycle must not mask them behind
+    ``409 lifecycle_busy`` nor cost the Strata engine an eviction for a start that was
+    never going to happen (caretaker#65 review 8).
+
+    The order is the body's own: an owned tree that is not ready needs no probe and is
+    answered first, then a port somebody else serves (``basalt_foreign_engine`` is a
+    better answer than the ``basalt_not_configured`` a broken launch spec would give),
+    then the launch spec. The owned-unready check skips the orphan case on purpose —
+    that tree is cleaned up behind its llama admission, and the post-cleanup guard in
+    the caller refuses only if it survives.
+    """
+    if _owns_engine and _process is not None and _process.returncode is None:
+        # We hold a tree that is not ready (still loading, or wedged). Starting a second
+        # one is the one thing E7 says must never happen: that tree is at its peak. This
+        # needs no probe, so it is answered first.
+        raise BasaltLifecycleError(
+            "this caretaker already owns a basalt tree that is not ready yet; "
+            "wait for it or release it — starting a second engine now would compete "
+            "with one that is still allocating",
+            code=CODE_START_CONFLICT,
+        )
+    if await _port_answers():
+        # Something answers but we did not start it: never adopt it (its model is
+        # unprovable) and never kill it (it is not ours).
+        raise BasaltLifecycleError(
+            "a basalt engine is already serving on "
+            f"{base_url()} but this caretaker did not start it; refusing to adopt "
+            "or replace a foreign engine",
+            code=CODE_FOREIGN_ENGINE,
+        )
+    _validate_launch()
+
+
 @contextlib.asynccontextmanager
 async def _evicted_for_start(
     budget: AdmissionBudget,
@@ -1148,6 +1186,11 @@ async def _evicted_for_start(
             lock_label="basalt lifecycle lock",
         )
         try:
+            if not await _serving():
+                # Never refuse a start the body answers idempotently: an engine that
+                # finished starting while this request queued for the lock is a success,
+                # not a conflict (caretaker#65 review 8).
+                await _refuse_impossible_start()
             yield None
         finally:
             _lock.release()
@@ -1183,6 +1226,9 @@ async def _evicted_for_start(
             await _close_strata()
             yield None
             return
+        # Persistent refusals before any admission and before the stop: an impossible
+        # start must not evict Strata, and `busy` must not hide it.
+        await _refuse_impossible_start()
         # The llama admission is the last refusable one, so it comes last — and still
         # BEFORE the stop, which is the first destructive step.
         async with _reserved_llama_unload(budget) as unload:
@@ -1265,9 +1311,9 @@ async def ensure_basalt(
                 )
 
             if _owns_engine and _process is not None:
-                # We hold a tree that is not ready (still loading, or wedged). Starting a
-                # second one is the one thing E7 says must never happen: the dying tree is
-                # at its allocation peak.
+                # The post-cleanup guard: the orphan case above must leave no owned tree
+                # behind, and one that is still running refuses the start (E7). The other
+                # persistent refusals ran under `_lock` before any admission.
                 raise BasaltLifecycleError(
                     "this caretaker already owns a basalt tree that is not ready yet; "
                     "wait for it or release it — starting a second engine now would compete "
@@ -1275,17 +1321,6 @@ async def ensure_basalt(
                     code=CODE_START_CONFLICT,
                 )
 
-            if await _port_answers():
-                # Something answers but we did not start it: never adopt it (its model is
-                # unprovable) and never kill it (it is not ours).
-                raise BasaltLifecycleError(
-                    "a basalt engine is already serving on "
-                    f"{base_url()} but this caretaker did not start it; refusing to adopt "
-                    "or replace a foreign engine",
-                    code=CODE_FOREIGN_ENGINE,
-                )
-
-            _validate_launch()
             await _refuse_if_strata_warm()
             if unload is None:
                 unload = await exits.enter_async_context(

@@ -854,6 +854,69 @@ def _patch_manager_admission(monkeypatch: pytest.MonkeyPatch, order=None) -> Non
     monkeypatch.setattr(basalt_mod, "_manager", lambda: _Manager())
 
 
+async def test_an_impossible_start_refuses_before_strata_is_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, basalt_surface: None
+) -> None:
+    """A persistent conflict must not cost the Strata engine, nor hide behind ``busy``.
+
+    The occupied port is a refusal that will still be true after a retry, so it is
+    answered under ``_lock`` before any admission and before the Strata stop
+    (caretaker#65 review 8).
+    """
+    proc = FakeServerProcess()
+    mgr = _make_manager(tmp_path, process=proc)
+    monkeypatch.setattr(basalt_mod, "_manager", lambda: mgr)
+    stopped: list[dict] = []
+
+    @contextlib.asynccontextmanager
+    async def _admission(wait_budget: float | None = None):
+        async def _stop() -> dict:
+            stopped.append({"ok": True})
+            return {"ok": True}
+
+        yield _stop
+
+    async def _occupied() -> bool:
+        return True
+
+    async def _up() -> dict:
+        return {"up": True}
+
+    monkeypatch.setattr(basalt_mod, "_port_answers", _occupied)
+    monkeypatch.setattr(strata, "status_strata", _up)
+    monkeypatch.setattr(strata, "admit_release", _admission)
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as caught:
+        await basalt_mod.ensure_basalt("qwen4-35b-a3b", wait_budget=5.0)
+
+    assert caught.value.code == basalt_mod.CODE_FOREIGN_ENGINE
+    assert stopped == [], "the refusal stopped the serving Strata engine"
+    assert proc.stop_calls == 0
+
+
+async def test_cancelling_the_request_while_it_drains_the_probe_propagates() -> None:
+    """A cancellation during the drain must not be reported as ``busy``.
+
+    The drain awaits the withdrawn probe; the probe's own CancelledError is expected
+    and swallowed, but a cancellation of the *requesting* task arriving in that window
+    must still propagate (caretaker#65 review 8).
+    """
+    lock = asyncio.Lock()
+    await lock.acquire()  # another operation holds it, so the probe queues
+    budget = AdmissionBudget(0, operation="test")
+
+    task = asyncio.create_task(budget.acquire(lock, holder=None, lock_label="test lock"))
+    await asyncio.sleep(0)  # the request is at its decision point
+    asyncio.get_running_loop().call_soon(task.cancel)  # lands while it drains
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert lock.locked(), "the holder lost the lock"
+    lock.release()
+    await asyncio.sleep(0)
+    assert not lock.locked(), "a cancelled probe acquired the lock afterwards"
+
+
 async def test_a_spent_budget_still_assumes_a_warm_strata_needs_evicting(
     monkeypatch: pytest.MonkeyPatch
 ) -> None:

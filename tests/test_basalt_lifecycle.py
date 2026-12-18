@@ -1038,6 +1038,9 @@ async def test_cancellation_while_cleaning_a_dead_launcher_still_escalates(monke
     monkeypatch.setattr(basalt_mod, "_port_answers", no_serves)
     monkeypatch.setattr(basalt_mod, "_group_alive", lambda: True)
     monkeypatch.setattr(basalt_mod, "_stop_tree", slow_stop)
+    # The persistent-conflict refusals now run before the cleanup, so this test needs
+    # the same launch double the other start tests use.
+    monkeypatch.setattr(basalt_mod, "_validate_launch", lambda: None)
     _patch_manager_admission(monkeypatch)
 
     dead = _FakeProcess(exits=True)

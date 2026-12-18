@@ -32,7 +32,7 @@ import time
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -498,9 +498,20 @@ class AdmissionBudget:
         release; draining it is what stops it from taking the lock later.
         """
         probe.cancel()
-        with suppress(asyncio.CancelledError):
+        current = asyncio.current_task()
+        try:
             if await probe:
                 lock.release()
+        except asyncio.CancelledError:
+            # Two different cancellations arrive here: the probe's own (expected — it
+            # holds nothing and is being withdrawn) and one of the REQUESTING task while
+            # it drains. The second must propagate: a cancelled request must never turn
+            # into a busy answer (caretaker#65 review 8).
+            if current is not None and current.cancelling():
+                raise
+        if current is not None and current.cancelling():
+            # Cancelled during the drain, after the probe reported: still a cancellation.
+            raise asyncio.CancelledError
 
     @asynccontextmanager
     async def hold(
