@@ -31,7 +31,7 @@ import sys
 import time
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -374,6 +374,22 @@ class LifecycleBusyError(RuntimeError):
         self.wait_budget = wait_budget
 
 
+#: How a lock's current holder is described: a fixed name, nothing, or a
+#: resolver read at refusal time. The resolver exists because a holder can be
+#: handed over while a request stays queued (an earlier waiter takes the lock
+#: from the operation this request first waited on), and a refusal that still
+#: names the old holder misidentifies what is blocking the caller.
+HolderLabel = str | None | Callable[[], str | None]
+
+#: Bounded attempt an ALREADY EXPIRED budget still gets, so a lock nobody holds
+#: can be taken (that needs no wait) without ever queueing: ``asyncio.Lock`` is
+#: fair, so right after a release the lock reads unlocked while the woken waiter
+#: has priority, and only a bounded attempt can tell those two states apart
+#: without mirroring asyncio's private waiter internals. Not a wait allowance:
+#: it bounds the attempt, never lets the request wait for another operation.
+_FREE_LOCK_ATTEMPT_SECONDS = 0.05
+
+
 class AdmissionBudget:
     """One request's whole admission budget, shared by every lock it must take.
 
@@ -405,58 +421,62 @@ class AdmissionBudget:
         return max(0.0, self._deadline - time.monotonic())
 
     async def acquire(
-        self, lock: asyncio.Lock, *, holder: str | None, lock_label: str
+        self, lock: asyncio.Lock, *, holder: HolderLabel, lock_label: str
     ) -> None:
         """Take ``lock`` with what is left of the budget, or refuse.
 
         ``holder`` names what is in flight (``None`` when the acquisition does
-        not label itself) and ``lock_label`` what the lock protects; both appear
-        in the refusal and in the log lines. Raises :class:`LifecycleBusyError`
-        when the budget expires first — nothing was attempted in that case. A
-        cancellation is not a budget expiry and propagates.
+        not label itself) or is a resolver read *at refusal time* — a holder
+        handoff while this request stays queued must be named correctly, not as
+        the operation that held the lock when the request arrived.
+        ``lock_label`` names what the lock protects; both appear in the refusal
+        and in the log lines. Raises :class:`LifecycleBusyError` when the budget
+        expires first — nothing was attempted in that case. A cancellation is
+        not a budget expiry and propagates.
         """
         remaining = self.remaining()
         if remaining is None:
             await lock.acquire()
             return
+        if remaining <= 0 and lock.locked():
+            # Nothing left and the lock is held: refuse without an attempt.
+            raise self._busy(holder, lock_label, 0.0)
+        # ONE bounded attempt, also when the budget is spent — because
+        # ``asyncio.Lock`` is FAIR: right after a ``release()`` the lock reads
+        # unlocked while the woken waiter already holds priority, and a plain
+        # ``acquire()`` here would queue behind it for the whole operation that
+        # waiter is about to run. An expired budget may still take a lock nobody
+        # holds (that needs no wait), so a genuinely free lock is taken inside
+        # this slice, and priority cannot turn into an unbounded wait.
+        attempt = remaining if remaining > 0 else _FREE_LOCK_ATTEMPT_SECONDS
         queued_at = time.monotonic() if lock.locked() else None
         if queued_at is not None:
             logger.info(
                 "lifecycle: %s is waiting for %s to release the %s "
                 "(budget %gs left)",
                 self.operation,
-                holder or "an unlabeled operation",
+                self._label(holder),
                 lock_label,
                 round(remaining, 3),
             )
-        if remaining <= 0:
-            # No budget left: never queue. ``asyncio.wait_for(coro, 0)`` cannot
-            # express this — it cancels the acquire before it runs, so even a
-            # FREE lock would be reported as busy.
-            if lock.locked():
-                raise self._busy(holder, lock_label, 0.0)
-            await lock.acquire()
-            return
         try:
-            await asyncio.wait_for(lock.acquire(), remaining)
+            await asyncio.wait_for(lock.acquire(), attempt)
         except TimeoutError as exc:
-            if lock.locked():
-                raise self._busy(holder, lock_label, remaining) from exc
-            # Released exactly at the deadline: take it rather than refusing a
-            # request that would now be served immediately.
-            await lock.acquire()
+            # No fallback acquire: whatever the lock looks like now, this request
+            # has spent its allowance and must not start waiting again.
+            raise self._busy(holder, lock_label, max(remaining, 0.0)) from exc
         if queued_at is not None:
             logger.info(
                 "lifecycle: %s acquired the %s after %.1fs; %s released it",
                 self.operation,
                 lock_label,
                 time.monotonic() - queued_at,
-                holder or "an unlabeled operation",
+                self._label(holder),
             )
 
     @asynccontextmanager
     async def hold(
-        self, lock: asyncio.Lock, *, holder: str | None, lock_label: str
+        self, lock: asyncio.Lock, *, holder: HolderLabel, lock_label: str
     ) -> AsyncIterator[None]:
         """Hold ``lock`` under this budget for the body's duration."""
         await self.acquire(lock, holder=holder, lock_label=lock_label)
@@ -465,10 +485,18 @@ class AdmissionBudget:
         finally:
             lock.release()
 
+    @staticmethod
+    def _label(holder: HolderLabel) -> str | None:
+        """Read ``holder`` now (a resolver, not the snapshot from request entry)."""
+        return holder() if callable(holder) else holder
+
     def _busy(
-        self, holder: str | None, lock_label: str, wait_budget: float
+        self, holder: HolderLabel, lock_label: str, wait_budget: float
     ) -> LifecycleBusyError:
         """Build and log the refusal for a lock that stayed held past the budget."""
+        # Resolved at refusal time: when an earlier waiter took over from the
+        # operation this request first queued behind, THAT is what blocks it.
+        resolved = self._label(holder)
         # Milliseconds are plenty for a diagnostic and keep "0.02s" readable
         # instead of "0.0199912s" — the deadline started a few microseconds ago.
         wait_budget = round(wait_budget, 3)
@@ -477,14 +505,14 @@ class AdmissionBudget:
             "refusing with lifecycle_busy",
             self.operation,
             wait_budget,
-            holder or "an unlabeled operation",
+            resolved or "an unlabeled operation",
             lock_label,
         )
         return LifecycleBusyError(
             f"{self.operation} was not started: "
-            f"{holder or 'another lifecycle operation'} holds the {lock_label} "
+            f"{resolved or 'another lifecycle operation'} holds the {lock_label} "
             f"(wait budget {wait_budget:g}s)",
-            holder=holder,
+            holder=resolved,
             wait_budget=wait_budget,
         )
 
@@ -2620,6 +2648,16 @@ class Caretaker:
         raise _strata_engine_refusal(model_name, probe.verdict)
 
     # ------------------------------------------------------------- orchestrator
+    def _current_lifecycle_holder(self) -> str | None:
+        """The operation holding the lifecycle lock RIGHT NOW (``None`` = unknown).
+
+        A resolver rather than a snapshot: a request that queued behind ``A`` can
+        still be waiting when ``A`` finishes and an earlier waiter ``B`` takes
+        over. The refusal must name ``B`` — the operation that actually blocks
+        the caller — not ``A`` (caretaker#65 review round 2).
+        """
+        return self._lifecycle_holder if self._lifecycle_lock.locked() else None
+
     @asynccontextmanager
     async def _hold_lifecycle(
         self, operation: str, *, wait_budget: float | None = None
@@ -2642,14 +2680,14 @@ class Caretaker:
         showed the switch and nothing else.
 
         ``operation`` is recorded as the holder, so a refusal can name the
-        operation in flight. Only the acquisition is bounded: what the lock
-        protects and how long the operation itself may take are unchanged.
+        operation in flight — resolved at refusal time, so a holder handoff is
+        named correctly. Only the acquisition is bounded: what the lock protects
+        and how long the operation itself may take are unchanged.
         """
         lock = self._lifecycle_lock
-        holder = self._lifecycle_holder if lock.locked() else None
         await AdmissionBudget(wait_budget, operation=operation).acquire(
             lock,
-            holder=holder,
+            holder=self._current_lifecycle_holder,
             lock_label="lifecycle lock",
         )
         self._lifecycle_holder = operation

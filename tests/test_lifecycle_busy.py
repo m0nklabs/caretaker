@@ -786,3 +786,87 @@ async def test_a_basalt_ensure_charges_the_strata_eviction_to_the_budget(
     assert len(seen) == 1
     assert seen[0] is not None
     assert seen[0] < 5.0
+
+
+# ------------------------------------- review round 2: fairness and holder identity
+# Two more verified findings on the admission guard itself: an expired budget
+# could still enter a blocking acquire (asyncio locks are fair: unlocked does
+# not mean free), and the refusal named the holder from request entry instead of
+# the operation holding the lock at refusal time.
+
+async def test_an_expired_budget_never_queues_behind_an_awakened_waiter() -> None:
+    """Unlocked is not free: a woken waiter may already own the lock.
+
+    ``Lock.release()`` sets the lock unlocked and only *schedules* the woken
+    waiter, so a request that arrives in that window sees an unlocked lock that
+    already has a queued owner. A plain ``acquire()`` then waits for that
+    owner's whole operation — unbounded — which is exactly what an expired
+    budget must never do.
+    """
+    lock = asyncio.Lock()
+    await lock.acquire()  # "A" holds it
+    waiter_holds = asyncio.Event()
+
+    async def _waiter() -> None:
+        async with lock:  # queued behind A; inherits priority when A releases
+            waiter_holds.set()
+            await asyncio.sleep(0.6)  # a long operation, bounded by this test
+
+    waiter_task = asyncio.create_task(_waiter())
+    await asyncio.sleep(0)  # let the waiter enqueue
+    lock.release()  # A releases: unlocked NOW, but the waiter already has priority
+
+    budget = AdmissionBudget(0, operation="test")
+    started = time.monotonic()
+    try:
+        with pytest.raises(LifecycleBusyError) as caught:
+            await budget.acquire(lock, holder=None, lock_label="test lock")
+        elapsed = time.monotonic() - started
+    finally:
+        await waiter_task
+
+    assert elapsed < 0.5, (
+        f"an expired budget inherited the waiter's wait ({elapsed:.3f}s)"
+    )
+    assert caught.value.holder is None
+    assert waiter_holds.is_set(), "the waiter must have taken the lock"
+
+
+async def test_the_refusal_names_the_operation_holding_the_lock_at_refusal_time(
+    tmp_path: Path, patch_paths: None
+) -> None:
+    """A holder handoff while the request stays queued must be named correctly.
+
+    ``switch_model model-a`` holds the lock when the request arrives; it finishes
+    and the earlier waiter ``switch_model model-b`` takes over before the budget
+    expires. Naming ``A`` — the snapshot from request entry — would tell the
+    caller that an operation which is already gone is in its way.
+    """
+    mgr, _proc = _manager(tmp_path)
+
+    holder_a = mgr._hold_lifecycle("switch_model model-a")
+    await holder_a.__aenter__()
+    b_holds = asyncio.Event()
+    b_done = asyncio.Event()
+
+    async def _hold_b() -> None:
+        async with mgr._hold_lifecycle("switch_model model-b"):
+            b_holds.set()
+            await b_done.wait()
+
+    b_task = asyncio.create_task(_hold_b())
+    await asyncio.sleep(0)  # B queues behind A
+    request = asyncio.create_task(mgr.switch_model("minimal", wait_budget=0.4))
+    await asyncio.sleep(0)  # the request queues behind B
+
+    try:
+        await holder_a.__aexit__(None, None, None)  # A finishes: B takes over
+        await asyncio.wait_for(b_holds.wait(), timeout=1.0)
+        with pytest.raises(LifecycleBusyError) as caught:
+            await request
+    finally:
+        b_done.set()
+        await b_task
+
+    assert caught.value.holder == "switch_model model-b"
+    assert "switch_model model-b" in str(caught.value)
