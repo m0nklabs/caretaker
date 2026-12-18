@@ -1401,7 +1401,8 @@ def _strata(monkeypatch, order, *, up=True, fail=False, probe=None):
     async def status_strata():
         return {"up": up}
 
-    async def release_strata():
+    async def release_strata(*_args: object, **_kwargs: object):
+        # Takes the ensure's remaining admission budget (caretaker#65).
         if probe is not None:
             probe()
         if fail:

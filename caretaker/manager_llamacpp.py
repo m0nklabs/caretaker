@@ -374,6 +374,121 @@ class LifecycleBusyError(RuntimeError):
         self.wait_budget = wait_budget
 
 
+class AdmissionBudget:
+    """One request's whole admission budget, shared by every lock it must take.
+
+    Created once at request entry (caretaker#65): a cold engine ensure takes its
+    own surface lock *and* the llama lifecycle lock, and a request queued behind
+    another one must not be granted a fresh budget per stage — that turns one
+    bounded wait into ``N * budget`` for the N-th waiter, which is the very
+    unbounded admission the lock policy exists to remove. Every stage may spend
+    only what :meth:`remaining` says is left, so the whole request stays inside
+    the budget it was admitted with.
+
+    ``seconds=None`` means unbounded: internal callers with no client deadline
+    (watchdog recovery, the Comfy eviction hook, a release) keep the historical
+    wait. ``0`` never waits — the fail-fast policy.
+    """
+
+    def __init__(self, seconds: float | None, *, operation: str) -> None:
+        #: Name of the request this budget belongs to (``ensure_strata``, …).
+        self.operation = operation
+        # A monotonic deadline fixed at entry; ``None`` = unbounded.
+        self._deadline = (
+            None if seconds is None else time.monotonic() + max(seconds, 0.0)
+        )
+
+    def remaining(self) -> float | None:
+        """Seconds this request may still spend waiting (``None`` = unbounded)."""
+        if self._deadline is None:
+            return None
+        return max(0.0, self._deadline - time.monotonic())
+
+    async def acquire(
+        self, lock: asyncio.Lock, *, holder: str | None, lock_label: str
+    ) -> None:
+        """Take ``lock`` with what is left of the budget, or refuse.
+
+        ``holder`` names what is in flight (``None`` when the acquisition does
+        not label itself) and ``lock_label`` what the lock protects; both appear
+        in the refusal and in the log lines. Raises :class:`LifecycleBusyError`
+        when the budget expires first — nothing was attempted in that case. A
+        cancellation is not a budget expiry and propagates.
+        """
+        remaining = self.remaining()
+        if remaining is None:
+            await lock.acquire()
+            return
+        queued_at = time.monotonic() if lock.locked() else None
+        if queued_at is not None:
+            logger.info(
+                "lifecycle: %s is waiting for %s to release the %s "
+                "(budget %gs left)",
+                self.operation,
+                holder or "an unlabeled operation",
+                lock_label,
+                round(remaining, 3),
+            )
+        if remaining <= 0:
+            # No budget left: never queue. ``asyncio.wait_for(coro, 0)`` cannot
+            # express this — it cancels the acquire before it runs, so even a
+            # FREE lock would be reported as busy.
+            if lock.locked():
+                raise self._busy(holder, lock_label, 0.0)
+            await lock.acquire()
+            return
+        try:
+            await asyncio.wait_for(lock.acquire(), remaining)
+        except TimeoutError as exc:
+            if lock.locked():
+                raise self._busy(holder, lock_label, remaining) from exc
+            # Released exactly at the deadline: take it rather than refusing a
+            # request that would now be served immediately.
+            await lock.acquire()
+        if queued_at is not None:
+            logger.info(
+                "lifecycle: %s acquired the %s after %.1fs; %s released it",
+                self.operation,
+                lock_label,
+                time.monotonic() - queued_at,
+                holder or "an unlabeled operation",
+            )
+
+    @asynccontextmanager
+    async def hold(
+        self, lock: asyncio.Lock, *, holder: str | None, lock_label: str
+    ) -> AsyncIterator[None]:
+        """Hold ``lock`` under this budget for the body's duration."""
+        await self.acquire(lock, holder=holder, lock_label=lock_label)
+        try:
+            yield
+        finally:
+            lock.release()
+
+    def _busy(
+        self, holder: str | None, lock_label: str, wait_budget: float
+    ) -> LifecycleBusyError:
+        """Build and log the refusal for a lock that stayed held past the budget."""
+        # Milliseconds are plenty for a diagnostic and keep "0.02s" readable
+        # instead of "0.0199912s" — the deadline started a few microseconds ago.
+        wait_budget = round(wait_budget, 3)
+        logger.warning(
+            "lifecycle: %s gave up after a %gs budget — %s still holds the %s; "
+            "refusing with lifecycle_busy",
+            self.operation,
+            wait_budget,
+            holder or "an unlabeled operation",
+            lock_label,
+        )
+        return LifecycleBusyError(
+            f"{self.operation} was not started: "
+            f"{holder or 'another lifecycle operation'} holds the {lock_label} "
+            f"(wait budget {wait_budget:g}s)",
+            holder=holder,
+            wait_budget=wait_budget,
+        )
+
+
 def _strata_surface():
     """Return the Strata lifecycle surface, imported on use.
 
@@ -2511,43 +2626,32 @@ class Caretaker:
     ) -> AsyncIterator[None]:
         """Hold the lifecycle lock as ``operation``, optionally with a bounded wait.
 
-        ``wait_budget`` is the admission policy of a concurrent ensure
-        (caretaker#65): the request waits at most that long for the lock and is
-        then refused with :class:`LifecycleBusyError`, a served and explainable
-        answer, instead of queueing silently behind a model switch until the
-        caller's own deadline expires and it reports a transport error. ``None``
-        keeps the historical unbounded wait — what the internal callers
-        (watchdog recovery, the Comfy eviction hook) need, since they have no
-        client deadline to protect. ``0`` never queues: a held lock is refused
-        immediately.
+        ``wait_budget`` is what the caller's request has left of its admission
+        budget (:class:`AdmissionBudget`), and it is spent on this one
+        acquisition: past it the request is refused with
+        :class:`LifecycleBusyError`, a served and explainable answer, instead of
+        queueing silently behind a model switch until the caller's own deadline
+        expires and it reports a transport error. ``None`` keeps the historical
+        unbounded wait — what the internal callers (watchdog recovery, the Comfy
+        eviction hook) need, since they have no client deadline to protect.
+        ``0`` never queues: a held lock is refused immediately.
 
-        The wait is logged either way — one line when it starts, one when it is
-        served or given up — because "a request was waiting" is the evidence the
-        daemon was missing in the 2026-12-09 incident: its journal showed the
-        switch and nothing else.
+        The wait and its outcome are logged (see
+        :meth:`AdmissionBudget.acquire`), because "a request was waiting" is the
+        evidence the daemon was missing in the 2026-12-09 incident: its journal
+        showed the switch and nothing else.
 
         ``operation`` is recorded as the holder, so a refusal can name the
         operation in flight. Only the acquisition is bounded: what the lock
         protects and how long the operation itself may take are unchanged.
         """
         lock = self._lifecycle_lock
-        waited_for = self._lifecycle_holder if lock.locked() else None
-        queued_at = time.monotonic() if lock.locked() else None
-        if queued_at is not None:
-            logger.info(
-                "lifecycle: %s is waiting for %s to release the lifecycle lock%s",
-                operation,
-                waited_for or "an unlabeled operation",
-                "" if wait_budget is None else f" (budget {wait_budget:g}s)",
-            )
-        await self._acquire_lifecycle(operation, wait_budget=wait_budget)
-        if queued_at is not None:
-            logger.info(
-                "lifecycle: %s acquired the lock after %.1fs; %s released it",
-                operation,
-                time.monotonic() - queued_at,
-                waited_for or "an unlabeled operation",
-            )
+        holder = self._lifecycle_holder if lock.locked() else None
+        await AdmissionBudget(wait_budget, operation=operation).acquire(
+            lock,
+            holder=holder,
+            lock_label="lifecycle lock",
+        )
         self._lifecycle_holder = operation
         try:
             yield
@@ -2556,46 +2660,6 @@ class Caretaker:
             # one must never be reported as the same operation.
             self._lifecycle_holder = None
             lock.release()
-
-    async def _acquire_lifecycle(
-        self, operation: str, *, wait_budget: float | None
-    ) -> None:
-        """Acquire the lifecycle lock, bounded by ``wait_budget`` when it is given."""
-        lock = self._lifecycle_lock
-        if wait_budget is None:
-            await lock.acquire()
-            return
-        if wait_budget <= 0:
-            # The fail-fast policy. ``asyncio.wait_for(coro, 0)`` cannot express
-            # it: it cancels the wrapped acquire before that acquire ever runs,
-            # so even a FREE lock would be reported as busy.
-            if lock.locked():
-                raise self._lifecycle_busy(operation, wait_budget)
-            await lock.acquire()
-            return
-        try:
-            await asyncio.wait_for(lock.acquire(), wait_budget)
-        except TimeoutError as exc:
-            # A cancellation (client gone, shutdown) is NOT converted: it
-            # propagates from here and nothing was attempted.
-            raise self._lifecycle_busy(operation, wait_budget) from exc
-
-    def _lifecycle_busy(self, operation: str, wait_budget: float) -> LifecycleBusyError:
-        """Build and log the typed refusal for a lifecycle lock that stayed held."""
-        holder = self._lifecycle_holder
-        logger.warning(
-            "lifecycle: %s gave up after a %gs budget — %s still holds the "
-            "lifecycle lock; refusing with lifecycle_busy",
-            operation,
-            wait_budget,
-            holder or "an unlabeled operation",
-        )
-        return LifecycleBusyError(
-            f"{operation} was not started: {holder or 'another lifecycle operation'} "
-            f"holds the lifecycle lock (wait budget {wait_budget:g}s)",
-            holder=holder,
-            wait_budget=wait_budget,
-        )
 
     async def switch_model(
         self,

@@ -279,8 +279,12 @@ async def _run_watcher(seconds: float) -> None:
 # ------------------------------------------------------- exclusivity (hard rule)
 
 
-async def _noop() -> None:
-    """Await-free stand-in for a lifecycle call the test is not about."""
+async def _noop(*_args: object, **_kwargs: object) -> None:
+    """Await-free stand-in for a lifecycle call the test is not about.
+
+    Permissive signature: it replaces both ``_release_basalt(budget)`` and the
+    engine surfaces that take a request-scoped admission budget (caretaker#65).
+    """
 
 
 async def test_ensure_unloads_llama_before_starting_strata(monkeypatch):
@@ -1300,7 +1304,7 @@ async def test_ensure_releases_basalt_before_starting_strata(monkeypatch):
 
     from caretaker import basalt as basalt_mod
 
-    async def _release() -> dict:
+    async def _release(*_args: object, **_kwargs: object) -> dict:
         order.append("basalt_release")
         return {"ok": True}
 
@@ -1322,7 +1326,7 @@ async def test_ensure_refuses_to_start_when_the_basalt_release_fails(monkeypatch
 
     from caretaker import basalt as basalt_mod
 
-    async def _release() -> dict:
+    async def _release(*_args: object, **_kwargs: object) -> dict:
         raise RuntimeError("SIGKILL never reached the tree")
 
     monkeypatch.setattr(basalt_mod, "release_basalt", _release)
@@ -1348,7 +1352,7 @@ async def test_a_host_without_basalt_still_starts_strata(monkeypatch):
 
     from caretaker import basalt as basalt_mod
 
-    async def _release() -> dict:
+    async def _release(*_args: object, **_kwargs: object) -> dict:
         raise basalt_mod.BasaltLifecycleError("no config", code=basalt_mod.CODE_NOT_CONFIGURED)
 
     monkeypatch.setattr(basalt_mod, "release_basalt", _release)

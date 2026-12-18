@@ -142,7 +142,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .manager_llamacpp import LifecycleBusyError, parse_model_id
+from .manager_llamacpp import AdmissionBudget, LifecycleBusyError, parse_model_id
 from .manager_strata import (
     StrataAlreadyRunningError,
     StrataConfigError,
@@ -1307,7 +1307,7 @@ def _preflight_launch(proc) -> None:
         builder()
 
 
-async def _unload_llama(wait_budget: float | None = None) -> None:
+async def _unload_llama(budget: AdmissionBudget | None = None) -> None:
     """Unload the caretaker's llama-server — unconditionally, before any start.
 
     Not a policy switch: there is no env var that turns this off, because the
@@ -1316,12 +1316,14 @@ async def _unload_llama(wait_budget: float | None = None) -> None:
     working host fail differently. ``unload()`` is idempotent, so the no-model
     case is free.
 
-    ``wait_budget`` is the ensure's admission budget for the llama lifecycle
-    lock (caretaker#65): a model switch may hold that lock for minutes, and this
-    start must answer "busy, retry" rather than queue past the caller's deadline.
-    The refusal is re-raised as :class:`~caretaker.manager_llamacpp.LifecycleBusyError`
-    — not wrapped into ``strata_unload_failed`` — because nothing was unloaded
-    and nothing failed: the llama lifecycle was simply in use.
+    ``budget`` is the ensure's request-scoped admission budget (caretaker#65):
+    only what is LEFT of it goes to the llama lifecycle lock, because this
+    surface lock has already spent part of the request's allowance. A model
+    switch may hold that lock for minutes, and this start must answer "busy,
+    retry" rather than queue past the caller's deadline. The refusal is
+    re-raised as :class:`~caretaker.manager_llamacpp.LifecycleBusyError` — not
+    wrapped into ``strata_unload_failed`` — because nothing was unloaded and
+    nothing failed: the llama lifecycle was simply in use.
     """
     # Resolved outside the ``try``: a missing accessor is already a typed refusal,
     # and wrapping it would bury that message under "did not unload".
@@ -1332,7 +1334,9 @@ async def _unload_llama(wait_budget: float | None = None) -> None:
     # never waits on, gates on or refuses because of it.
     await _record_vram_before_unload()
     try:
-        await manager.unload(wait_budget=wait_budget)
+        await manager.unload(
+            wait_budget=None if budget is None else budget.remaining()
+        )
     except LifecycleBusyError:
         raise
     except Exception as exc:  # any failure means the engine may still be running
@@ -1342,7 +1346,7 @@ async def _unload_llama(wait_budget: float | None = None) -> None:
         ) from exc
 
 
-async def _release_basalt() -> None:
+async def _release_basalt(budget: AdmissionBudget | None = None) -> None:
     """Release a warm Basalt engine before a Strata start.
 
     The mirror direction of basalt's own exclusivity rule, and deliberately not the
@@ -1359,11 +1363,22 @@ async def _release_basalt() -> None:
 
     So: the engine that cannot share refuses; the engine that can share is evicted when
     something that needs the whole card is asked for.
+
+    ``budget`` is the ensure's request-scoped admission budget: waiting for
+    basalt's surface lock spends what is left of it (caretaker#65). A basalt
+    operation that is still running past the budget is answered with the typed
+    :class:`~caretaker.manager_llamacpp.LifecycleBusyError` — "busy, retry" is
+    the honest answer, and it is strictly better than the
+    ``strata_unload_failed`` this used to flatten every wait into.
     """
     from . import basalt as _basalt
 
     try:
-        await _basalt.release_basalt()
+        await _basalt.release_basalt(
+            wait_budget=None if budget is None else budget.remaining()
+        )
+    except LifecycleBusyError:
+        raise
     except _basalt.BasaltLifecycleError as exc:
         if exc.code == _basalt.CODE_NOT_CONFIGURED:
             # A host that has never run basalt must still be able to run Strata.
@@ -1495,19 +1510,28 @@ async def ensure_strata(
     a refused start never costs this host its chat engine. A start that misses its
     wake budget is stopped again before the error is raised.
 
-    ``wait_budget`` bounds the wait for the llama lifecycle lock that the eviction
-    in front of this start needs (caretaker#65). A model switch holds it for
-    minutes, so :class:`~caretaker.manager_llamacpp.LifecycleBusyError` escapes
-    unwrapped — as a *busy* answer, not as a start failure — and the route turns
-    it into ``409 lifecycle_busy`` with ``Retry-After``. ``None`` keeps the
-    historical unbounded wait for callers without a client deadline.
+    ``wait_budget`` is the whole admission allowance of this request
+    (caretaker#65), and **one** budget covers every lock it must take: this
+    surface's own lock, basalt's (the eviction), and the llama lifecycle lock.
+    A queued request therefore waits its budget in total, never a fresh budget
+    per stage — the second waiter behind a switch would otherwise wait its own
+    budget on the surface lock *and* another on the llama lock. Lock waits that
+    outlive the budget raise :class:`~caretaker.manager_llamacpp.LifecycleBusyError`,
+    which escapes unwrapped (a *busy* answer, not a start failure) and which the
+    route turns into ``409 lifecycle_busy`` with ``Retry-After``. ``None`` keeps
+    the historical unbounded wait for callers without a client deadline.
     """
-    async with _lifecycle_lock:
-        return await _ensure_locked(model, wait_budget=wait_budget)
+    budget = AdmissionBudget(wait_budget, operation="ensure_strata")
+    async with budget.hold(
+        _lifecycle_lock,
+        holder="another strata lifecycle operation",
+        lock_label="strata lifecycle lock",
+    ):
+        return await _ensure_locked(model, budget=budget)
 
 
 async def _ensure_locked(
-    model: str | None = None, *, wait_budget: float | None = None
+    model: str | None = None, *, budget: AdmissionBudget | None = None
 ) -> dict:
     global _launch_build, _owns_engine
     # Resolve before every short-cut: a request the surface cannot honour must get
@@ -1546,7 +1570,7 @@ async def _ensure_locked(
     # Both evictions run here, after the launch spec is validated and while
     # ``_lifecycle_lock`` is held — deliberately, because getting this wrong costs
     # the host a working engine for a start that was never going to happen.
-    await _unload_llama(wait_budget)
+    await _unload_llama(budget)
     # ⚠ ONE LEG OF A CYCLE. This call holds ``_lifecycle_lock`` and takes basalt's
     # ``_lock``. Do NOT make basalt evict strata in return until the ordering lock
     # agreed in caretaker#74 exists: basalt's ensure would then hold its lock and ask
@@ -1559,7 +1583,7 @@ async def _ensure_locked(
     # lock held. That is caretaker#65 bounded by basalt's load rather than unbounded —
     # smaller, same family, and it disappears when the eviction moves under the
     # ordering lock.
-    await _release_basalt()
+    await _release_basalt(budget)
 
     # Which build this start runs is decided now, before the spawn: the readiness
     # wait below can take a minute, and an upgrade landing in it must not be
@@ -1614,15 +1638,28 @@ async def _ensure_locked(
     return {**_snapshot(up=True), "ok": True, "already_running": False}
 
 
-async def release_strata() -> dict:
+async def release_strata(*, wait_budget: float | None = None) -> dict:
     """Stop the Strata engine (freeing its VRAM); idempotent and lock-serialized.
 
     Waits for an in-flight ensure instead of racing it: stopping an engine that
     is still being launched is answered by the adapter with a conflict, and a
     conflict tells the caller nothing about the engine. ``stop()`` drains the
     process group within the adapter's own budget.
+
+    ``wait_budget`` bounds that wait (caretaker#65). ``basalt`` passes what is
+    left of its ensure's admission budget, so a release it asks for as part of a
+    start cannot wait for longer than the caller allows; past it the release
+    raises :class:`~caretaker.manager_llamacpp.LifecycleBusyError` instead of
+    queueing. ``None`` (the release route, the idle watcher, the Comfy eviction
+    hook) keeps the historical wait.
     """
-    async with _lifecycle_lock:
+    async with AdmissionBudget(
+        wait_budget, operation="release_strata"
+    ).hold(
+        _lifecycle_lock,
+        holder="another strata lifecycle operation",
+        lock_label="strata lifecycle lock",
+    ):
         return await _stop_locked()
 
 

@@ -50,7 +50,7 @@ from typing import Any
 
 import httpx
 
-from .manager_llamacpp import LifecycleBusyError
+from .manager_llamacpp import AdmissionBudget, LifecycleBusyError
 
 logger = logging.getLogger("caretaker.basalt")
 
@@ -875,7 +875,7 @@ async def _refuse_if_strata_warm() -> None:
     )
 
 
-async def _release_strata_before_start() -> None:
+async def _release_strata_before_start(budget: AdmissionBudget | None = None) -> None:
     """Release a warm Strata engine before this start — outside the module lock.
 
     Strata needs both cards, so it cannot stay while basalt allocates. But the release
@@ -896,6 +896,13 @@ async def _release_strata_before_start() -> None:
     - the launch spec is invalid: a config error must not take the host's other engine
       down for a start that was never going to happen;
     - strata is not reachable or not up: nothing to release.
+
+    ``budget`` is this ensure's request-scoped admission budget (caretaker#65):
+    waiting for strata's surface lock spends what is left of it. A strata
+    lifecycle operation still running past the budget raises
+    :class:`~caretaker.manager_llamacpp.LifecycleBusyError`, which is deliberately
+    NOT swallowed like the refusals above: "busy, retry" is the truthful answer
+    for a request that could not establish the engine is gone in time.
     """
     from . import strata as _strata
 
@@ -917,26 +924,34 @@ async def _release_strata_before_start() -> None:
     if not snapshot.get("up"):
         return
     try:
-        await _strata.release_strata()
+        await _strata.release_strata(
+            wait_budget=None if budget is None else budget.remaining()
+        )
+    except LifecycleBusyError:
+        raise
     except _strata.StrataLifecycleError:
         # A strata that will not release is the in-lock refusal's problem: it answers
         # with the typed conflict instead of this function guessing a second message.
         return
 
 
-async def _unload_llama(wait_budget: float | None = None) -> None:
+async def _unload_llama(budget: AdmissionBudget | None = None) -> None:
     """Unload llama-server before a start: the overlap does not fit.
 
-    ``wait_budget`` is the ensure's admission budget for the llama lifecycle lock
-    (caretaker#65): a model switch may hold it for minutes, and this start must
-    answer "busy, retry" rather than queue past the caller's deadline.
+    ``budget`` is this ensure's request-scoped admission budget (caretaker#65):
+    only what is LEFT of it goes to the llama lifecycle lock, because this
+    module's own lock and the strata eviction have already spent part of the
+    request's allowance. A model switch may hold that lock for minutes, and this
+    start must answer "busy, retry" rather than queue past the caller's deadline.
     ``LifecycleBusyError`` is re-raised as itself — nothing was unloaded, so
     wrapping it into ``basalt_stop_failed`` would report a failure that did not
     happen.
     """
     manager = _manager()
     try:
-        await manager.unload(wait_budget=wait_budget)
+        await manager.unload(
+            wait_budget=None if budget is None else budget.remaining()
+        )
     except LifecycleBusyError:
         raise
     except Exception as exc:
@@ -1053,17 +1068,27 @@ async def ensure_basalt(
     Serialised by a module lock so two concurrent callers cannot both spawn a tree —
     the failure mode that leaves one orphaned group holding the VRAM.
 
-    ``wait_budget`` bounds the wait for the llama lifecycle lock that the eviction
-    in front of this start needs (caretaker#65): a model switch holds it for
-    minutes, so :class:`~caretaker.manager_llamacpp.LifecycleBusyError` escapes
-    unwrapped — a busy answer, not a start failure — and the route turns it into
+    ``wait_budget`` is the whole admission allowance of this request
+    (caretaker#65), and **one** budget covers every lock it must take: strata's
+    (the eviction in front of the start), this module's own, and the llama
+    lifecycle lock. A queued request therefore waits its budget in total, never
+    a fresh budget per stage. Lock waits that outlive it raise
+    :class:`~caretaker.manager_llamacpp.LifecycleBusyError`, which escapes
+    unwrapped (a busy answer, not a start failure) and which the route turns into
     ``409 lifecycle_busy`` with ``Retry-After``. ``None`` keeps the historical
     unbounded wait for callers without a client deadline.
     """
     global _owns_engine, _served_model, _last_use, _ready, _process, _capture_task
     global _pgid, _anchor_seen, _launch_version, _launch_version_known
-    await _release_strata_before_start()
-    async with _lock:
+    budget = AdmissionBudget(wait_budget, operation="ensure_basalt")
+    # The strata eviction comes first, outside this module's lock: the reverse
+    # order is the deadlock documented on ``_release_strata_before_start``.
+    await _release_strata_before_start(budget)
+    async with budget.hold(
+        _lock,
+        holder="another basalt lifecycle operation",
+        lock_label="basalt lifecycle lock",
+    ):
         # Reconcile *before* the readiness branch: a dead tree whose group is gone must
         # not lend its ownership, and its latched anchor must not vouch for whatever
         # answers on the port next.
@@ -1113,7 +1138,7 @@ async def ensure_basalt(
 
         _validate_launch()
         await _refuse_if_strata_warm()
-        await _unload_llama(wait_budget)
+        await _unload_llama(budget)
 
         # Which build this start runs is decided now, before the spawn: the readiness
         # wait below can take minutes, and an upgrade landing in it must not be frozen
@@ -1204,15 +1229,27 @@ async def _wait_until_ready() -> bool:
     return False
 
 
-async def release_basalt() -> dict[str, Any]:
+async def release_basalt(*, wait_budget: float | None = None) -> dict[str, Any]:
     """Stop the engine this caretaker owns; refuse to touch a foreign one.
 
     The stop runs as a shielded task and is waited for even when the *caller* is
     cancelled. A half-finished escalation (SIGTERM sent, SIGKILL never reached) would
     hand the lock back while a wedged engine still holds its VRAM, and with the idle
     release disabled nothing would ever come back for it.
+
+    ``wait_budget`` bounds the wait for the module lock (caretaker#65). ``strata``
+    passes what is left of its ensure's admission budget, so an eviction it asks
+    for as part of a start cannot outlive the caller's allowance; past it the
+    release raises
+    :class:`~caretaker.manager_llamacpp.LifecycleBusyError` instead of queueing.
+    ``None`` (the release route, the idle watcher, the Comfy eviction hook) keeps
+    the historical wait.
     """
-    async with _lock:
+    async with AdmissionBudget(wait_budget, operation="release_basalt").hold(
+        _lock,
+        holder="another basalt lifecycle operation",
+        lock_label="basalt lifecycle lock",
+    ):
         return await _await_shielded(_release_locked())
 
 

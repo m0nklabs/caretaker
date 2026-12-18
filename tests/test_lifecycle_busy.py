@@ -46,7 +46,11 @@ import httpx
 import pytest
 from caretaker import basalt as basalt_mod
 from caretaker import server, strata
-from caretaker.manager_llamacpp import Caretaker, LifecycleBusyError
+from caretaker.manager_llamacpp import (
+    AdmissionBudget,
+    Caretaker,
+    LifecycleBusyError,
+)
 
 from test_phase_a import FakeServerProcess, _make_manager
 from test_phase_a import patch_paths as patch_paths  # noqa: PLC0414 - fixture reuse
@@ -495,7 +499,11 @@ async def test_strata_ensure_hands_its_budget_to_the_llama_unload(
     with pytest.raises(LifecycleBusyError):
         await strata.ensure_strata(wait_budget=12.5)
 
-    assert seen == [12.5]
+    # Only what is LEFT of the request's budget reaches the llama stage: the
+    # surface lock has already spent part of it (caretaker#65 review).
+    assert len(seen) == 1
+    assert seen[0] is not None
+    assert 12.0 <= seen[0] < 12.5
 
 
 async def test_basalt_ensure_hands_its_budget_to_the_llama_unload(
@@ -516,7 +524,10 @@ async def test_basalt_ensure_hands_its_budget_to_the_llama_unload(
     with pytest.raises(LifecycleBusyError):
         await basalt_mod.ensure_basalt(wait_budget=12.5)
 
-    assert seen == [12.5]
+    # Only what is LEFT of the request's budget reaches the llama stage.
+    assert len(seen) == 1
+    assert seen[0] is not None
+    assert 12.0 <= seen[0] < 12.5
 
 
 # ------------------------------------------------------------------- the knob
@@ -549,3 +560,229 @@ def test_an_unusable_wait_budget_falls_back_with_a_warning(
         "CARETAKER_LIFECYCLE_WAIT_SECONDS" in record.getMessage()
         for record in caplog.records
     )
+
+
+# ------------------------------- one budget per request, however many locks it takes
+# Review round 1 (verified-bug): a cold engine ensure takes its own surface lock
+# *and* the llama lock. Bounding only the llama wait gave every queued request a
+# fresh budget per stage, so the N-th waiter behind one switch waited ~N * budget
+# (surface lock: unbounded; then a full llama budget). The pins below hold the
+# whole request to one budget.
+
+async def test_the_admission_budget_is_spent_by_whatever_it_waits_on() -> None:
+    """``remaining()`` is a deadline, not a per-stage allowance."""
+    budget = AdmissionBudget(1.0, operation="test")
+    first = budget.remaining()
+    await asyncio.sleep(0.05)
+    second = budget.remaining()
+
+    assert first is not None and second is not None
+    assert second < first
+    assert second >= 0.0
+    # ``None`` is the unbounded internal caller: it never expires.
+    assert AdmissionBudget(None, operation="test").remaining() is None
+
+
+async def test_an_expired_budget_still_takes_a_free_lock() -> None:
+    """``0`` refuses a HELD lock and never a free one (the ``wait_for(coro, 0)`` trap)."""
+    budget = AdmissionBudget(0, operation="test")
+    lock = asyncio.Lock()
+
+    await budget.acquire(lock, holder=None, lock_label="test lock")
+    lock.release()
+
+    await lock.acquire()
+    try:
+        with pytest.raises(LifecycleBusyError) as caught:
+            await budget.acquire(lock, holder=None, lock_label="test lock")
+    finally:
+        lock.release()
+
+    assert caught.value.holder is None
+    assert "test lock" in str(caught.value)
+
+
+async def test_a_queued_strata_ensure_is_refused_within_its_budget(
+    strata_surface: Any,
+) -> None:
+    """Queueing on the SURFACE lock is admission too, and it is bounded.
+
+    Before the fix this call waited on ``strata._lifecycle_lock`` with no timeout
+    at all; the test's own ``wait_for`` is the guard that turns that into a
+    failure instead of a hang.
+    """
+    async with strata._lifecycle_lock:
+        started = time.monotonic()
+        with pytest.raises(LifecycleBusyError) as caught:
+            await asyncio.wait_for(strata.ensure_strata(wait_budget=0.05), timeout=1.0)
+        elapsed = time.monotonic() - started
+
+    assert elapsed < 0.5, f"the surface-lock wait must be bounded, took {elapsed:.3f}s"
+    assert caught.value.holder == "another strata lifecycle operation"
+    assert "strata lifecycle lock" in str(caught.value)
+
+
+async def test_only_the_remaining_budget_reaches_the_llama_stage(
+    monkeypatch: pytest.MonkeyPatch, strata_surface: Any
+) -> None:
+    """A surface-lock wait is charged to the request instead of granted on top."""
+    seen: list[float | None] = []
+
+    class _Manager:
+        models = STRATA_CATALOG
+
+        async def unload(self, *, wait_budget: float | None = None) -> None:
+            seen.append(wait_budget)
+            raise LifecycleBusyError(
+                "busy", holder=SWITCH_HOLDER, wait_budget=wait_budget or 0.0
+            )
+
+    monkeypatch.setattr(strata, "_manager_getter", lambda: _Manager())
+    release = asyncio.Event()
+
+    async def _holder() -> None:
+        async with strata._lifecycle_lock:
+            await release.wait()
+
+    holder_task = asyncio.create_task(_holder())
+    for _ in range(500):
+        if strata._lifecycle_lock.locked():
+            break
+        await asyncio.sleep(0)
+    releaser = asyncio.create_task(_release_after(0.15, release))
+
+    try:
+        with pytest.raises(LifecycleBusyError):
+            await strata.ensure_strata(wait_budget=1.0)
+    finally:
+        await holder_task
+        await releaser
+
+    # A FRESH budget would arrive as exactly 1.0 — the defect. The surface wait
+    # must have consumed ~0.15 of it.
+    assert len(seen) == 1
+    assert seen[0] is not None
+    assert 0.5 <= seen[0] < 0.95, seen
+
+
+async def test_concurrent_strata_ensures_share_one_budget(
+    tmp_path: Path,
+    patch_paths: None,
+    monkeypatch: pytest.MonkeyPatch,
+    strata_surface: Any,
+) -> None:
+    """Five ensures queued behind one switch finish inside ONE budget, not five.
+
+    Before the fix the N-th waiter spent a full budget on the surface lock and
+    then received another full budget for the llama lock: request five answered
+    at ~5x the budget. Every request here must be answered inside the budget.
+    """
+    monkeypatch.setenv("CARETAKER_LIFECYCLE_WAIT_SECONDS", "0.1")
+    mgr, _proc = _manager(tmp_path, models=dict(STRATA_CATALOG))
+    server.init(mgr)
+
+    async with _holding(mgr), _client() as client:
+        started = time.monotonic()
+        responses = await asyncio.gather(
+            *(client.post("/strata/ensure", headers=AUTH) for _ in range(5))
+        )
+        elapsed = time.monotonic() - started
+
+    assert [response.status_code for response in responses] == [409] * 5, [
+        response.text for response in responses
+    ]
+    assert {response.json()["error"] for response in responses} == {"lifecycle_busy"}
+    assert elapsed < 0.3, (
+        f"5 queued ensures must share one 0.1s budget, took {elapsed:.3f}s"
+    )
+    assert strata_surface.starts == 0
+
+
+async def test_concurrent_basalt_ensures_share_one_budget(
+    tmp_path: Path,
+    patch_paths: None,
+    monkeypatch: pytest.MonkeyPatch,
+    basalt_surface: None,
+) -> None:
+    """The same for the other engine surface: one budget for the whole queue."""
+    monkeypatch.setenv("CARETAKER_LIFECYCLE_WAIT_SECONDS", "0.1")
+    mgr, _proc = _manager(tmp_path)
+    server.init(mgr)
+
+    async with _holding(mgr), _client() as client:
+        started = time.monotonic()
+        responses = await asyncio.gather(
+            *(client.post("/basalt/ensure", headers=AUTH) for _ in range(5))
+        )
+        elapsed = time.monotonic() - started
+
+    assert [response.status_code for response in responses] == [409] * 5, [
+        response.text for response in responses
+    ]
+    assert {response.json()["error"] for response in responses} == {"lifecycle_busy"}
+    assert elapsed < 0.3, (
+        f"5 queued ensures must share one 0.1s budget, took {elapsed:.3f}s"
+    )
+
+
+async def test_a_strata_ensure_charges_the_basalt_eviction_to_the_budget(
+    monkeypatch: pytest.MonkeyPatch, strata_surface: Any
+) -> None:
+    """The eviction's surface lock is on the same request path and the same budget."""
+    seen: list[float | None] = []
+
+    class _Manager:
+        models = STRATA_CATALOG
+
+        async def unload(self, *, wait_budget: float | None = None) -> None:
+            return None
+
+    async def _busy_release(*, wait_budget: float | None = None) -> dict:
+        seen.append(wait_budget)
+        raise LifecycleBusyError(
+            "basalt busy",
+            holder="another basalt lifecycle operation",
+            wait_budget=wait_budget or 0.0,
+        )
+
+    monkeypatch.setattr(strata, "_manager_getter", lambda: _Manager())
+    monkeypatch.setattr(basalt_mod, "release_basalt", _busy_release)
+
+    with pytest.raises(LifecycleBusyError) as caught:
+        await strata.ensure_strata(wait_budget=5.0)
+
+    # Not wrapped into ``strata_unload_failed``, and not a fresh budget: the
+    # request's remaining allowance went with it.
+    assert caught.value.holder == "another basalt lifecycle operation"
+    assert len(seen) == 1
+    assert seen[0] is not None
+    assert seen[0] < 5.0
+
+
+async def test_a_basalt_ensure_charges_the_strata_eviction_to_the_budget(
+    monkeypatch: pytest.MonkeyPatch, basalt_surface: None
+) -> None:
+    """Same for the basalt start's strata eviction."""
+    seen: list[float | None] = []
+
+    async def _up() -> dict:
+        return {"up": True}
+
+    async def _busy_release(*, wait_budget: float | None = None) -> dict:
+        seen.append(wait_budget)
+        raise LifecycleBusyError(
+            "strata busy",
+            holder="another strata lifecycle operation",
+            wait_budget=wait_budget or 0.0,
+        )
+
+    monkeypatch.setattr(strata, "status_strata", _up)
+    monkeypatch.setattr(strata, "release_strata", _busy_release)
+
+    with pytest.raises(LifecycleBusyError) as caught:
+        await basalt_mod.ensure_basalt(wait_budget=5.0)
+
+    assert caught.value.holder == "another strata lifecycle operation"
+    assert len(seen) == 1
+    assert seen[0] is not None
+    assert seen[0] < 5.0
