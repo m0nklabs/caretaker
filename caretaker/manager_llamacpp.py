@@ -31,7 +31,8 @@ import sys
 import time
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -340,6 +341,37 @@ class StrataEngineConflictError(ValueError):
         self.code = code
         self.ownership = ownership
         self.action = action
+
+
+class LifecycleBusyError(RuntimeError):
+    """A lifecycle request was refused because another operation holds the lock.
+
+    The counterpart of :meth:`Caretaker._hold_lifecycle`'s bounded admission
+    (caretaker#65). One lifecycle operation at a time is the contract, but a
+    *concurrent ensure* must not wait for however long that operation happens
+    to take: the caller has its own deadline, and when that expires first the
+    request surfaces as a transport error ("caretaker alive but unresponsive",
+    measured 2026-12-09: ~127 s of failed ``/strata/ensure`` calls behind one
+    model switch). A request that passes a ``wait_budget`` gets this refusal
+    instead: served, fast and explainable, with the operation in flight named.
+
+    Deliberately **not** a :class:`ValueError`: ``POST /ensure`` maps
+    ``ValueError`` to ``404 model_not_found``, and a busy daemon is not an
+    unknown model. Deliberately not a :class:`ModelLoadError` either — nothing
+    was attempted, so nothing failed to load, which is the distinction the
+    caller needs to tell "retry in a moment" from "this will never work".
+
+    ``holder`` names the operation that held (or still holds) the lock, or is
+    ``None`` when the acquisition did not label itself; ``wait_budget`` is the
+    budget that expired.
+    """
+
+    def __init__(
+        self, message: str, *, holder: str | None = None, wait_budget: float = 0.0
+    ) -> None:
+        super().__init__(message)
+        self.holder = holder
+        self.wait_budget = wait_budget
 
 
 def _strata_surface():
@@ -1442,6 +1474,12 @@ class Caretaker:
         # watchdog crash handling (which itself stops the backend). Generation
         # invalidates observations across awaits, including same-model reloads.
         self._lifecycle_lock = asyncio.Lock()
+        # Which operation holds the lifecycle lock (``switch_model <model>``,
+        # ``unload``, ``watchdog restart <model>``, …). Set by
+        # :meth:`_hold_lifecycle`, so a concurrent request that is refused can
+        # say WHAT is in flight instead of "the daemon is unresponsive"
+        # (caretaker#65); also the name the wait/give-up log lines carry.
+        self._lifecycle_holder: str | None = None
         self._lifecycle_generation = 0
 
         # Set when the no-op fast-path refuses because the backend serves a
@@ -2467,6 +2505,98 @@ class Caretaker:
         raise _strata_engine_refusal(model_name, probe.verdict)
 
     # ------------------------------------------------------------- orchestrator
+    @asynccontextmanager
+    async def _hold_lifecycle(
+        self, operation: str, *, wait_budget: float | None = None
+    ) -> AsyncIterator[None]:
+        """Hold the lifecycle lock as ``operation``, optionally with a bounded wait.
+
+        ``wait_budget`` is the admission policy of a concurrent ensure
+        (caretaker#65): the request waits at most that long for the lock and is
+        then refused with :class:`LifecycleBusyError`, a served and explainable
+        answer, instead of queueing silently behind a model switch until the
+        caller's own deadline expires and it reports a transport error. ``None``
+        keeps the historical unbounded wait — what the internal callers
+        (watchdog recovery, the Comfy eviction hook) need, since they have no
+        client deadline to protect. ``0`` never queues: a held lock is refused
+        immediately.
+
+        The wait is logged either way — one line when it starts, one when it is
+        served or given up — because "a request was waiting" is the evidence the
+        daemon was missing in the 2026-12-09 incident: its journal showed the
+        switch and nothing else.
+
+        ``operation`` is recorded as the holder, so a refusal can name the
+        operation in flight. Only the acquisition is bounded: what the lock
+        protects and how long the operation itself may take are unchanged.
+        """
+        lock = self._lifecycle_lock
+        waited_for = self._lifecycle_holder if lock.locked() else None
+        queued_at = time.monotonic() if lock.locked() else None
+        if queued_at is not None:
+            logger.info(
+                "lifecycle: %s is waiting for %s to release the lifecycle lock%s",
+                operation,
+                waited_for or "an unlabeled operation",
+                "" if wait_budget is None else f" (budget {wait_budget:g}s)",
+            )
+        await self._acquire_lifecycle(operation, wait_budget=wait_budget)
+        if queued_at is not None:
+            logger.info(
+                "lifecycle: %s acquired the lock after %.1fs; %s released it",
+                operation,
+                time.monotonic() - queued_at,
+                waited_for or "an unlabeled operation",
+            )
+        self._lifecycle_holder = operation
+        try:
+            yield
+        finally:
+            # Cleared before the release, never after: the next holder and this
+            # one must never be reported as the same operation.
+            self._lifecycle_holder = None
+            lock.release()
+
+    async def _acquire_lifecycle(
+        self, operation: str, *, wait_budget: float | None
+    ) -> None:
+        """Acquire the lifecycle lock, bounded by ``wait_budget`` when it is given."""
+        lock = self._lifecycle_lock
+        if wait_budget is None:
+            await lock.acquire()
+            return
+        if wait_budget <= 0:
+            # The fail-fast policy. ``asyncio.wait_for(coro, 0)`` cannot express
+            # it: it cancels the wrapped acquire before that acquire ever runs,
+            # so even a FREE lock would be reported as busy.
+            if lock.locked():
+                raise self._lifecycle_busy(operation, wait_budget)
+            await lock.acquire()
+            return
+        try:
+            await asyncio.wait_for(lock.acquire(), wait_budget)
+        except TimeoutError as exc:
+            # A cancellation (client gone, shutdown) is NOT converted: it
+            # propagates from here and nothing was attempted.
+            raise self._lifecycle_busy(operation, wait_budget) from exc
+
+    def _lifecycle_busy(self, operation: str, wait_budget: float) -> LifecycleBusyError:
+        """Build and log the typed refusal for a lifecycle lock that stayed held."""
+        holder = self._lifecycle_holder
+        logger.warning(
+            "lifecycle: %s gave up after a %gs budget — %s still holds the "
+            "lifecycle lock; refusing with lifecycle_busy",
+            operation,
+            wait_budget,
+            holder or "an unlabeled operation",
+        )
+        return LifecycleBusyError(
+            f"{operation} was not started: {holder or 'another lifecycle operation'} "
+            f"holds the lifecycle lock (wait budget {wait_budget:g}s)",
+            holder=holder,
+            wait_budget=wait_budget,
+        )
+
     async def switch_model(
         self,
         model_name: str,
@@ -2474,6 +2604,7 @@ class Caretaker:
         enable_vision: bool | None = None,
         context_hint: int | None = None,
         force: bool = False,
+        wait_budget: float | None = None,
     ) -> bool:
         """Swap the running llama-server to ``model_name``.
 
@@ -2503,13 +2634,20 @@ class Caretaker:
         GPU: an engine this process started is stopped first, and one it did not
         (or cannot prove it did) refuses with :class:`StrataEngineConflictError`
         instead of failing deeper inside llama.cpp (caretaker#54).
+
+        ``wait_budget`` bounds the wait for the lifecycle lock (caretaker#65):
+        the ensure surface passes the caller's budget so a concurrent switch
+        yields :class:`LifecycleBusyError` instead of an unbounded queue. ``None``
+        (internal callers) waits as long as the in-flight operation takes.
         """
         # Engine exclusivity runs BEFORE the lifecycle lock, deliberately: the
         # Strata surface serializes its own ensure on a surface lock and then
         # calls ``manager.unload()``, which takes this one. Stopping it while
         # holding this lock would close that cycle into a deadlock.
         await self._arbitrate_strata_engine(model_name)
-        async with self._lifecycle_lock:
+        async with self._hold_lifecycle(
+            f"switch_model {model_name}", wait_budget=wait_budget
+        ):
             # Config hot-reload first: this switch must resolve aliases and
             # validate against the freshest models.local.settings.yaml, not a
             # snapshot from daemon start (or a previous call).
@@ -3006,9 +3144,17 @@ class Caretaker:
         self.current_vision_enabled = False
         self.launched_context = None
 
-    async def unload(self) -> None:
-        """Stop llama-server to free all VRAM. Guard against double-unload."""
-        async with self._lifecycle_lock:
+    async def unload(self, *, wait_budget: float | None = None) -> None:
+        """Stop llama-server to free all VRAM. Guard against double-unload.
+
+        ``wait_budget`` bounds the wait for the lifecycle lock (caretaker#65):
+        the engine surfaces that unload llama-server before their own start
+        pass their ensure's budget, so a concurrent switch answers
+        :class:`LifecycleBusyError` instead of queueing past the caller's
+        deadline. ``None`` (the Comfy eviction hook, internal callers) waits as
+        long as the in-flight operation takes.
+        """
+        async with self._hold_lifecycle("unload", wait_budget=wait_budget):
             self._maybe_reload_config()
             self._lifecycle_generation += 1
             self._watchdog_retry_model = None
@@ -3093,7 +3239,7 @@ class Caretaker:
         Phase C health-check route) never sees a stale 'model active' state
         while the backend is stopped.
         """
-        async with self._lifecycle_lock:
+        async with self._hold_lifecycle("stop"):
             self._lifecycle_generation += 1
             self._watchdog_retry_model = None
             await self._stop_locked()
@@ -3285,7 +3431,7 @@ class Caretaker:
         """
         if self._lifecycle_lock.locked():
             return False
-        async with self._lifecycle_lock:
+        async with self._hold_lifecycle("watchdog tick"):
             if self.is_unloaded or self._switch_in_progress:
                 return False
             # A failed forced restart clears current_model: keep retrying its
@@ -3298,7 +3444,7 @@ class Caretaker:
         # Do not block foreground work on an observational probe. Its result
         # only applies if the same lifecycle still owns the backend afterward.
         healthy = await self.server_process.health_ok(self.server_url)
-        async with self._lifecycle_lock:
+        async with self._hold_lifecycle(f"watchdog crash handling {model}"):
             if not self._watchdog_observation_current(generation):
                 return False
             if healthy:
@@ -3325,7 +3471,7 @@ class Caretaker:
         # Foreground unload/stop/switch must remain able to supersede recovery.
         if backoff > 0:
             await asyncio.sleep(backoff)
-        async with self._lifecycle_lock:
+        async with self._hold_lifecycle(f"watchdog restart {model}"):
             if not self._watchdog_observation_current(generation):
                 return False
             self._lifecycle_generation += 1

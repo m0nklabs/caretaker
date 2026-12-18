@@ -18,6 +18,16 @@ catalog entry belongs to another engine (a flat ``kind: strata`` entry, or an
 {"error": "model_engine_not_served", "message": ..., "model": ..., "engine":
 ..., "serve_route": "/strata/ensure"}``: this route drives the llama engine
 only, and the other engine surface serves its own models.
+
+A concurrent ensure does not queue behind another lifecycle operation without a
+bound. The llama lifecycle lock serialises model switches and unloads, and a
+switch may take minutes; an ensure that would have to wait longer than its budget
+(``CARETAKER_LIFECYCLE_WAIT_SECONDS``, default 150 s, ``0`` = never queue) is
+answered ``409 {"error": "lifecycle_busy", "message": ..., "holder": ...,
+"retry_after_seconds": N}`` with a ``Retry-After`` header naming the operation in
+flight — never an unbounded wait, and never a 200 (caretaker#65). The same answer
+applies to ``/strata/ensure`` and ``/basalt/ensure``, whose cold start unloads
+llama-server first and therefore waits on the same lock.
 """
 
 from __future__ import annotations
@@ -40,6 +50,7 @@ from .manager_llamacpp import (
     DEFAULT_WATCHDOG_INTERVAL,
     DEFAULT_WATCHDOG_MAX_BACKOFF,
     Caretaker,
+    LifecycleBusyError,
     LlamaLaunchConfigError,
     ModelLoadError,
     ModelMismatchError,
@@ -59,6 +70,20 @@ from .vram import VramLimitExceededError
 CARETAKER_KEY_ENV = "CARETAKER_KEY"
 
 logger = logging.getLogger(__name__)
+
+#: Admission budget for an ensure that arrives while a lifecycle operation runs.
+#: A policy number rather than a deployment constant: it sits above the daemon's
+#: own readiness window (``health_polls``, 120 s by default) and the worst switch
+#: measured on this host (127 s, 2026-12-09), so a legitimate switch still serves
+#: a concurrent ensure with a 200 — and below the caller's activation deadline
+#: (Guardian's ``caretaker.activation_deadline_seconds``, 180 s since guardian#192),
+#: so an operation that outlives its budget answers the caller with a typed 409
+#: instead of a client-side transport error.
+DEFAULT_LIFECYCLE_WAIT_SECONDS = 150.0
+
+#: Seconds the typed busy answer asks the caller to wait before retrying: short
+#: enough to catch the end of a long switch, long enough not to hammer it.
+BUSY_RETRY_AFTER_SECONDS = 5
 
 # Watchdog startup knobs (env name, settings key, manager default). Read at
 # CALL time (not import time) so tests can monkeypatch the environment — same
@@ -108,6 +133,42 @@ def _watchdog_settings() -> dict[str, float] | None:
             continue
         settings[key] = value
     return settings
+
+
+def lifecycle_wait_seconds() -> float:
+    """The admission budget of an ensure that runs into a lifecycle operation.
+
+    Read at CALL time (not import time) so tests can monkeypatch the environment
+    and an operator can retune the daemon from its env file — the same idiom as
+    the watchdog knobs above. ``0`` is meaningful and supported: it refuses a
+    concurrent ensure immediately instead of queueing.
+
+    Unset/empty → :data:`DEFAULT_LIFECYCLE_WAIT_SECONDS`. Non-numeric,
+    non-finite (``inf``/``nan``) or negative values fall back to that default
+    with a logged warning — never silently: a budget that silently became
+    infinite would restore exactly the unbounded wait this knob exists to
+    remove (caretaker#65).
+    """
+    raw = os.environ.get("CARETAKER_LIFECYCLE_WAIT_SECONDS", "").strip()
+    if not raw:
+        return DEFAULT_LIFECYCLE_WAIT_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        logger.warning(
+            "invalid CARETAKER_LIFECYCLE_WAIT_SECONDS=%r; using default %s",
+            raw,
+            DEFAULT_LIFECYCLE_WAIT_SECONDS,
+        )
+        return DEFAULT_LIFECYCLE_WAIT_SECONDS
+    if not math.isfinite(value) or value < 0:
+        logger.warning(
+            "invalid CARETAKER_LIFECYCLE_WAIT_SECONDS=%r; using default %s",
+            raw,
+            DEFAULT_LIFECYCLE_WAIT_SECONDS,
+        )
+        return DEFAULT_LIFECYCLE_WAIT_SECONDS
+    return value
 
 
 @asynccontextmanager
@@ -321,6 +382,38 @@ def _engine_holds_the_gpu(exc: StrataEngineConflictError) -> JSONResponse:
     )
 
 
+def _lifecycle_busy(exc: LifecycleBusyError) -> JSONResponse:
+    """Typed refusal for an ensure that would have to wait for a lifecycle operation.
+
+    ``409`` rather than ``503``, for the reason the whole contract is built
+    around: on this API a ``503`` means the lifecycle operation RAN and the
+    engine is not serving (``model_load_failed``, ``model_mismatch``,
+    ``vram_limit_exceeded``, the ``strata_*``/``basalt_*`` codes). This refusal
+    attempted nothing, which is exactly the distinction the caller needs — the
+    2026-12-09 incident turned a busy daemon into "model load crash" precisely
+    because nothing separated the two. ``409`` is also what this API already
+    answers for a well-formed request the host cannot honour right now
+    (``model_engine_not_served``, ``strata_engine_running``), and the caller
+    branches on the top-level ``error`` code in all of them.
+
+    ``Retry-After`` (seconds) plus ``retry_after_seconds`` in the body, because
+    the busy window is short-lived and a caller that has just learned "retry"
+    should not have to guess when. ``holder`` names the operation in flight and
+    is ``null`` only when the acquisition does not label itself.
+    """
+    holder = exc.holder
+    return JSONResponse(
+        status_code=status.HTTP_409_CONFLICT,
+        headers={"Retry-After": str(BUSY_RETRY_AFTER_SECONDS)},
+        content={
+            "error": "lifecycle_busy",
+            "message": str(exc),
+            "holder": holder,
+            "retry_after_seconds": BUSY_RETRY_AFTER_SECONDS,
+        },
+    )
+
+
 @app.get("/comfy/status", dependencies=[Depends(require_caretaker_key)])
 async def comfy_status() -> dict:
     """Comfy lifecycle status (idle budget, queue, proxy, commands)."""
@@ -422,6 +515,11 @@ async def strata_ensure_route(request: Request) -> JSONResponse:
     and in total immediately before llama-server is unloaded. Diagnostics only —
     nothing gates, refuses or waits on it, and a failed measurement is ``null``
     with a ``reason`` (caretaker#39).
+
+    A cold start unloads llama-server first, so this route waits on the llama
+    lifecycle lock. The wait is bounded by :func:`lifecycle_wait_seconds`; past
+    it the answer is the typed ``409 lifecycle_busy`` built by
+    :func:`_lifecycle_busy`, never an unbounded queue (caretaker#65).
     """
     raw = await request.body()
     model: str | None = None
@@ -437,7 +535,15 @@ async def strata_ensure_route(request: Request) -> JSONResponse:
             return _invalid_request("'model' must be a non-empty string when present")
         model = requested
     try:
-        return JSONResponse(content=await _strata.ensure_strata(model))
+        return JSONResponse(
+            content=await _strata.ensure_strata(
+                model, wait_budget=lifecycle_wait_seconds()
+            )
+        )
+    except LifecycleBusyError as exc:
+        # Not attempted: llama-server is still switching/unloading for another
+        # request. A 409 with Retry-After, never a 503 that blames the engine.
+        return _lifecycle_busy(exc)
     except _strata.StrataModelError as exc:
         # A malformed or foreign model id is the caller's to fix, so it is a
         # client error (422) rather than the 503 a host-side refusal carries.
@@ -481,6 +587,10 @@ async def basalt_ensure_route(request: Request) -> JSONResponse:
     The body is optional: ``{"model": "<name>"}`` is recorded for the status surface
     only. The engine serves what its own config declares, so the name cannot select
     something else here — that would be a second controller for one process.
+
+    Like ``/strata/ensure`` this start unloads llama-server first, so the wait on
+    the llama lifecycle lock is bounded by :func:`lifecycle_wait_seconds` and its
+    expiry answers the typed ``409 lifecycle_busy`` (caretaker#65).
     """
     raw = await request.body()
     model: str | None = None
@@ -496,7 +606,15 @@ async def basalt_ensure_route(request: Request) -> JSONResponse:
             return _invalid_request("'model' must be a string or null")
         model = requested
     try:
-        return JSONResponse(content=await _basalt.ensure_basalt(model))
+        return JSONResponse(
+            content=await _basalt.ensure_basalt(
+                model, wait_budget=lifecycle_wait_seconds()
+            )
+        )
+    except LifecycleBusyError as exc:
+        # Not attempted: llama-server is still switching/unloading for another
+        # request. A 409 with Retry-After, never a 503 that blames the engine.
+        return _lifecycle_busy(exc)
     except _basalt.BasaltLifecycleError as exc:
         # Flat machine-readable body — the repo contract, no "detail" wrapper. A start
         # that was refused, timed out or could not unload llama-server is not a 200
@@ -528,6 +646,13 @@ async def ensure(request: Request) -> dict:
     strata) is a typed 409 naming that engine's surface — never a delegation,
     so exactly one route can start each engine. Resolution happens inside
     ``switch_model`` after its hot reload, under the lifecycle lock.
+
+    The switch holds the llama lifecycle lock for its whole duration (unload,
+    load, readiness), so a concurrent ensure would otherwise wait for it
+    silently. The wait is bounded by :func:`lifecycle_wait_seconds`: past it the
+    answer is ``409 lifecycle_busy`` with ``Retry-After`` and the operation in
+    flight named, and the switch was never started for this request
+    (caretaker#65).
     """
     try:
         body = await request.json()
@@ -559,7 +684,12 @@ async def ensure(request: Request) -> dict:
             model,
             enable_vision=enable_vision,
             context_hint=context_hint,
+            wait_budget=lifecycle_wait_seconds(),
         )
+    except LifecycleBusyError as exc:
+        # Another lifecycle operation held the lock past this request's budget:
+        # nothing was attempted, so this is a 409 "retry", not a load failure.
+        return _lifecycle_busy(exc)
     except UnsupportedModelEngineError as exc:
         return _engine_not_served(exc)
     except LlamaLaunchConfigError as exc:

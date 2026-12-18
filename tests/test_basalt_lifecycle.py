@@ -578,7 +578,9 @@ async def test_a_cancelled_ensure_drains_the_tree_it_spawned(monkeypatch):
         stopped.append(reason)
         return True
 
-    async def no_op_async():
+    async def no_op_async(*_args: object, **_kwargs: object) -> None:
+        # Stands in for ``_refuse_if_strata_warm()`` and for ``_unload_llama()``,
+        # which now takes the ensure's llama-unload budget (caretaker#65).
         return None
 
     monkeypatch.setattr(basalt_mod.asyncio, "create_subprocess_exec", spawn)
@@ -677,7 +679,9 @@ async def test_an_invalid_timeout_is_refused_before_anything_is_spawned(tmp_path
     async def no_serves():
         return False
 
-    async def no_op_async():
+    async def no_op_async(*_args: object, **_kwargs: object) -> None:
+        # Stands in for ``_refuse_if_strata_warm()`` and for ``_unload_llama()``,
+        # which now takes the ensure's llama-unload budget (caretaker#65).
         return None
 
     monkeypatch.setattr(basalt_mod.asyncio, "create_subprocess_exec", spawn)
@@ -856,7 +860,9 @@ async def test_a_start_that_cannot_be_cleaned_up_reports_the_stop_failure(monkey
             "the group survived", code=basalt_mod.CODE_STOP_FAILED
         )
 
-    async def no_op_async():
+    async def no_op_async(*_args: object, **_kwargs: object) -> None:
+        # Stands in for ``_refuse_if_strata_warm()`` and for ``_unload_llama()``,
+        # which now takes the ensure's llama-unload budget (caretaker#65).
         return None
 
     monkeypatch.setattr(basalt_mod.asyncio, "create_subprocess_exec", spawn)
@@ -930,7 +936,9 @@ async def test_cancellation_during_the_timeout_cleanup_still_escalates(monkeypat
         finished.append(1)
         return True
 
-    async def no_op_async():
+    async def no_op_async(*_args: object, **_kwargs: object) -> None:
+        # Stands in for ``_refuse_if_strata_warm()`` and for ``_unload_llama()``,
+        # which now takes the ensure's llama-unload budget (caretaker#65).
         return None
 
     monkeypatch.setattr(basalt_mod.asyncio, "create_subprocess_exec", spawn)
@@ -1093,7 +1101,9 @@ async def test_a_second_cancellation_does_not_escape_the_drain(monkeypatch):
         finished.append(1)
         return True
 
-    async def no_op_async():
+    async def no_op_async(*_args: object, **_kwargs: object) -> None:
+        # Stands in for ``_refuse_if_strata_warm()`` and for ``_unload_llama()``,
+        # which now takes the ensure's llama-unload budget (caretaker#65).
         return None
 
     monkeypatch.setattr(basalt_mod.asyncio, "create_subprocess_exec", spawn)

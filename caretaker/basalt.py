@@ -50,6 +50,8 @@ from typing import Any
 
 import httpx
 
+from .manager_llamacpp import LifecycleBusyError
+
 logger = logging.getLogger("caretaker.basalt")
 
 #: Typed codes: the HTTP layer branches on these instead of on message text.
@@ -922,11 +924,21 @@ async def _release_strata_before_start() -> None:
         return
 
 
-async def _unload_llama() -> None:
-    """Unload llama-server before a start: the overlap does not fit."""
+async def _unload_llama(wait_budget: float | None = None) -> None:
+    """Unload llama-server before a start: the overlap does not fit.
+
+    ``wait_budget`` is the ensure's admission budget for the llama lifecycle lock
+    (caretaker#65): a model switch may hold it for minutes, and this start must
+    answer "busy, retry" rather than queue past the caller's deadline.
+    ``LifecycleBusyError`` is re-raised as itself — nothing was unloaded, so
+    wrapping it into ``basalt_stop_failed`` would report a failure that did not
+    happen.
+    """
     manager = _manager()
     try:
-        await manager.unload()
+        await manager.unload(wait_budget=wait_budget)
+    except LifecycleBusyError:
+        raise
     except Exception as exc:
         raise BasaltLifecycleError(
             f"llama-server did not unload ({exc}) — refusing to start basalt next to it",
@@ -1033,11 +1045,20 @@ def _reconcile_exited_tree() -> None:
     _tail.clear()
 
 
-async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
+async def ensure_basalt(
+    model: str | None = None, *, wait_budget: float | None = None
+) -> dict[str, Any]:
     """Start the engine if it is not serving; idempotent.
 
     Serialised by a module lock so two concurrent callers cannot both spawn a tree —
     the failure mode that leaves one orphaned group holding the VRAM.
+
+    ``wait_budget`` bounds the wait for the llama lifecycle lock that the eviction
+    in front of this start needs (caretaker#65): a model switch holds it for
+    minutes, so :class:`~caretaker.manager_llamacpp.LifecycleBusyError` escapes
+    unwrapped — a busy answer, not a start failure — and the route turns it into
+    ``409 lifecycle_busy`` with ``Retry-After``. ``None`` keeps the historical
+    unbounded wait for callers without a client deadline.
     """
     global _owns_engine, _served_model, _last_use, _ready, _process, _capture_task
     global _pgid, _anchor_seen, _launch_version, _launch_version_known
@@ -1092,7 +1113,7 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
 
         _validate_launch()
         await _refuse_if_strata_warm()
-        await _unload_llama()
+        await _unload_llama(wait_budget)
 
         # Which build this start runs is decided now, before the spawn: the readiness
         # wait below can take minutes, and an upgrade landing in it must not be frozen

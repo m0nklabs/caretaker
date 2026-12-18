@@ -134,7 +134,9 @@ class _StrataManagerStub:
         self.models = models
         self.unloads = 0
 
-    async def unload(self) -> None:
+    async def unload(self, *, wait_budget: float | None = None) -> None:
+        # The real ``Caretaker.unload`` takes the ensure's admission budget
+        # (caretaker#65); a double that cannot accept it is a stale double.
         self.events.append("unload")
         self.unloads += 1
 
