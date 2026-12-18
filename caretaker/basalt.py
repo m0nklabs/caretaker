@@ -1297,6 +1297,16 @@ def _refuse_if_lock_held() -> None:
         raise _lifecycle_busy()
 
 
+def _require_start_budget(deadline: float, budget: float) -> None:
+    """Refuse before the destructive spawn when preparation spent the wake budget."""
+    if time.monotonic() >= deadline:
+        raise BasaltLifecycleError(
+            f"basalt did not start within {budget:g}s: the wake budget was "
+            "exhausted before the spawn",
+            code=CODE_NOT_READY,
+        )
+
+
 async def _abandon_lock_probe(probe: asyncio.Task[bool]) -> None:
     """Cancel a lock-acquire probe, draining it and releasing a lock it took.
 
@@ -1377,7 +1387,16 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
         # not lend its ownership, and its latched anchor must not vouch for whatever
         # answers on the port next.
         _reconcile_exited_tree()
-        if await _serving():
+        try:
+            serving = await asyncio.wait_for(
+                _serving(), timeout=max(0.0, deadline - time.monotonic())
+            )
+        except TimeoutError as exc:
+            raise BasaltLifecycleError(
+                f"basalt readiness probe exceeded the {budget:g}s budget",
+                code=CODE_NOT_READY,
+            ) from exc
+        if serving:
             if not _owns_engine:
                 # Serving, but we hold no handle: its model cannot be proven and it is
                 # not ours to keep, claim or kill.
@@ -1436,7 +1455,16 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
                 code=CODE_START_CONFLICT,
             )
 
-        if await _port_answers():
+        try:
+            port_answers = await asyncio.wait_for(
+                _port_answers(), timeout=max(0.0, deadline - time.monotonic())
+            )
+        except TimeoutError as exc:
+            raise BasaltLifecycleError(
+                f"basalt port probe exceeded the {budget:g}s budget",
+                code=CODE_NOT_READY,
+            ) from exc
+        if port_answers:
             # Something answers but we did not start it: never adopt it (its model is
             # unprovable) and never kill it (it is not ours).
             raise BasaltLifecycleError(
@@ -1449,11 +1477,13 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
         _validate_launch()
         await _refuse_if_strata_warm(deadline)
         await _unload_llama()
+        _require_start_budget(deadline, budget)
 
         # Which build this start runs is decided now, before the spawn: the readiness
         # wait below can take minutes, and an upgrade landing in it must not be frozen
         # onto the process that is already starting.
         launch_version = await _launch_identity()
+        _require_start_budget(deadline, budget)
 
         _tail.clear()
         logger.info("basalt: starting %s", " ".join(_argv()))

@@ -132,9 +132,11 @@ lock check runs before the Strata preflight probes, so a slow `/v1/models` canno
 delay the refusal. The single deadline computed when ensure starts bounds the Strata
 preflight probes and its lifecycle-lock wait (a lock that stays held until the deadline
 answers the same typed busy), the warm initial model probe, the cold-start readiness
-wait and probes, and the cold-start model selection and confirmation. Once a Strata
-stop has begun it runs to completion under Strata's lock and is not cancelled by the
-deadline or a caller cancellation.
+wait and probes (including the in-lock readiness and port probes), and the cold-start
+model selection and confirmation. Preparation that spends the whole budget is refused
+with `basalt_not_ready` before a tree is spawned. Once a Strata stop has begun it runs
+to completion under Strata's lock and is not cancelled by the deadline or a caller
+cancellation.
 
 ## Residual bounds, stated rather than hidden
 

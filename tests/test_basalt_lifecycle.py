@@ -2830,3 +2830,126 @@ async def test_a_strata_stop_once_started_is_not_cancelled_midway(monkeypatch):
 
     assert order == ["strata_release"]
     assert strata_mod._lifecycle_lock.locked() is False
+
+
+async def test_the_in_lock_readiness_probe_is_bounded_by_the_remaining_deadline(
+    monkeypatch,
+):
+    """A stalled /v1/models in the lock answers basalt_not_ready, not conflict."""
+    from caretaker import strata as strata_mod
+
+    state: dict = {"payload": None}
+    _patch_cold_start(monkeypatch, state)
+    calls: list[int] = []
+
+    async def serving():
+        calls.append(1)
+        if len(calls) == 1:
+            return False
+        await asyncio.sleep(1.0)
+        return False
+
+    async def status_strata():
+        return {"up": False}
+
+    monkeypatch.setattr(basalt_mod, "_serving", serving)
+    monkeypatch.setattr(strata_mod, "status_strata", status_strata)
+    monkeypatch.setattr(basalt_mod, "ready_timeout", lambda: 0.1)
+
+    started = basalt_mod.time.monotonic()
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        await basalt_mod.ensure_basalt("qwen4-35b-a3b")
+    elapsed = basalt_mod.time.monotonic() - started
+
+    assert excinfo.value.code == basalt_mod.CODE_NOT_READY
+    assert elapsed < 0.5
+    assert len(calls) == 2, "preflight passed; the in-lock probe was bounded"
+    assert state.get("spawned") is not True
+    assert basalt_mod._process is None
+    assert basalt_mod._lock.locked() is False
+
+
+async def test_the_in_lock_port_probe_is_bounded_by_the_remaining_deadline(
+    monkeypatch,
+):
+    """A stalled port probe is bounded and reported as not ready, not foreign."""
+    from caretaker import strata as strata_mod
+
+    state: dict = {"payload": None}
+    _patch_cold_start(monkeypatch, state)
+
+    async def no_serving():
+        return False
+
+    async def slow_port_answers():
+        await asyncio.sleep(1.0)
+        return True
+
+    async def status_strata():
+        return {"up": False}
+
+    monkeypatch.setattr(basalt_mod, "_serving", no_serving)
+    monkeypatch.setattr(basalt_mod, "_port_answers", slow_port_answers)
+    monkeypatch.setattr(strata_mod, "status_strata", status_strata)
+    monkeypatch.setattr(basalt_mod, "ready_timeout", lambda: 0.1)
+
+    started = basalt_mod.time.monotonic()
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        await basalt_mod.ensure_basalt("qwen4-35b-a3b")
+    elapsed = basalt_mod.time.monotonic() - started
+
+    assert excinfo.value.code == basalt_mod.CODE_NOT_READY
+    assert elapsed < 0.5
+    assert state.get("spawned") is not True
+    assert basalt_mod._process is None
+    assert basalt_mod._lock.locked() is False
+
+
+@pytest.mark.parametrize("consumer", ["unload", "launch_probe"])
+async def test_an_exhausted_budget_is_refused_before_spawning_basalt(
+    monkeypatch, consumer
+):
+    """Preparation that spends the budget refuses typed, without a spawn or stop."""
+    from caretaker import strata as strata_mod
+
+    state: dict = {"payload": None}
+    _patch_cold_start(monkeypatch, state)
+    clock = _FakeClock()
+    monkeypatch.setattr(basalt_mod, "time", clock)
+    monkeypatch.setattr(basalt_mod, "ready_timeout", lambda: 10.0)
+    stops: list[str] = []
+    signals: list[int] = []
+
+    async def prepare(*args, **kwargs):
+        if consumer == "unload":
+            clock.now += 10.0
+
+    async def launch_identity():
+        if consumer == "launch_probe":
+            clock.now += 10.0
+        return "v0.7.2"
+
+    async def fake_stop(reason: str) -> bool:
+        stops.append(reason)
+        return True
+
+    async def status_strata():
+        return {"up": False}
+
+    monkeypatch.setattr(basalt_mod, "_unload_llama", prepare)
+    monkeypatch.setattr(basalt_mod, "_launch_identity", launch_identity)
+    monkeypatch.setattr(basalt_mod, "_stop_tree", fake_stop)
+    monkeypatch.setattr(basalt_mod, "_signal_group", lambda sig: signals.append(sig))
+    monkeypatch.setattr(strata_mod, "status_strata", status_strata)
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        await basalt_mod.ensure_basalt("qwen4-35b-a3b")
+
+    assert excinfo.value.code == basalt_mod.CODE_NOT_READY
+    assert "before the spawn" in str(excinfo.value)
+    assert state.get("spawned") is not True
+    assert basalt_mod._process is None
+    assert basalt_mod._owns_engine is False
+    assert basalt_mod._lock.locked() is False
+    assert stops == []
+    assert signals == []
