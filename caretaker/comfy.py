@@ -40,6 +40,13 @@ Two mechanisms live here:
    and is logged as a stuck socket or a stalled client, and every connection's
    hold, slot and socket are folded exactly once by its session (caretaker#60: a
    missing exit left CLOSE-WAIT sockets behind, and the stop deferred forever).
+   A session's *slot* is bound to the session, not to the handler coroutine that
+   happens to be scheduled: the pump re-checks whether the client is still
+   there, every write is bounded by the connection-silence budget, and the idle
+   boundary reconciles the counter against the sessions that actually hold it,
+   so a slot cannot outlive the sockets that held it (caretaker#62: an unbounded
+   ``drain()`` let a client that stopped reading freeze both directions, and the
+   only concurrency permit stayed consumed with no connection behind it).
 
 2. **Wake proxy** — Comfy clients point at ``CARETAKER_COMFY_PROXY_PORT``
    (the public Comfy port); Comfy itself moves to the internal port. On an
@@ -83,7 +90,16 @@ Config (env, mirrors the TTS/STT module idiom):
 - ``CARETAKER_COMFY_CONN_IDLE_TIMEOUT``  per-connection silence budget before
                                     the proxy closes it (default 300; 0 =
                                     never) — an abandoned client must not pin
-                                    its connection slot forever
+                                    its connection slot forever. It bounds the
+                                    *write* side as well as the read side: a
+                                    peer that accepts no byte for it is as dead
+                                    as a silent reader.
+- ``CARETAKER_COMFY_SHUTDOWN_TIMEOUT`` seconds the wake proxy may spend closing
+                                    its open sessions and its listening socket
+                                    at shutdown (default 5). The lifespan
+                                    shutdown is bounded, so a connection that
+                                    will not die cannot hold the process until
+                                    systemd's ``TimeoutStopSec`` SIGKILLs it.
 - ``CARETAKER_COMFY_MAX_CONCURRENT``    proxied connection slots (default 1):
                                         clients wait for each other instead of
                                         piling onto the GPU
@@ -176,6 +192,12 @@ _slot_semaphore: asyncio.Semaphore | None = None
 _slot_semaphore_size = 0
 _slot_active = 0
 _slot_waiting = 0
+# Everything a proxied connection owns lives on its ``_ProxySession``; this is
+# the registry of the sessions that have not folded yet. It exists so a slot's
+# fate does not depend on a handler coroutine still being scheduled: a slot is
+# only legitimate while a registered session that can release it exists, and
+# that invariant is checked instead of assumed (caretaker#62).
+_live_sessions: set = set()
 _last_free_mb: int | None = None
 _vram_policy_warned = False
 # Serializes the VRAM gate: even with MAX_CONCURRENT > 1 only one probe/nudge
@@ -760,8 +782,14 @@ async def _idle_watcher_tick() -> str:
     "deferred" | "backoff" | "disabled" | "idle" | "down" | "off".
 
     Kept as its own awaitable so pins can drive a single tick without the
-    30 s loop."""
+    30 s loop.
+
+    The tick starts by reconciling the proxy's slot accounting: a permit that no
+    live connection can release is a contradiction (`slot_active` above the
+    sessions that hold it), and this periodic pass is where it is named and
+    folded instead of standing until a restart (caretaker#62)."""
     global _last_activity_monotonic, _stop_failures, _stop_retry_not_before
+    _reconcile_slot_accounting()
     idle_seconds = _idle_seconds()
     if not comfy_enabled() or idle_seconds <= 0:
         return "off"
@@ -860,11 +888,18 @@ class _IdleHold:
 
 
 async def _close_writer(writer: Any) -> None:
-    """Close a socket and wait for the close to land.
+    """Close a socket and make sure it is really closed.
 
     ``close()`` alone schedules the FIN; not waiting leaves a socket that is
     still open on our side. A CLOSE-WAIT is a socket we never closed, which is
-    exactly what the operator measured on 8033/8188 (caretaker#60)."""
+    exactly what the operator measured on 8033/8188 (caretaker#60).
+
+    Waiting is not enough either: a *graceful* close completes only once the peer
+    has accepted the data still buffered for it, so a peer that stopped reading
+    keeps the socket (and the CLOSE-WAIT row, and the descriptor) alive for good
+    — the operator's second measured symptom. The one-second window is for that
+    final flush; past it the transport is aborted, which is the only way to
+    release a peer that will not read (caretaker#62)."""
     if writer is None:
         return
     try:
@@ -872,8 +907,15 @@ async def _close_writer(writer: Any) -> None:
         wait_closed = getattr(writer, "wait_closed", None)
         if wait_closed is not None:
             await asyncio.wait_for(wait_closed(), timeout=1.0)
+            return
+    except TimeoutError:
+        logger.debug("Comfy proxy: peer accepted no close within 1s — aborting the socket")
     except Exception:  # A socket that is already gone is not a problem.
         logger.debug("Comfy proxy: closing a socket failed", exc_info=True)
+    abort = getattr(getattr(writer, "transport", None), "abort", None)
+    if abort is not None:
+        with contextlib.suppress(Exception):
+            abort()
 
 
 class _ProxySession:
@@ -903,6 +945,7 @@ class _ProxySession:
         self._sem: asyncio.Semaphore | None = None
         self._released = False
         self._closed = False
+        _live_sessions.add(self)
 
     def client_gone(self) -> bool:
         """True when the peer closed its side and left us nothing to serve.
@@ -931,6 +974,10 @@ class _ProxySession:
     def attach_slot(self, sem: asyncio.Semaphore) -> None:
         self._sem = sem
 
+    def holds_slot(self) -> bool:
+        """Does this session still own a concurrency permit?"""
+        return self._sem is not None
+
     def attach_upstream(
         self,
         reader: asyncio.StreamReader,
@@ -958,8 +1005,13 @@ class _ProxySession:
         if self._closed:
             return
         self._closed = True
-        await _close_writer(self.client_writer)
-        await _close_writer(self.upstream_writer)
+        try:
+            await _close_writer(self.client_writer)
+            await _close_writer(self.upstream_writer)
+        finally:
+            # Only a folded session leaves the registry: while it is here the
+            # slot-accounting check can see what the counter should be.
+            _live_sessions.discard(self)
 
 
 def _half_close(writer: Any) -> bool:
@@ -994,6 +1046,13 @@ async def _pipe(
     otherwise pin its connection slot up forever — so a connection silent for
     ``CARETAKER_COMFY_CONN_IDLE_TIMEOUT`` seconds (default 300; 0 = never) is
     closed from our side. Comfy's own ws client reconnects transparently.
+
+    The same budget bounds the *write* side. ``drain()`` waits for the peer to
+    accept what was written, and it had no ceiling: a peer that stopped reading
+    froze this direction inside ``drain()``, where it could no longer read — so
+    this pipe never noticed that its own reader had gone, and the session (with
+    its slot) outlived every socket. A peer that accepts no byte for the silence
+    budget is held to the same verdict as a peer that sends none (caretaker#62).
 
     ``sniff`` (client → upstream only) sees each chunk *before* it is
     forwarded, so work is recorded and the hold is updated before Comfy can act
@@ -1032,9 +1091,14 @@ async def _pipe(
                     else:
                         hold.close()
             writer.write(chunk)
-            await writer.drain()
+            if conn_idle > 0:
+                await asyncio.wait_for(writer.drain(), timeout=conn_idle)
+            else:
+                await writer.drain()
     except TimeoutError:
-        logger.info("Comfy proxy: connection silent for %ss — releasing", conn_idle)
+        logger.info(
+            "Comfy proxy: connection made no progress for %ss — releasing", conn_idle
+        )
     except Exception:  # A broken pipe on either side is normal.
         logger.debug("Comfy proxy pipe closed after an error", exc_info=True)
     finally:
@@ -1083,6 +1147,18 @@ def _close_grace() -> int:
     or a home link; a client that disconnects mid-request is not affected by this
     at all — that socket is closed at once, because no answer is coming."""
     return max(0, _env_int("CARETAKER_COMFY_CLOSE_GRACE", 2))
+
+
+def _proxy_shutdown_timeout() -> float:
+    """Seconds the wake proxy may spend folding its sessions at shutdown.
+
+    ``Server.wait_closed()`` returns only once every accepted connection's
+    handler has finished, so a connection that will not die used to pin the
+    whole lifespan shutdown: the production unit sat in silence for its entire
+    ``TimeoutStopSec`` (90 s) and was SIGKILLed, three stops in a row
+    (caretaker#62). Closing the sessions first is what ends those handlers; this
+    is the ceiling for the rest, so shutdown always completes."""
+    return max(0.0, float(_env_int("CARETAKER_COMFY_SHUTDOWN_TIMEOUT", 5)))
 
 
 def _request_max_seconds() -> int:
@@ -1504,9 +1580,20 @@ async def _vram_gate(*, comfy_running: bool | None = None) -> dict[str, Any] | N
 #: queue of waiters costs nothing.
 _SLOT_POLL_SECONDS = 0.1
 
+#: How often a *piped* session re-checks its client while neither direction has
+#: ended. A disconnect is normally observed by the client->upstream pipe
+#: returning; this covers the case where that pipe is blocked writing to an
+#: upstream that stopped reading, so the EOF cannot be read. Without it a
+#: vanished client is only noticed when the other direction's silence budget
+#: expires — and the slot it holds lives that whole time (caretaker#62).
+_PUMP_POLL_SECONDS = 0.5
+
 
 async def _acquire_slot(
-    timeout_s: int, *, gone: Callable[[], bool] | None = None
+    timeout_s: int,
+    *,
+    gone: Callable[[], bool] | None = None,
+    session: _ProxySession | None = None,
 ) -> tuple[bool, asyncio.Semaphore | None]:
     """Acquire a connection slot; ``(False, None)`` on timeout or when ``gone``
     reports the waiting client left.
@@ -1516,7 +1603,14 @@ async def _acquire_slot(
     permit. The wait is polled rather than one long ``wait_for`` so a client that
     disconnects while queued is dropped immediately: it used to stay in
     CLOSE-WAIT with its hold open for the whole slot budget, which kept the idle
-    stop deferred (caretaker#60)."""
+    stop deferred (caretaker#60).
+
+    ``session`` takes ownership of the permit inside this call, in the same
+    synchronous step that counts it. That is what makes the two inseparable: a
+    cancellation between the acquire and the caller's next statement can no
+    longer leave a counted permit that no session is able to release, and the
+    idle boundary can always compare ``_slot_active`` against the sessions that
+    actually hold a permit (caretaker#62)."""
     global _slot_active, _slot_waiting
     sem = _get_slot_semaphore()
     started = time.monotonic()
@@ -1536,6 +1630,8 @@ async def _acquire_slot(
     finally:
         _slot_waiting -= 1
     _slot_active += 1
+    if session is not None:
+        session.attach_slot(sem)
     elapsed = time.monotonic() - started
     if elapsed > 0.05:
         logger.info("Comfy proxy: connection waited %.1fs for a slot", elapsed)
@@ -1564,6 +1660,56 @@ def _release_slot(sem: asyncio.Semaphore) -> None:
             _slot_semaphore_size,
         )
         _slot_semaphore = None
+
+
+def _reconcile_slot_accounting() -> int:
+    """Fold slots no live connection can release, and report the contradiction.
+
+    ``slot_active`` is the number of proxied connections that hold a concurrency
+    permit, and a permit may only be held while a session that can release it
+    exists. Nothing used to check that: a session whose client had vanished kept
+    its slot forever, and with ``max_concurrent: 1`` that one leaked permit was
+    the whole capacity — every later client queued for a permit nothing would
+    ever release and gave up, while the idle stop could not be reasoned about
+    (caretaker#62, measured as ``slot_active=1`` with zero live connections).
+
+    Two shapes are repaired, and both are logged rather than silently patched:
+
+    * a registered session whose client is already gone can never use its slot
+      again — its request side is folded here (idempotent with the session's own
+      release, which the pump still performs);
+    * a counter larger than the sessions that hold it is phantom: the surplus
+      permits are returned to the shared semaphore so a queued client is served.
+
+    Returns the number of permits reclaimed (0 = the accounting is consistent)."""
+    global _slot_active
+    before = _slot_active
+    folded = 0
+    for session in list(_live_sessions):
+        if session.holds_slot() and session.client_gone():
+            session.release_request_side()
+            folded += 1
+    holders = sum(1 for session in _live_sessions if session.holds_slot())
+    surplus = _slot_active - holders
+    if surplus > 0:
+        # A permit with no session behind it can never be released by an exit
+        # path, so give it straight back to the instance the waiters are on.
+        for _ in range(surplus):
+            if _slot_semaphore is not None:
+                _slot_semaphore.release()
+        _slot_active = holders
+    if folded or surplus > 0:
+        logger.warning(
+            "⚠️ Comfy slot accounting: %d slot(s) held with no live connection "
+            "(folded %d gone session(s), returned %d permit(s); slot_active %d -> %d) "
+            "— a slot may not outlive the sockets that held it",
+            folded + max(0, surplus),
+            folded,
+            max(0, surplus),
+            before,
+            holders,
+        )
+    return folded + max(0, surplus)
 
 
 async def _handle_client(
@@ -1599,7 +1745,13 @@ async def _pump(session: _ProxySession) -> None:
     go the moment no more requests can arrive — and an *incomplete* request ends
     the session at once, while a complete one still gets its answer delivered
     within ``CARETAKER_COMFY_CLOSE_GRACE`` (RFC 9112: a server may answer a
-    half-closed client, and the socket has to exist for that)."""
+    half-closed client, and the socket has to exist for that).
+
+    The wait is polled rather than one unbounded ``wait()``: when both
+    directions are blocked writing to peers that stopped reading, the client's
+    end of stream is never read, so the wait alone would never end even though
+    the client is gone. ``client_gone()`` is the independent signal, and the
+    slot it protects is folded the moment it answers yes (caretaker#62)."""
     to_upstream = asyncio.create_task(
         _pipe(
             session.client_reader,
@@ -1612,12 +1764,19 @@ async def _pump(session: _ProxySession) -> None:
         _pipe(session.upstream_reader, session.client_writer)
     )
     try:
-        done, _pending = await asyncio.wait(
-            {to_upstream, to_client}, return_when=asyncio.FIRST_COMPLETED
-        )
-        if to_upstream in done:
-            # The client's side ended: no more requests can arrive, so its hold
-            # and its slot go now rather than when Comfy speaks again.
+        done: set[asyncio.Task] = set()
+        while True:
+            done, _pending = await asyncio.wait(
+                {to_upstream, to_client},
+                timeout=_PUMP_POLL_SECONDS,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if done or session.client_gone():
+                break
+        if to_upstream in done or session.client_gone():
+            # The client's side ended — by its own FIN, or because it is gone
+            # while both pipes are stuck: no more requests can arrive, so its
+            # hold and its slot go now rather than when Comfy speaks again.
             session.release_request_side()
             # An INCOMPLETE request is over — nobody is left to read an answer,
             # and this is the socket that used to stay in CLOSE-WAIT. A complete
@@ -1671,7 +1830,9 @@ async def _prepare_upstream(session: _ProxySession) -> bool:
             return False
     if session.client_gone():
         return False  # a cold start can take a minute; the client may be gone
-    ok, sem = await _acquire_slot(_slot_wait_timeout(), gone=session.client_gone)
+    ok, _sem = await _acquire_slot(
+        _slot_wait_timeout(), gone=session.client_gone, session=session
+    )
     if not ok:
         if session.client_gone():
             return False  # nobody left to answer: the session closes instead
@@ -1681,13 +1842,17 @@ async def _prepare_upstream(session: _ProxySession) -> bool:
             {"error": "comfy_slot_timeout", "message": "Comfy proxy slot wait timed out"},
         )
         return False
-    session.attach_slot(sem)
     # The gate runs INSIDE the slot (and is lock-serialized) so probing
     # and /free nudges stay bounded by max_concurrent instead of fanning
     # out per waiting client.
     gate_error = await _vram_gate()
     if gate_error is not None:
         await _synthetic_503(client_reader, client_writer, gate_error)
+        return False
+    if session.client_gone():
+        # The gate can legitimately take the whole wait budget, and a client
+        # that gave up during it has nothing left to serve: skip the upstream
+        # connect and let the session fold the slot now (caretaker#62).
         return False
     try:
         upstream_reader, upstream_writer = await asyncio.open_connection(
@@ -1739,8 +1904,25 @@ async def init_async() -> None:
         )
 
 
+async def _close_proxy_sessions() -> None:
+    """Fold every open proxied session (used by the shutdown path).
+
+    ``Server.wait_closed()`` returns only after each accepted connection's
+    handler has finished, and a handler finishes when its pipes end. Closing the
+    session's sockets is what ends a blocked pipe; doing it before the wait is
+    what keeps one held connection from pinning the whole lifespan shutdown
+    until systemd's ``TimeoutStopSec`` SIGKILLs the process (caretaker#62).
+    Every ``close()`` is idempotent, so a session that its own handler is
+    finishing at the same time is not double-released."""
+    sessions = list(_live_sessions)
+    if not sessions:
+        return
+    logger.info("Comfy wake proxy: closing %d open connection(s) at shutdown", len(sessions))
+    await asyncio.gather(*(session.close() for session in sessions), return_exceptions=True)
+
+
 async def shutdown_async() -> None:
-    """Cancel the watcher and release the proxy socket (lifespan shutdown)."""
+    """Cancel the watcher, fold the proxied connections and release the socket."""
     global _watcher_task, _proxy_server, _enabled, _stop_failures, _stop_retry_not_before
     if _watcher_task is not None:
         _watcher_task.cancel()
@@ -1749,13 +1931,27 @@ async def shutdown_async() -> None:
         except (asyncio.CancelledError, Exception):  # Shutdown is best-effort.
             logger.debug("Comfy idle watcher stopped during shutdown", exc_info=True)
         _watcher_task = None
-    if _proxy_server is not None:
-        _proxy_server.close()
+    server, _proxy_server = _proxy_server, None
+    if server is not None:
+        server.close()
+        await _close_proxy_sessions()
+        budget = _proxy_shutdown_timeout()
         try:
-            await _proxy_server.wait_closed()
+            if budget > 0:
+                await asyncio.wait_for(server.wait_closed(), timeout=budget)
+            else:
+                await server.wait_closed()
+        except TimeoutError:
+            # The listening socket is closed either way and the sessions are
+            # folded above; a handler that has not returned yet is abandoned
+            # rather than allowed to hold the process (caretaker#62).
+            logger.warning(
+                "⚠️ Comfy wake proxy: connections still open after %.0fs of shutdown — "
+                "abandoning them so the process can stop",
+                budget,
+            )
         except Exception:
             logger.debug("Comfy proxy wait_closed failed during shutdown", exc_info=True)
-        _proxy_server = None
     _enabled = False
     # A re-armed lifecycle starts from a clean retry schedule, not from the
     # previous process generation's failure count.
