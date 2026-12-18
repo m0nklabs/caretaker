@@ -17,6 +17,8 @@ from caretaker import comfy as comfy_mod
 @pytest.fixture(autouse=True)
 def _fresh_state():
     comfy_mod._last_activity_monotonic = None
+    comfy_mod._stop_failures = 0
+    comfy_mod._stop_retry_not_before = 0.0
     comfy_mod._idle_holds = 0
     comfy_mod._open_holds.clear()
     comfy_mod._proxy_server = None
@@ -151,6 +153,227 @@ async def test_unreachable_comfy_parks_clock(monkeypatch):
 async def test_zero_idle_budget_disables_watch(monkeypatch):
     _env(monkeypatch, CARETAKER_COMFY_IDLE_SECONDS="0")
     assert await comfy_mod._idle_watcher_tick() == "off"
+
+
+@pytest.mark.asyncio
+async def test_arm_reports_a_missing_stop_command_once(monkeypatch, caplog):
+    """caretaker#28: no stop command is a static fact, decided once at arm time.
+
+    Before this pin every idle tick called ``stop_comfy()`` and ``_shell()``
+    answered "Comfy stop: no command configured" — ~120 identical warnings per
+    hour, forever, on a host where no configuration could ever make the attempt
+    succeed. The decision belongs to the arm line; the steady-state journal is
+    silent. This pin drives eight ticks and asserts exactly one warning.
+    """
+    _env(monkeypatch, CARETAKER_COMFY_IDLE_SECONDS="5", CARETAKER_COMFY_STOP_COMMAND="")
+
+    async def snap():
+        return {"queue_running": [], "queue_pending": []}
+
+    monkeypatch.setattr(comfy_mod, "_queue_snapshot", snap)
+    attempts = []
+
+    async def never_stop():
+        attempts.append(1)
+        return False
+
+    monkeypatch.setattr(comfy_mod, "stop_comfy", never_stop)
+
+    async def idle_loop():
+        # Pin the decision, not the scheduling: the real loop's own tick could
+        # otherwise park the idle clock between the driven ticks below.
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(comfy_mod, "_idle_watcher_loop", idle_loop)
+    caplog.set_level(logging.INFO, logger="caretaker.comfy")
+
+    await comfy_mod.init_async()  # arming is the one and only report
+    try:
+        comfy_mod._last_activity_monotonic = time.monotonic() - 60
+        results = [await comfy_mod._idle_watcher_tick() for _ in range(8)]
+    finally:
+        await comfy_mod.shutdown_async()
+
+    assert results == ["disabled"] * 8
+    assert attempts == []  # never attempts a stop it cannot run
+    expected_report = (
+        "Comfy lifecycle armed without a stop command: idle release disabled "
+        "(set CARETAKER_COMFY_STOP_COMMAND to enable it)"
+    )
+    warnings = [
+        record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING
+    ]
+    assert warnings == [expected_report]
+    # The report keeps its context: the ordinary arm line is right beside it.
+    assert "Comfy lifecycle armed (idle 5s, proxy 0)" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_configured_stop_arms_without_a_warning(monkeypatch, caplog):
+    """The arm-time warning is about the missing command only — a configured
+    lifecycle arms as quietly as it did before caretaker#28."""
+    _env(monkeypatch)
+
+    async def idle_loop():
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(comfy_mod, "_idle_watcher_loop", idle_loop)
+    caplog.set_level(logging.INFO, logger="caretaker.comfy")
+    await comfy_mod.init_async()
+    await comfy_mod.shutdown_async()
+
+    assert "Comfy lifecycle armed (idle 300s, proxy 0)" in caplog.text
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+@pytest.mark.asyncio
+async def test_failed_stop_backs_off_instead_of_retrying_every_tick(monkeypatch, caplog):
+    """caretaker#28: a *configured* stop that fails is still logged per attempt,
+    but retried on a doubling delay (30 s, 60 s, …, capped at 600 s) instead of
+    on every tick forever. A successful stop ends the streak and resets it."""
+    _env(monkeypatch, CARETAKER_COMFY_IDLE_SECONDS="5")
+
+    async def snap():
+        return {"queue_running": [], "queue_pending": []}
+
+    monkeypatch.setattr(comfy_mod, "_queue_snapshot", snap)
+    outcomes = [False, False, True]
+    attempts = []
+
+    async def stop():
+        attempts.append(1)
+        return outcomes[len(attempts) - 1]
+
+    monkeypatch.setattr(comfy_mod, "stop_comfy", stop)
+    caplog.set_level(logging.INFO, logger="caretaker.comfy")
+    comfy_mod._last_activity_monotonic = time.monotonic() - 60
+
+    assert await comfy_mod._idle_watcher_tick() == "stop_failed"
+    assert len(attempts) == 1
+    assert comfy_mod._stop_failures == 1
+    # One tick of backoff: the very next watcher pass must not re-run the command.
+    assert 25 < comfy_mod._stop_retry_not_before - time.monotonic() <= 30
+    assert await comfy_mod._idle_watcher_tick() == "backoff"
+    assert len(attempts) == 1
+
+    # Once the delay has elapsed the attempt runs again, at double the wait.
+    comfy_mod._stop_retry_not_before = 0.0
+    assert await comfy_mod._idle_watcher_tick() == "stop_failed"
+    assert comfy_mod._stop_failures == 2
+    assert 55 < comfy_mod._stop_retry_not_before - time.monotonic() <= 60
+
+    # A success ends the streak: the schedule is reset for the next failure.
+    comfy_mod._stop_retry_not_before = 0.0
+    assert await comfy_mod._idle_watcher_tick() == "stopped"
+    assert comfy_mod._stop_failures == 0
+    assert comfy_mod._stop_retry_not_before == 0.0
+    assert caplog.text.count("Comfy stop failed 1 time(s) in a row") == 1
+    assert "next attempt in 30 s" in caplog.text
+    assert "next attempt in 60 s" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_stop_retry_survives_the_1025th_consecutive_failure(monkeypatch):
+    """caretaker#28 review finding (#88): cap the exponent before converting it.
+
+    ``2 ** 1024`` is an integer no float can hold, so the pre-fix
+    ``min(30.0 * 2 ** (failures - 1), ceiling)`` raised ``OverflowError`` on the
+    1,025th consecutive failure — roughly seven days at the default ceiling. The
+    error escaped the tick, so ``_record_stop_failure()`` never moved the retry
+    deadline and the watcher resumed a stop attempt (and its warnings) every
+    30 s: the very defect this change removes, seven days later.
+
+    Red on 2e877906 with ``OverflowError: int too large to convert to float``.
+    """
+    _env(monkeypatch, CARETAKER_COMFY_IDLE_SECONDS="5")
+
+    async def snap():
+        return {"queue_running": [], "queue_pending": []}
+
+    monkeypatch.setattr(comfy_mod, "_queue_snapshot", snap)
+
+    async def failed_stop():
+        return False
+
+    monkeypatch.setattr(comfy_mod, "stop_comfy", failed_stop)
+    comfy_mod._stop_failures = 1024  # 1,024 failures behind us: this is 1,025
+    comfy_mod._last_activity_monotonic = time.monotonic() - 60
+
+    assert await comfy_mod._idle_watcher_tick() == "stop_failed"
+    assert comfy_mod._stop_failures == 1025
+    # The deadline really moved: the ceiling bounds the wait, the tick backs off.
+    assert 595 < comfy_mod._stop_retry_not_before - time.monotonic() <= 600
+    assert await comfy_mod._idle_watcher_tick() == "backoff"
+
+
+def test_stop_retry_delay_caps_at_the_ceiling(monkeypatch):
+    """The retry schedule is bounded, so a permanently broken command settles at
+    one attempt (and one log pair) per ceiling instead of per tick."""
+    _env(monkeypatch)
+    cases = (
+        (0, 0.0),
+        (1, 30.0),
+        (2, 60.0),
+        (5, 480.0),
+        (6, 600.0),
+        (40, 600.0),
+        (1024, 600.0),
+        (1025, 600.0),  # the exponent where a float conversion used to overflow
+        (10**6, 600.0),
+    )
+    for failures, expected in cases:
+        monkeypatch.setattr(comfy_mod, "_stop_failures", failures)
+        assert comfy_mod._stop_retry_delay() == expected
+
+
+def test_stop_retry_ceiling_is_configurable_and_validated(monkeypatch):
+    """``CARETAKER_COMFY_STOP_RETRY_MAX_SECONDS`` is honoured (not ignored) and a
+    value below one watcher tick is clamped instead of turning the backoff into a
+    sub-tick hammer."""
+    _env(monkeypatch, CARETAKER_COMFY_STOP_RETRY_MAX_SECONDS="90")
+    monkeypatch.setattr(comfy_mod, "_stop_failures", 3)  # 120 s uncapped
+    assert comfy_mod._stop_retry_delay() == 90.0
+    _env(monkeypatch, CARETAKER_COMFY_STOP_RETRY_MAX_SECONDS="5")  # below the tick
+    assert comfy_mod._stop_retry_delay() == 30.0
+    _env(monkeypatch, CARETAKER_COMFY_STOP_RETRY_MAX_SECONDS="soon")  # garbage
+    assert comfy_mod._stop_retry_delay() == 120.0  # the default 600 s cap
+
+
+@pytest.mark.asyncio
+async def test_status_reports_a_missing_stop_command(monkeypatch):
+    """The quiet journal must not hide the disabled release path (caretaker#28):
+    ``/comfy/status`` keeps reporting the idle budget, the enabled state and
+    whether a stop command is configured at all."""
+    _env(monkeypatch, CARETAKER_COMFY_STOP_COMMAND="", CARETAKER_COMFY_PROXY_PORT="18128")
+
+    def offline(request):
+        raise httpx.ConnectError("Synthetic offline backend", request=request)
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        comfy_mod.httpx,
+        "AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(offline), **kwargs),
+    )
+    status = await comfy_mod.astatus()
+    assert status["idle_seconds"] == 300
+    assert status["enabled"] is True
+    assert status["start_configured"] is True
+    assert status["stop_configured"] is False  # the release path is disabled
+
+
+@pytest.mark.asyncio
+async def test_explicit_release_still_reports_a_missing_command(monkeypatch, caplog):
+    """The fix silences the idle watcher, not the operator.
+
+    ``POST /comfy/release`` calls the same ``stop_comfy()``; on an unconfigured
+    host that request still fails with its reason (and a ``comfy_stop_failed``
+    503), once per request. That line is request-triggered, so it stops when the
+    caller stops — unlike the watcher's old per-tick repeat (caretaker#28)."""
+    _env(monkeypatch, CARETAKER_COMFY_STOP_COMMAND="")
+    caplog.set_level(logging.WARNING, logger="caretaker.comfy")
+    assert await comfy_mod.stop_comfy() is False
+    assert caplog.text.count("Comfy stop: no command configured") == 1
 
 
 # --- wake proxy ---

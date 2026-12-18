@@ -13,6 +13,17 @@ Two mechanisms live here:
    ``CARETAKER_COMFY_STOP_COMMAND`` (e.g. ``schtasks /End /tn ComfyUIServer``).
    Any queued/executing work resets the timer.
 
+   **No stop command means no release path** (caretaker#28): an unset or blank
+   ``CARETAKER_COMFY_STOP_COMMAND`` is a static fact, decided once when the
+   lifecycle is armed and said once there — the watcher then never attempts a
+   stop and never warns about the missing command again, instead of writing a
+   "no command configured" line on every tick forever. A *configured* stop that
+   keeps failing is still logged per attempt, but retried with exponential
+   backoff (30 s doubling to a ceiling, default 10 min, see
+   ``CARETAKER_COMFY_STOP_RETRY_MAX_SECONDS``); one successful stop resets the
+   schedule. ``astatus()`` keeps reporting the truth either way: the idle budget
+   and ``stop_configured`` say whether the release can actually run.
+
    **Work, not traffic, resets the timer** (correction, 2026-12-09): the queue
    snapshot is the authority, and the only other thing that counts as work is a
    job submission the proxy recognises as it passes (``POST /prompt``, or the
@@ -45,6 +56,10 @@ Config (env, mirrors the TTS/STT module idiom):
                                     settings yaml ``services.comfyui_url``)
 - ``CARETAKER_COMFY_START_COMMAND`` shell command that starts Comfy
 - ``CARETAKER_COMFY_STOP_COMMAND``  shell command that stops Comfy
+- ``CARETAKER_COMFY_STOP_RETRY_MAX_SECONDS``  ceiling for the idle-stop retry
+                                    backoff (default 600: a stop command that
+                                    keeps failing is retried at most once per
+                                    ceiling, not on every tick)
 - ``CARETAKER_COMFY_PROXY_PORT``    public listen port (default 0 = proxy off)
 - ``CARETAKER_COMFY_PROXY_BIND``    listen interface (default 127.0.0.1 — the
                                     on-demand wake is local-only unless the
@@ -131,6 +146,17 @@ _watcher_task: asyncio.Task | None = None
 _proxy_server: asyncio.AbstractServer | None = None
 _start_lock = asyncio.Lock()
 _enabled = False
+# Idle-release retry policy (caretaker#28). An *unconfigured* stop command is a
+# static fact, not a failure: it is reported once at arm time and the watcher
+# never attempts a stop (see ``stop_configured``). A *configured* stop that keeps
+# failing is retried with exponential backoff — one tick (30 s) doubling to a
+# ceiling — and a successful stop resets the schedule, so the journal carries one
+# line per attempt at a falling rate instead of ~120 warnings per hour forever.
+# Backoff, not a give-up state: a stop command usually fails because the engine is
+# mid-shutdown or its service is busy, and that condition clears by itself.
+_IDLE_WATCHER_PERIOD_S = 30.0
+_stop_failures = 0
+_stop_retry_not_before = 0.0
 # Open holds on the idle release (``_IdleHold``): a connection whose request has
 # been accepted but not fully received. The wake probe, a slot wait, the VRAM
 # gate and the upstream connect can hold a client's request for seconds, and a
@@ -238,6 +264,18 @@ def comfy_enabled() -> bool:
     return _env("CARETAKER_COMFY_IDLE_SECONDS", "300") != "0" or _env(
         "CARETAKER_COMFY_PROXY_PORT", "0"
     ) not in ("", "0")
+
+
+def stop_configured() -> bool:
+    """Is a stop command configured at all? Without one there is no release path.
+
+    A static fact, not a transient failure: it is reported exactly once when the
+    lifecycle is armed (``init_async``) and the idle watcher then neither
+    attempts a stop nor logs about the missing command on a tick. Before this
+    decision the empty-command warning was re-emitted every 30 s, forever
+    (caretaker#28). The check reads the env on call, like every other comfy
+    setting, so the decision can never go stale within a process."""
+    return bool(_env("CARETAKER_COMFY_STOP_COMMAND", "").strip())
 
 
 def _idle_seconds() -> int:
@@ -664,13 +702,66 @@ def _defer_for_open_holds() -> bool:
     return False
 
 
+def _stop_retry_max_s() -> float:
+    """Ceiling for the stop-retry backoff (default 600 s, env-overridable).
+
+    Clamped to at least one watcher tick: a smaller ceiling would ask for a retry
+    the loop cannot schedule sooner than its own period. Malformed values fall
+    back to the default through ``_env_int``."""
+    return float(
+        max(
+            _env_int("CARETAKER_COMFY_STOP_RETRY_MAX_SECONDS", 600),
+            int(_IDLE_WATCHER_PERIOD_S),
+        )
+    )
+
+
+def _stop_retry_delay() -> float:
+    """How long to wait before the next stop attempt, given the failures so far.
+
+    The exponent is bounded *before* the value is computed, not only afterwards:
+    ``2 ** 1024`` is an integer no float can hold, so computing it and capping the
+    product raises ``OverflowError`` on the 1,025th consecutive failure (about
+    seven days at the default ceiling). That error escaped the tick and left the
+    retry deadline expired, which put the watcher back on a stop attempt — and its
+    warnings — every 30 s (caretaker#28 review finding). Doubling stops at the
+    ceiling instead, so any failure count yields a bounded delay."""
+    if _stop_failures <= 0:
+        return 0.0
+    ceiling = _stop_retry_max_s()
+    delay = _IDLE_WATCHER_PERIOD_S
+    doublings = 0
+    while delay < ceiling and doublings < _stop_failures - 1:
+        delay *= 2
+        doublings += 1
+    return min(delay, ceiling)
+
+
+def _record_stop_failure() -> None:
+    """Count a failed stop attempt and throttle the next one (caretaker#28).
+
+    ``_shell()`` already logged the failure itself; this line adds what it cannot
+    know — that the retry is backing off instead of re-running a broken command
+    on every tick — and the running count, so "still broken after N attempts" is
+    visible at a glance rather than inferred from a wall of identical lines."""
+    global _stop_failures, _stop_retry_not_before
+    _stop_failures += 1
+    delay = _stop_retry_delay()
+    _stop_retry_not_before = time.monotonic() + delay
+    logger.warning(
+        "⚠️ Comfy stop failed %d time(s) in a row — next attempt in %.0f s",
+        _stop_failures,
+        delay,
+    )
+
+
 async def _idle_watcher_tick() -> str:
     """One watcher pass: returns "stopped" | "stop_failed" | "busy" |
-    "deferred" | "idle" | "down" | "off".
+    "deferred" | "backoff" | "disabled" | "idle" | "down" | "off".
 
     Kept as its own awaitable so pins can drive a single tick without the
     30 s loop."""
-    global _last_activity_monotonic
+    global _last_activity_monotonic, _stop_failures, _stop_retry_not_before
     idle_seconds = _idle_seconds()
     if not comfy_enabled() or idle_seconds <= 0:
         return "off"
@@ -695,11 +786,22 @@ async def _idle_watcher_tick() -> str:
         return "idle"
     idle_for = time.monotonic() - _last_activity_monotonic
     if idle_for > idle_seconds:
+        if not stop_configured():
+            # Decided once at arm time and reported there (init_async): without a
+            # stop command the release path is disabled for this process, so the
+            # tick never attempts a stop it cannot run and never warns about it.
+            return "disabled"
+        if time.monotonic() < _stop_retry_not_before:
+            # A configured stop is failing; the backoff sets when it may run again.
+            return "backoff"
         if await stop_comfy():
             # One decision line per stop: the operator's answer to "why did
             # Comfy go down?" — and the idle budget that was configured.
+            _stop_failures = 0
+            _stop_retry_not_before = 0.0
             logger.info("Comfy stopped after %.0f s idle", idle_for)
             return "stopped"
+        _record_stop_failure()
         return "stop_failed"
     return "idle"
 
@@ -711,7 +813,7 @@ async def _idle_watcher_loop() -> None:
             await _idle_watcher_tick()
         except Exception as exc:  # noqa: BLE001 — the watcher must never die
             logger.warning("Comfy idle watcher error: %r", exc)
-        await asyncio.sleep(30)
+        await asyncio.sleep(_IDLE_WATCHER_PERIOD_S)
 
 
 # ------------------------------------------------------------------ wake proxy
@@ -1627,11 +1729,19 @@ async def init_async() -> None:
     _watcher_task = asyncio.create_task(_idle_watcher_loop())
     await start_proxy()
     logger.info("Comfy lifecycle armed (idle %ss, proxy %s)", _idle_seconds(), _env("CARETAKER_COMFY_PROXY_PORT", "0"))
+    if not stop_configured():
+        # The one and only report of a static fact (caretaker#28). After this line
+        # the idle watcher is silent about it: no command means no release path,
+        # and repeating that every 30 s buried every real warning in the journal.
+        logger.warning(
+            "Comfy lifecycle armed without a stop command: idle release disabled "
+            "(set CARETAKER_COMFY_STOP_COMMAND to enable it)"
+        )
 
 
 async def shutdown_async() -> None:
     """Cancel the watcher and release the proxy socket (lifespan shutdown)."""
-    global _watcher_task, _proxy_server, _enabled
+    global _watcher_task, _proxy_server, _enabled, _stop_failures, _stop_retry_not_before
     if _watcher_task is not None:
         _watcher_task.cancel()
         try:
@@ -1647,6 +1757,10 @@ async def shutdown_async() -> None:
             logger.debug("Comfy proxy wait_closed failed during shutdown", exc_info=True)
         _proxy_server = None
     _enabled = False
+    # A re-armed lifecycle starts from a clean retry schedule, not from the
+    # previous process generation's failure count.
+    _stop_failures = 0
+    _stop_retry_not_before = 0.0
     logger.info("Comfy lifecycle disarmed")
 
 
