@@ -991,6 +991,16 @@ class _ProxySession:
             return bool(eof)
         return bool(at_eof()) if at_eof is not None else False
 
+    def is_released(self) -> bool:
+        """Has this session's request side been folded already?
+
+        ``_released`` is set by the first ``release_request_side()`` — including
+        the one ``close()`` performs before it tears the sockets down — and every
+        later release returns at once. A permit handed to such a session could
+        therefore never be given back, which is why an acquisition checks this
+        before it counts itself (caretaker#62 review round 3)."""
+        return self._released
+
     def request_is_over(self) -> bool:
         """True only when this session's request can no longer change.
 
@@ -1690,6 +1700,16 @@ async def _acquire_slot(
             break
     finally:
         _slot_waiting -= 1
+    if session is not None and session.is_released():
+        # The session was folded while this wait was pending — shutdown closes a
+        # queued session without cancelling the handler that is waiting for it.
+        # The permit it just received has no owner left to release it, so it goes
+        # straight back instead of being counted: otherwise `_slot_active` grows
+        # for a session that is already gone and out of the registry, and every
+        # later client queues for a permit nothing can return (caretaker#62
+        # review round 3).
+        sem.release()
+        return False, None
     _slot_active += 1
     if session is not None:
         session.attach_slot(sem)

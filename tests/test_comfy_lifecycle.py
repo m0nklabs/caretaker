@@ -3812,3 +3812,48 @@ async def test_shutdown_spends_one_budget_on_sessions_and_the_listener(
     assert comfy_mod._proxy_server is None
     assert not comfy_mod._live_sessions
     assert elapsed < 1.6, f"shutdown took {elapsed:.2f}s with a 1s budget"
+
+
+@pytest.mark.asyncio
+async def test_a_permit_granted_to_an_already_closed_session_is_returned(
+    monkeypatch,
+):
+    """Review round 3: a session folded while queued must not take the permit.
+
+    Shutdown closes a queued session while its semaphore acquisition is still
+    pending. The acquisition then completes anyway, counts itself and attaches
+    the permit to a session that is already released and out of the registry —
+    and every later ``release_request_side()`` returns at once because
+    ``_released`` is already true. That permit belongs to nobody: ``slot_active``
+    grows for a dead session and the concurrency budget is gone until a restart.
+    """
+    _env(monkeypatch, CARETAKER_COMFY_MAX_CONCURRENT="1")
+    monkeypatch.setattr(comfy_mod, "_shell", _StopRecorder())
+
+    ok, holder_sem = await comfy_mod._acquire_slot(1)
+    assert ok
+    assert comfy_mod._slot_active == 1  # the only permit is taken
+
+    session = comfy_mod._ProxySession(_EofReader(), _FakeWriter())
+    acquire = asyncio.create_task(comfy_mod._acquire_slot(30, session=session))
+    try:
+        await _wait_until(lambda: comfy_mod._slot_waiting == 1, timeout=2)
+
+        # The shutdown folds the queued session while its wait is still pending.
+        await comfy_mod._close_proxy_sessions()
+        assert not comfy_mod._live_sessions  # folded and unregistered
+
+        comfy_mod._release_slot(holder_sem)  # the queued acquire now succeeds
+        ok, _sem = await asyncio.wait_for(acquire, timeout=3)
+    finally:
+        if not acquire.done():
+            acquire.cancel()
+            await asyncio.gather(acquire, return_exceptions=True)
+
+    assert ok is False, "a closed session must not be handed a permit"
+    assert comfy_mod._slot_active == 0
+    assert session.holds_slot() is False
+    # ... and the permit itself is back: the next client is served at once.
+    ok, granted = await comfy_mod._acquire_slot(1)
+    assert ok
+    comfy_mod._release_slot(granted)
