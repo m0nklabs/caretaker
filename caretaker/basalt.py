@@ -558,9 +558,31 @@ async def _switch_model(model: str, *, deadline: float) -> None:
         )
     await _engine_load(model, remaining)
     while True:
-        loaded = await _current_loaded_model()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise BasaltLifecycleError(
+                f"basalt did not report model {model!r} loaded within the "
+                f"{ready_timeout():g}s budget",
+                code=CODE_NOT_READY,
+            )
+        try:
+            loaded = await asyncio.wait_for(
+                _current_loaded_model(), timeout=remaining
+            )
+        except TimeoutError as exc:
+            raise BasaltLifecycleError(
+                f"basalt did not confirm model {model!r} within the "
+                f"{ready_timeout():g}s budget",
+                code=CODE_NOT_READY,
+            ) from exc
         if loaded == model:
-            return
+            if time.monotonic() < deadline:
+                return
+            raise BasaltLifecycleError(
+                f"basalt confirmed model {model!r} only after the "
+                f"{ready_timeout():g}s budget expired",
+                code=CODE_NOT_READY,
+            )
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise BasaltLifecycleError(
@@ -1249,13 +1271,16 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
                     "adopt or replace a foreign engine",
                     code=CODE_FOREIGN_ENGINE,
                 )
+            # This ensure uses the engine even if the requested switch is refused
+            # or cancelled: refresh the idle clock before awaiting model selection so
+            # an owned tree cannot be left without a release clock while it is busy.
+            _last_use = time.monotonic()
             loaded = await _current_loaded_model()
             if target is not None and loaded != target:
                 await _switch_model(
                     target, deadline=time.monotonic() + ready_timeout()
                 )
                 loaded = target
-            _last_use = time.monotonic()
             _ready = True
             return {"ok": True, **_snapshot(up=True, model=loaded)}
 
@@ -1339,10 +1364,38 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
             raise
 
         if became_ready:
-            loaded = await _current_loaded_model()
-            if target is not None and loaded != target:
-                await _switch_model(target, deadline=started_at + ready_timeout())
-                loaded = target
+            try:
+                loaded = await _current_loaded_model()
+                if target is not None and loaded != target:
+                    await _switch_model(target, deadline=started_at + ready_timeout())
+                    loaded = target
+            except asyncio.CancelledError:
+                # A cancelled ensure must not leave the newly spawned tree behind,
+                # whether it was still waiting for readiness or already selecting
+                # the requested model. Shield the cleanup so cancellation cannot
+                # cut it off half-way, then re-raise the cancellation.
+                with contextlib.suppress(Exception):
+                    await _await_shielded(
+                        _stop_tree("ensure was cancelled during model selection")
+                    )
+                raise
+            except Exception as exc:
+                # The default model became ready but selecting or loading the
+                # requested one failed (or timed out). The tree is owned and has no
+                # idle clock yet, so it would hold its VRAM forever: stop it before
+                # re-raising the original error. A stop that itself fails is the
+                # more important report — its VRAM is still held.
+                try:
+                    await _await_shielded(
+                        _stop_tree("cold-start model selection failed")
+                    )
+                except BasaltLifecycleError as stop_exc:
+                    raise BasaltLifecycleError(
+                        f"{exc}; the newly started tree could not be stopped "
+                        f"({stop_exc}) — its VRAM is still held",
+                        code=CODE_STOP_FAILED,
+                    ) from stop_exc
+                raise
             _last_use = time.monotonic()
             _ready = True
             logger.info("basalt: ready on %s (%s)", base_url(), loaded or "unknown model")
