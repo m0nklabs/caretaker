@@ -1374,6 +1374,9 @@ def _patch_a_start(monkeypatch, order):
     async def loaded_model():
         return "qwen4-35b-a3b"
 
+    async def probe_loaded_model(deadline):
+        return "qwen4-35b-a3b", True
+
     async def noop(*a, **kw):
         return None
 
@@ -1385,6 +1388,7 @@ def _patch_a_start(monkeypatch, order):
     monkeypatch.setattr(basalt_mod, "_validate_launch", lambda: None)
     monkeypatch.setattr(basalt_mod, "_wait_until_ready", ready)
     monkeypatch.setattr(basalt_mod, "_current_loaded_model", loaded_model)
+    monkeypatch.setattr(basalt_mod, "_probe_loaded_model", probe_loaded_model)
     monkeypatch.setattr(basalt_mod, "_refuse_if_strata_warm", noop)
     monkeypatch.setattr(basalt_mod, "_unload_llama", noop)
     monkeypatch.setattr(basalt_mod.asyncio, "create_subprocess_exec", spawn)
@@ -2191,8 +2195,6 @@ async def test_switch_confirmation_probe_is_bounded_by_the_remaining_deadline(
 
     async def probe():
         probes.append("call")
-        if len(probes) == 1:
-            return "qwen4-35b-a3b"
         await asyncio.sleep(1.0)
         return "qwen4-35b-a3b-abliterated"
 
@@ -2205,7 +2207,7 @@ async def test_switch_confirmation_probe_is_bounded_by_the_remaining_deadline(
     elapsed = basalt_mod.time.monotonic() - started
 
     assert excinfo.value.code == basalt_mod.CODE_NOT_READY
-    assert len(probes) == 2, "the bounded confirmation probe was attempted"
+    assert len(probes) == 1, "the bounded confirmation probe was attempted"
     assert 0.08 <= elapsed < 0.5, "confirmation cannot run past the deadline"
 
 
@@ -2309,7 +2311,7 @@ async def test_a_cancelled_cold_start_during_model_selection_drains_the_tree(
     monkeypatch.setattr(basalt_mod, "_group_alive", lambda: False)
     started = asyncio.Event()
 
-    async def hang_probe():
+    async def hang_probe(deadline):
         started.set()
         await asyncio.Event().wait()
 
@@ -2318,7 +2320,7 @@ async def test_a_cancelled_cold_start_during_model_selection_drains_the_tree(
         await asyncio.Event().wait()
 
     if stage == "probe":
-        monkeypatch.setattr(basalt_mod, "_current_loaded_model", hang_probe)
+        monkeypatch.setattr(basalt_mod, "_probe_loaded_model", hang_probe)
     else:
         monkeypatch.setattr(basalt_mod, "_engine_load", hang_load)
 
@@ -2431,11 +2433,11 @@ async def test_a_warm_same_model_ensure_refreshes_last_use_after_its_probe(
     monkeypatch.setattr(basalt_mod, "idle_seconds", lambda: 30.0)
     basalt_mod._last_use = None
 
-    async def slow_probe():
+    async def slow_probe(deadline):
         clock.now += 40.0
-        return "qwen4-35b-a3b"
+        return "qwen4-35b-a3b", True
 
-    monkeypatch.setattr(basalt_mod, "_current_loaded_model", slow_probe)
+    monkeypatch.setattr(basalt_mod, "_probe_loaded_model", slow_probe)
 
     result = await basalt_mod.ensure_basalt("qwen4-35b-a3b")
 
@@ -2486,11 +2488,11 @@ async def test_a_cold_start_initial_probe_is_bounded_by_the_remaining_deadline(
     monkeypatch.setattr(basalt_mod, "_group_alive", lambda: False)
     monkeypatch.setattr(basalt_mod, "ready_timeout", lambda: 0.05)
 
-    async def slow_probe():
+    async def slow_probe(deadline):
         await asyncio.sleep(1.0)
-        return "qwen4-35b-a3b"
+        return "qwen4-35b-a3b", True
 
-    monkeypatch.setattr(basalt_mod, "_current_loaded_model", slow_probe)
+    monkeypatch.setattr(basalt_mod, "_probe_loaded_model", slow_probe)
 
     started = basalt_mod.time.monotonic()
     with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
@@ -2517,11 +2519,11 @@ async def test_a_cold_start_initial_probe_after_the_deadline_is_refused(
     monkeypatch.setattr(basalt_mod, "_signal_group", lambda sig: signals.append(sig))
     monkeypatch.setattr(basalt_mod, "_group_alive", lambda: False)
 
-    async def late_probe():
+    async def late_probe(deadline):
         clock.now += 241.0
-        return "qwen4-35b-a3b"
+        return "qwen4-35b-a3b", True
 
-    monkeypatch.setattr(basalt_mod, "_current_loaded_model", late_probe)
+    monkeypatch.setattr(basalt_mod, "_probe_loaded_model", late_probe)
 
     with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
         await basalt_mod.ensure_basalt("qwen4-35b-a3b")
@@ -2544,11 +2546,11 @@ async def test_a_warm_initial_probe_is_bounded_by_the_ready_timeout(monkeypatch)
     )
     monkeypatch.setattr(basalt_mod, "ready_timeout", lambda: 0.05)
 
-    async def slow_probe():
+    async def slow_probe(deadline):
         await asyncio.sleep(1.0)
-        return "qwen4-35b-a3b"
+        return "qwen4-35b-a3b", True
 
-    monkeypatch.setattr(basalt_mod, "_current_loaded_model", slow_probe)
+    monkeypatch.setattr(basalt_mod, "_probe_loaded_model", slow_probe)
 
     started = basalt_mod.time.monotonic()
     with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
@@ -2643,10 +2645,10 @@ async def test_a_zero_wake_budget_on_a_free_lock_is_not_busy(monkeypatch):
     )
     monkeypatch.setattr(basalt_mod, "ready_timeout", lambda: 0.0)
 
-    async def immediate_probe():
-        return "qwen4-35b-a3b"
+    async def immediate_probe(deadline):
+        return "qwen4-35b-a3b", True
 
-    monkeypatch.setattr(basalt_mod, "_current_loaded_model", immediate_probe)
+    monkeypatch.setattr(basalt_mod, "_probe_loaded_model", immediate_probe)
 
     with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
         await basalt_mod.ensure_basalt("qwen4-35b-a3b")
@@ -3004,3 +3006,114 @@ async def test_cancellation_wins_when_the_shielded_strata_stop_fails(
     assert basalt_mod._owns_engine is False
     assert basalt_mod._lock.locked() is False
     assert strata_mod._lifecycle_lock.locked() is False
+
+
+@pytest.mark.parametrize(
+    "final_payload",
+    [None, _multi_payload([("qwen4-35b-a3b", "unloaded")])],
+    ids=["unreachable", "unloaded"],
+)
+async def test_a_warm_ensure_refuses_when_the_final_probe_lost_readiness(
+    monkeypatch, final_payload
+):
+    """The readiness gate passing must not hide a final probe that says down."""
+    state = await _owned_serving_engine(
+        monkeypatch,
+        [("qwen4-35b-a3b", "loaded")],
+    )
+    calls = 0
+
+    async def payloads():
+        nonlocal calls
+        calls += 1
+        if calls <= 2:
+            return state["payload"]
+        return final_payload
+
+    monkeypatch.setattr(basalt_mod, "_models_payload", payloads)
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        await basalt_mod.ensure_basalt()
+
+    assert excinfo.value.code == basalt_mod.CODE_NOT_READY
+    assert "final model probe" in str(excinfo.value)
+    assert calls >= 3, "the final probe observed the lost readiness"
+    assert state["loads"] == []
+    assert basalt_mod._ready is False
+
+
+@pytest.mark.parametrize(
+    "final_payload",
+    [None, _multi_payload([("qwen4-35b-a3b", "unloaded")])],
+    ids=["unreachable", "unloaded"],
+)
+async def test_a_cold_start_refuses_and_drains_when_the_final_probe_lost_readiness(
+    monkeypatch, final_payload
+):
+    """Cold-start validation failures take the existing cleanup path."""
+    state: dict = {"payload": None}
+    _patch_cold_start(monkeypatch, state)
+    signals: list[int] = []
+    monkeypatch.setattr(basalt_mod, "_signal_group", lambda sig: signals.append(sig))
+    monkeypatch.setattr(basalt_mod, "_group_alive", lambda: False)
+
+    async def spawn_final_unready(*args, **kwargs):
+        state["spawned"] = True
+        state["payload"] = final_payload
+        return _FakeProcess(exits=True)
+
+    monkeypatch.setattr(
+        basalt_mod.asyncio, "create_subprocess_exec", spawn_final_unready
+    )
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        await basalt_mod.ensure_basalt()
+
+    assert excinfo.value.code == basalt_mod.CODE_NOT_READY
+    assert "final model probe" in str(excinfo.value)
+    assert state.get("spawned") is True
+    assert signals == [signal.SIGTERM], "the spawned tree was drained"
+    assert basalt_mod._owns_engine is False
+    assert basalt_mod._process is None
+    assert basalt_mod._ready is False
+
+
+async def test_a_warm_ready_listing_without_a_model_id_still_returns_ok(monkeypatch):
+    """A ready listing that cannot name the model is ready, not a failure."""
+    state = await _owned_serving_engine(
+        monkeypatch,
+        [("qwen4-35b-a3b", "loaded")],
+    )
+    state["payload"] = {
+        "object": "list",
+        "data": [{"object": "model", "status": {"value": "loaded"}}],
+    }
+
+    result = await basalt_mod.ensure_basalt()
+
+    assert result["ok"] is True
+    assert result["ready"] is True
+    assert result["model"] is None
+    assert state["loads"] == []
+
+
+async def test_a_cold_ready_listing_without_a_model_id_still_returns_ok(monkeypatch):
+    """The cold-start final probe accepts a ready listing with no model id."""
+    state: dict = {"payload": None}
+    _patch_cold_start(monkeypatch, state)
+
+    async def spawn_no_id(*args, **kwargs):
+        state["spawned"] = True
+        state["payload"] = {
+            "object": "list",
+            "data": [{"object": "model", "status": {"value": "loaded"}}],
+        }
+        return _FakeProcess(exits=True)
+
+    monkeypatch.setattr(basalt_mod.asyncio, "create_subprocess_exec", spawn_no_id)
+
+    result = await basalt_mod.ensure_basalt()
+
+    assert result["ok"] is True
+    assert result["ready"] is True
+    assert result["model"] is None

@@ -138,7 +138,10 @@ with `basalt_not_ready` before a tree is spawned. Once a Strata stop has begun i
 to completion under Strata's lock and is not cancelled by the deadline or a caller
 cancellation; if that stop fails while the request is cancelled, the failure is logged
 and the cancellation still wins, so the request never continues toward llama unload or
-a basalt start.
+a basalt start. Both the warm and cold-start paths validate readiness from the final
+model probe's own `/v1/models` payload: a ready listing that omits the model id still
+answers `ok` with `model: null`, while an unloaded or unreachable final payload answers
+`basalt_not_ready` (and a cold start drains the tree it spawned).
 
 ## Residual bounds, stated rather than hidden
 

@@ -464,6 +464,46 @@ async def _current_loaded_model() -> str | None:
     return await _loaded_model(await _models_payload())
 
 
+async def _probe_loaded_model(deadline: float) -> tuple[str | None, bool]:
+    """Probe once and return ``(loaded model, ready verdict)`` from the same payload.
+
+    Readiness is judged from the final ``/v1/models`` answer itself, not carried
+    over from an earlier probe. A ready listing that names no single loaded model
+    is ``(None, True)`` — the alias may legitimately be unknown — while an
+    unloaded, unrecognised or unreachable payload is ``(None, False)``. The
+    request is bounded by ``deadline``.
+    """
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise BasaltLifecycleError(
+            f"basalt model probe exceeded the {ready_timeout():g}s budget",
+            code=CODE_NOT_READY,
+        )
+    try:
+        payload = await asyncio.wait_for(_models_payload(), timeout=remaining)
+    except TimeoutError as exc:
+        raise BasaltLifecycleError(
+            f"basalt model probe exceeded the {ready_timeout():g}s budget",
+            code=CODE_NOT_READY,
+        ) from exc
+    ready = _status_verdict(payload) is True
+    return _loaded_model_from_payload(payload), ready
+
+
+async def _bounded_model_probe(deadline: float) -> tuple[str | None, bool]:
+    """Run :func:`_probe_loaded_model` under the same deadline even when replaced."""
+    try:
+        return await asyncio.wait_for(
+            _probe_loaded_model(deadline),
+            timeout=max(0.0, deadline - time.monotonic()),
+        )
+    except TimeoutError as exc:
+        raise BasaltLifecycleError(
+            f"basalt model probe exceeded the {ready_timeout():g}s budget",
+            code=CODE_NOT_READY,
+        ) from exc
+
+
 def _normalise_model(model: str | None) -> str | None:
     """Strip whitespace and a ``@basalt`` engine suffix from a requested id.
 
@@ -1434,25 +1474,42 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
             # or cancelled: refresh the idle clock before awaiting model selection so
             # an owned tree cannot be left without a release clock while it is busy.
             _last_use = time.monotonic()
-            try:
-                loaded = await asyncio.wait_for(
-                    _current_loaded_model(),
-                    timeout=max(0.0, deadline - time.monotonic()),
-                )
-            except TimeoutError as exc:
-                raise BasaltLifecycleError(
-                    f"basalt model probe exceeded the {budget:g}s budget",
-                    code=CODE_NOT_READY,
-                ) from exc
+            loaded, ready = await _bounded_model_probe(deadline)
             if time.monotonic() >= deadline:
                 raise BasaltLifecycleError(
                     f"basalt reported a loaded model only after the "
                     f"{budget:g}s budget expired",
                     code=CODE_NOT_READY,
                 )
+            if not ready:
+                raise BasaltLifecycleError(
+                    f"basalt is no longer serving within the {budget:g}s budget: "
+                    "the final model probe reported an unloaded or unreachable engine",
+                    code=CODE_NOT_READY,
+                )
             if target is not None and loaded != target:
                 await _switch_model(target, deadline=deadline)
-                loaded = target
+                final_loaded, final_ready = await _bounded_model_probe(deadline)
+                if time.monotonic() >= deadline:
+                    raise BasaltLifecycleError(
+                        f"basalt reported a loaded model only after the "
+                        f"{budget:g}s budget expired",
+                        code=CODE_NOT_READY,
+                    )
+                if not final_ready:
+                    raise BasaltLifecycleError(
+                        f"basalt is no longer serving within the {budget:g}s budget: "
+                        "the final model probe reported an unloaded or unreachable "
+                        "engine",
+                        code=CODE_NOT_READY,
+                    )
+                if final_loaded is not None and final_loaded != target:
+                    raise BasaltLifecycleError(
+                        f"basalt did not report model {target!r} after the switch "
+                        f"(engine reports {final_loaded!r})",
+                        code=CODE_NOT_READY,
+                    )
+                loaded = final_loaded if final_loaded is not None else target
             # Refresh again on success: a 41 s swap (or even a slow same-model
             # probe) can outlive the idle budget, and a watcher already waiting
             # for the lock would otherwise release the freshly ensured model as
@@ -1554,26 +1611,43 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
 
         if became_ready:
             try:
-                try:
-                    loaded = await asyncio.wait_for(
-                        _current_loaded_model(),
-                        timeout=max(0.0, deadline - time.monotonic()),
-                    )
-                except TimeoutError as exc:
-                    raise BasaltLifecycleError(
-                        f"basalt did not report a loaded model within the "
-                        f"{budget:g}s budget",
-                        code=CODE_NOT_READY,
-                    ) from exc
+                loaded, ready = await _bounded_model_probe(deadline)
                 if time.monotonic() >= deadline:
                     raise BasaltLifecycleError(
                         f"basalt reported a loaded model only after the "
                         f"{budget:g}s budget expired",
                         code=CODE_NOT_READY,
                     )
+                if not ready:
+                    raise BasaltLifecycleError(
+                        f"basalt is no longer serving within the {budget:g}s budget: "
+                        "the final model probe reported an unloaded or unreachable "
+                        "engine",
+                        code=CODE_NOT_READY,
+                    )
                 if target is not None and loaded != target:
                     await _switch_model(target, deadline=deadline)
-                    loaded = target
+                    final_loaded, final_ready = await _bounded_model_probe(deadline)
+                    if time.monotonic() >= deadline:
+                        raise BasaltLifecycleError(
+                            f"basalt reported a loaded model only after the "
+                            f"{budget:g}s budget expired",
+                            code=CODE_NOT_READY,
+                        )
+                    if not final_ready:
+                        raise BasaltLifecycleError(
+                            f"basalt is no longer serving within the {budget:g}s "
+                            "budget: the final model probe reported an unloaded or "
+                            "unreachable engine",
+                            code=CODE_NOT_READY,
+                        )
+                    if final_loaded is not None and final_loaded != target:
+                        raise BasaltLifecycleError(
+                            f"basalt did not report model {target!r} after the switch "
+                            f"(engine reports {final_loaded!r})",
+                            code=CODE_NOT_READY,
+                        )
+                    loaded = final_loaded if final_loaded is not None else target
             except asyncio.CancelledError:
                 # A cancelled ensure must not leave the newly spawned tree behind,
                 # whether it was still waiting for readiness or already selecting
