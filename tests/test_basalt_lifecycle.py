@@ -2872,6 +2872,54 @@ async def test_an_inconclusive_readiness_probe_still_answers_busy(monkeypatch):
     assert order == [], "the refusal must not stop or start anything"
 
 
+async def test_a_zero_budget_does_not_refuse_our_own_serving_tree(monkeypatch):
+    """``wait_budget=0`` must not turn a served model into basalt_start_conflict.
+
+    With a spent allowance the preflight cannot probe, so the readiness re-check is
+    skipped and the owned-tree refusal would fire for a tree that is serving exactly
+    the requested model (review 15). The refusal probes it under the wake deadline
+    instead.
+    """
+    from caretaker import strata as strata_mod
+
+    state = await _owned_serving_engine(
+        monkeypatch,
+        [("qwen4-35b-a3b", "loaded")],
+    )
+    monkeypatch.setattr(basalt_mod, "_lock", asyncio.Lock())
+    # A spent allowance makes the preflight inconclusive, so the eviction branch is
+    # entered: its admissions and its stop must not reach a real manager or adapter.
+    _patch_manager_admission(monkeypatch)
+    stopped: list[int] = []
+
+    async def down():
+        return {"up": False}
+
+    async def stop_locked():
+        stopped.append(1)
+        return {"ok": True}
+
+    monkeypatch.setattr(strata_mod, "status_strata", down)
+    monkeypatch.setattr(strata_mod, "_stop_locked", stop_locked)
+    monkeypatch.setattr(strata_mod, "_lifecycle_lock", asyncio.Lock())
+
+    result = await basalt_mod.ensure_basalt("qwen4-35b-a3b", wait_budget=0)
+
+    assert result["ok"] is True
+    assert result["model"] == "qwen4-35b-a3b"
+    assert state["loads"] == [], "a served model must not be reloaded"
+
+    # The same tree, once it is no longer serving, is still refused as a conflict.
+    async def down():
+        return False
+
+    monkeypatch.setattr(basalt_mod, "_serving", down)
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as caught:
+        await basalt_mod.ensure_basalt("qwen4-35b-a3b", wait_budget=0)
+
+    assert caught.value.code == basalt_mod.CODE_START_CONFLICT
+
+
 async def test_a_cold_start_reserves_strata_even_when_it_reports_down(monkeypatch):
     """A Strata that says "up: false" may still be loading, so reserve it anyway.
 

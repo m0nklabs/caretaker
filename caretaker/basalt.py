@@ -1513,23 +1513,42 @@ async def _refuse_impossible_start(deadline: float | None = None) -> None:
     ``409 lifecycle_busy`` nor cost the Strata engine an eviction for a start that was
     never going to happen (caretaker#65 review 8).
 
-    The order is the body's own: an owned tree that is not ready needs no probe and is
-    answered first, then a port somebody else serves (``basalt_foreign_engine`` is a
-    better answer than the ``basalt_not_configured`` a broken launch spec would give),
-    then the launch spec. The owned-unready check skips the orphan case on purpose —
-    that tree is cleaned up behind its llama admission, and the post-cleanup guard in
-    the caller refuses only if it survives.
+    The order is the body's own: an owned tree that is not ready is answered first, then
+    a port somebody else serves (``basalt_foreign_engine`` is a better answer than the
+    ``basalt_not_configured`` a broken launch spec would give), then the launch spec.
+    The owned-unready check skips the orphan case on purpose — that tree is cleaned up
+    behind its llama admission, and the post-cleanup guard in the caller refuses only if
+    it survives.
+
+    An owned tree that is *running* is probed before it is refused: the preflight that
+    would normally have told us whether it serves is inconclusive when the allowance is
+    spent (``CARETAKER_LIFECYCLE_WAIT_SECONDS=0`` and the documented "never queue"), and
+    refusing a tree that is in fact serving its model as ``basalt_start_conflict`` is
+    wrong (caretaker#65 review 15). The probe is bounded by the wake deadline, so a
+    hanging ``/v1/models`` on our own tree can delay a busy answer up to that deadline
+    — the trade-off the reviewer named.
     """
     if _owns_engine and _process is not None and _process.returncode is None:
-        # We hold a tree that is not ready (still loading, or wedged). Starting a second
-        # one is the one thing E7 says must never happen: that tree is at its peak. This
-        # needs no probe, so it is answered first.
-        raise BasaltLifecycleError(
-            "this caretaker already owns a basalt tree that is not ready yet; "
-            "wait for it or release it — starting a second engine now would compete "
-            "with one that is still allocating",
-            code=CODE_START_CONFLICT,
-        )
+        serving = False
+        try:
+            serving = await _bounded_probe(
+                _serving(), deadline, "readiness probe"
+            )
+        except BasaltLifecycleError:
+            # Inconclusive: the deadline is gone, so treat it as not serving and let the
+            # owned-tree refusal speak.
+            serving = False
+        if not serving:
+            # We hold a tree that is not ready (still loading, or wedged). Starting a
+            # second one is the one thing E7 says must never happen: that tree is at its
+            # peak.
+            raise BasaltLifecycleError(
+                "this caretaker already owns a basalt tree that is not ready yet; "
+                "wait for it or release it — starting a second engine now would compete "
+                "with one that is still allocating",
+                code=CODE_START_CONFLICT,
+            )
+        return
     if not _orphan_cleanup_due() and await _bounded_probe(
         _port_answers(), deadline, "port probe"
     ):

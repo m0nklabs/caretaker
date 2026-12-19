@@ -463,11 +463,16 @@ class AdmissionBudget:
         attempt = remaining
         queued_at = time.monotonic() if lock.locked() else None
         if queued_at is not None:
+            # Resolved BEFORE the wait, and reused after it: the previous holder clears
+            # ``_lifecycle_holder`` before releasing and the wait is what makes the race
+            # visible, so re-reading it after ``acquire()`` always says "None released
+            # it" (caretaker#65 review 15).
+            waited_for = self._label(holder)
             logger.info(
                 "lifecycle: %s is waiting for %s to release the %s "
                 "(budget %gs left)",
                 self.operation,
-                self._label(holder),
+                waited_for,
                 lock_label,
                 round(remaining, 3),
             )
@@ -479,11 +484,11 @@ class AdmissionBudget:
             raise self._busy(holder, lock_label, max(remaining, 0.0)) from exc
         if queued_at is not None:
             logger.info(
-                "lifecycle: %s acquired the %s after %.1fs; %s released it",
+                "lifecycle: %s acquired the %s after %.1fs (waited for %s)",
                 self.operation,
                 lock_label,
                 time.monotonic() - queued_at,
-                self._label(holder),
+                waited_for,
             )
 
     @staticmethod

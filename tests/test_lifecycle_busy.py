@@ -531,6 +531,39 @@ async def test_basalt_ensure_hands_its_budget_to_the_llama_unload(
     assert 12.0 <= seen[0] < 12.5
 
 
+async def test_a_waited_acquisition_names_the_operation_it_waited_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, patch_paths: None, caplog
+) -> None:
+    """The "acquired after N s" log must name the holder it waited for.
+
+    The holder is cleared before the previous operation releases and set again only
+    after a new one acquires, so resolving it *after* the wait always logged "None
+    released it" (caretaker#65 review 15). The label is snapshotted before the wait.
+    """
+    manager, _proc = _manager(tmp_path)
+
+    async def slow_switch() -> None:
+        async with manager._hold_lifecycle("switch_model model-a"):
+            await asyncio.sleep(0.15)
+
+    holder_task = asyncio.create_task(slow_switch())
+    await asyncio.sleep(0.02)  # the holder is in place
+    try:
+        with caplog.at_level(logging.INFO, logger="caretaker.manager"):
+            # A bounded wait is what logs; ``None`` is the historical unbounded path.
+            await manager._hold_lifecycle(
+                "ensure model-b", wait_budget=5.0
+            ).__aenter__()
+    finally:
+        await holder_task
+
+    messages = [r.getMessage() for r in caplog.records]
+    acquired = [m for m in messages if "acquired the" in m]
+    assert acquired, messages
+    assert "switch_model model-a" in acquired[0], acquired[0]
+    assert "None" not in acquired[0], acquired[0]
+
+
 # ------------------------------------------------------------------- the knob
 def test_the_shipped_budget_answers_before_a_callers_control_timeout(
     monkeypatch: pytest.MonkeyPatch,
