@@ -78,7 +78,7 @@ dying tree.
 | `basalt_not_configured` | binary, config, model file or port setting is unusable | fix the configuration |
 | `basalt_not_ready` | the start, or a model switch's confirmation, exceeded `CARETAKER_BASALT_READY_TIMEOUT` (default 240 s) | read the returned tail or model; a failed start is stopped, not left behind |
 | `basalt_model_load_failed` | the running engine refused or failed `POST /v1/load` for the requested model | read the engine detail in the message; no success is reported |
-| `basalt_lifecycle_busy` | another lifecycle operation currently holds the basalt lock (or the Strata lock during preflight) (409 with `Retry-After`) | retry after the in-flight operation; it was not cancelled or waited on |
+| `lifecycle_busy` | another lifecycle operation currently holds a lock this request needs — basalt's module lock, the Strata lock during the eviction, or the llama lifecycle lock (409 with `Retry-After`) | retry after the in-flight operation; it was not cancelled, and its wait was bounded by `CARETAKER_LIFECYCLE_WAIT_SECONDS` (caretaker#65) |
 | `basalt_stop_failed` | the group survived `SIGKILL`, or llama did not unload, or the port still answers after the stop | the memory is still held; do not start another engine |
 
 ## Configuration
@@ -113,7 +113,8 @@ everything else beside it — `<root>/bin/basalt`, `<root>/basalt_config.json`,
 
 All three require the caretaker key. Lifecycle refusals are `503` with a flat
 `{"error": <code>, "message": …}` body, matching `/strata/*`; the admission-busy
-answer is `409 basalt_lifecycle_busy` with `Retry-After` and the same flat body.
+answer is `409 lifecycle_busy` with `Retry-After` and the same flat body (every
+lifecycle lock a start takes is charged to the one admission budget, caretaker#65).
 
 `POST /basalt/ensure` accepts an optional `{"model": "<alias>"}`. A `<alias>@basalt`
 suffix is normalised before comparing with the engine's aliases or calling its
@@ -125,7 +126,8 @@ by `CARETAKER_BASALT_READY_TIMEOUT`. The same model, or no model, makes no load 
 `/health`) reports loaded, not the last requested name.
 
 All ensures are serialised by the basalt lifecycle lock. Admission is fail-fast: a
-concurrent ensure that finds the lock held answers `409 basalt_lifecycle_busy`
+concurrent ensure that cannot take a lifecycle lock within its budget answers
+`409 lifecycle_busy`
 immediately with `Retry-After` and the flat `{"error", "message"}` body instead of
 queueing behind a long switch, leaving the in-flight operation untouched. That held
 lock check runs before the Strata preflight probes, so a slow `/v1/models` cannot

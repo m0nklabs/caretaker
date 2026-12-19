@@ -158,7 +158,8 @@ class _FakeManager:
         self.models = dict(models or {})
         self.unloads = 0
 
-    async def unload(self) -> None:
+    async def unload(self, *, wait_budget: float | None = None) -> None:
+        # Mirrors the real ``Caretaker.unload`` signature (caretaker#65).
         self.unloads += 1
 
 

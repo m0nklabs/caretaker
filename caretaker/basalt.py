@@ -44,13 +44,13 @@ import re
 import signal
 import time
 from collections import deque
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
 import httpx
 
-from .manager_llamacpp import parse_model_id
+from .manager_llamacpp import AdmissionBudget, LifecycleBusyError, parse_model_id
 
 logger = logging.getLogger("caretaker.basalt")
 
@@ -62,7 +62,6 @@ CODE_STOP_FAILED = "basalt_stop_failed"
 CODE_FOREIGN_ENGINE = "basalt_foreign_engine"
 CODE_NOT_READY = "basalt_not_ready"
 CODE_MODEL_LOAD_FAILED = "basalt_model_load_failed"
-CODE_LIFECYCLE_BUSY = "basalt_lifecycle_busy"
 
 #: Supervisor output anchors. ``ready`` means "the HTTP server is up", which is
 #: *not* readiness; ``kv`` is printed after the weights are resident and the KV
@@ -1171,85 +1170,179 @@ async def _refuse_if_strata_warm(deadline: float | None = None) -> None:
     )
 
 
-async def _release_strata_before_start(deadline: float) -> None:
-    """Release a warm Strata engine before this start — outside the module lock.
+async def _strata_eviction_needed(
+    budget: AdmissionBudget, *, deadline: float | None = None
+) -> bool:
+    """Preflight: is a warm Strata in the way of this start?
 
-    Strata needs both cards, so it cannot stay while basalt allocates. But the release
-    takes *strata's* lifecycle lock, and strata's own ensure holds that lock while it
-    takes **this module's** lock (`_release_basalt`). Doing this eviction under `_lock`
-    would therefore give the two engines the opposite lock order, and a concurrent pair
-    would deadlock the control API.
+    Nothing is touched here. ``False`` means "do not evict", and only two answers say
+    it (they were the early-outs of the release this reserves):
 
-    Called BEFORE `_lock` is acquired, so the order is always
-    ``(no lock) → strata lifecycle → basalt module lock`` and no cycle is expressible.
-    The in-lock ``_refuse_if_strata_warm`` stays as the backstop for the race this
-    opens: a strata that reappears between this call and the start still refuses, typed.
+    - basalt already serves: the caller asked for something that is already there,
+      and evicting the other engine would cost production for a no-op;
+    - the launch spec is invalid: a config error must not take the host's other
+      engine down for a start that was never going to happen (the in-lock path
+      raises the typed refusal).
 
-    Three cases where nothing is released, each deliberate:
+    Everything else answers ``True``, including "strata is not up" (nothing to stop,
+    and stopping an absent engine is a no-op) and every **inconclusive** probe: a
+    spent admission allowance, an expired wake deadline (that one raises the typed
+    not-ready above) or a Strata that cannot be reached all mean "cannot prove it is
+    not in the way", and taking the reservations is what keeps the decision safe.
 
-    - basalt already serves: the caller asked for something that is already there, and
-      evicting the other engine would cost production for a no-op;
-    - the launch spec is invalid: a config error must not take the host's other engine
-      down for a start that was never going to happen;
-    - strata is not reachable or not up: nothing to release.
-
-    Every sibling probe and the wait for Strata's lifecycle lock are bounded by the
-    ensure's remaining deadline. The stop itself is protected once begun: it runs to
-    completion through ``_await_shielded`` and the lock is returned only afterwards,
-    so neither the deadline nor a cancellation can cut a SIGTERM/SIGKILL drain in half.
-    Lock contention that outlives the deadline is the typed busy answer, never an
-    unbounded wait (the local stand-in for the #90 ``admit_release`` reservation).
+    The probes are bounded by **both** budgets: the admission allowance (their answer
+    only decides which reservations to take, so they must not spend a caller's whole
+    readiness window — review 12) and the readiness deadline (the start has to finish
+    inside it). This runs with the reservations already taken, so a busy lock has
+    already answered: reaching the probes means the admission succeeded.
     """
     from . import strata as _strata
 
+    remaining = budget.remaining()
+    if remaining is not None and remaining <= 0:
+        # No allowance left to prove anything. Skipping the eviction here would answer a
+        # warm Strata with the typed conflict, i.e. a 503 that no zero-budget retry can
+        # ever get past — so assume the eviction may be needed and let the reservations
+        # decide (they take no time when the locks are free, and stopping an engine that
+        # is not there is a no-op).
+        return True
+    serving_deadline = deadline
+    if remaining is not None:
+        budget_deadline = time.monotonic() + remaining
+        serving_deadline = (
+            budget_deadline if deadline is None else min(deadline, budget_deadline)
+        )
     try:
-        if await asyncio.wait_for(
-            _serving(), timeout=max(0.0, deadline - time.monotonic())
-        ):
-            return
+        if serving_deadline is not None:
+            async with asyncio.timeout(
+                max(0.0, serving_deadline - time.monotonic())
+            ):
+                serving = await _serving()
+        else:
+            serving = await _serving()
+    except TimeoutError:
+        # Inconclusive inside the allowance. Assume the eviction may be needed and let
+        # the reservations decide: they answer the typed busy answer when a lock is held,
+        # and a stop of an absent engine is a no-op. Raising here instead would answer
+        # basalt_not_ready for a request that only ever needed a different lock (#90
+        # review 13).
+        return True
     except Exception:  # noqa: BLE001 — an unprovable probe must not block a start
-        return
+        return False
+    if serving:
+        return False
     try:
         _validate_launch()
     except BasaltLifecycleError:
-        # The in-lock path raises the typed error; destroying another engine first
-        # would be the expensive way to report a config mistake.
-        return
-    try:
-        snapshot = await asyncio.wait_for(
-            _strata.status_strata(),
-            timeout=max(0.0, deadline - time.monotonic()),
+        return False
+    # Refresh the allowance: the readiness probe above has already spent some of it, and
+    # two slow probes must not add up to twice the caller's budget (#90 review 13).
+    remaining = budget.remaining()
+    if remaining is not None and remaining <= 0:
+        return True
+    strata_deadline = deadline
+    if remaining is not None:
+        allowance_deadline = time.monotonic() + remaining
+        strata_deadline = (
+            allowance_deadline
+            if strata_deadline is None
+            else min(strata_deadline, allowance_deadline)
         )
-    except (TimeoutError, _strata.StrataLifecycleError):
-        return
-    if not snapshot.get("up"):
-        return
-    if time.monotonic() >= deadline:
-        return
     try:
-        await asyncio.wait_for(
-            _strata._lifecycle_lock.acquire(),
-            timeout=max(0.0, deadline - time.monotonic()),
-        )
-    except TimeoutError as exc:
-        raise _lifecycle_busy() from exc
-    try:
-        # The stop has begun; protect its escalation from cancellation. The lock
-        # stays held until the drain finishes, then is handed back.
-        await _await_shielded(_strata._stop_locked())
+        if strata_deadline is None:
+            snapshot = await _strata.status_strata()
+        else:
+            async with asyncio.timeout(
+                max(0.0, strata_deadline - time.monotonic())
+            ):
+                snapshot = await _strata.status_strata()
+    except TimeoutError:
+        # Two budgets, two answers (caretaker#65 review 14): an expired *wake deadline*
+        # means this start cannot finish at all, so say so instead of taking
+        # reservations for it; a spent *admission allowance* only means the probe could
+        # not prove anything, and then an eviction may be needed (round 7's rule).
+        if deadline is not None and time.monotonic() >= deadline:
+            raise BasaltLifecycleError(
+                "basalt did not start: the Strata status probe outlived the "
+                "wake deadline",
+                code=CODE_NOT_READY,
+            ) from None
+        return True
     except _strata.StrataLifecycleError:
-        # A strata that will not release is the in-lock refusal's problem: it answers
-        # with the typed conflict instead of this function guessing a second message.
-        return
+        # Unknowable at all: assume it may be needed rather than refuse a warm Strata
+        # forever.
+        return True
+    return bool(snapshot.get("up"))
+
+
+
+@contextlib.asynccontextmanager
+async def _reserved_llama_unload(
+    budget: AdmissionBudget,
+) -> AsyncIterator[Callable[[], Awaitable[None]]]:
+    """Reserve the llama unload and hand back a one-shot "unload now, then release".
+
+    Taken BEFORE the strata stop (caretaker#65 review 5) so a llama lifecycle that
+    stays busy past this request's budget refuses with the Strata engine still
+    serving. What is reserved is the lock, not the stop: the unload itself runs
+    later, under it, and the callable drops the reservation as soon as the unload is
+    done — the long start must hold only ``_lock``. This context manager drops it
+    again on the way out (idempotently), so a body that never reaches its unload
+    cannot leak the lifecycle lock.
+    """
+    admission = _manager().admit_unload(wait_budget=budget.remaining())
+    unload_now = await admission.__aenter__()
+    released = False
+
+    async def _release() -> None:
+        nonlocal released
+        if not released:
+            released = True
+            await admission.__aexit__(None, None, None)
+
+    async def _unload() -> None:
+        try:
+            await unload_now()
+        finally:
+            await _release()
+
+    try:
+        yield _unload
     finally:
-        _strata._lifecycle_lock.release()
+        await _release()
 
 
-async def _unload_llama() -> None:
-    """Unload llama-server before a start: the overlap does not fit."""
+async def _unload_llama(
+    budget: AdmissionBudget | None = None,
+    *,
+    unload: Callable[[], Awaitable[None]] | None = None,
+) -> None:
+    """Unload llama-server before a start: the overlap does not fit.
+
+    ``budget`` is this ensure's request-scoped admission budget (caretaker#65):
+    only what is LEFT of it goes to the llama lifecycle lock, because this
+    module's own lock and the strata eviction have already spent part of the
+    request's allowance. A model switch may hold that lock for minutes, and this
+    start must answer "busy, retry" rather than queue past the caller's deadline.
+    ``LifecycleBusyError`` is re-raised as itself — nothing was unloaded, so
+    wrapping it into ``basalt_stop_failed`` would report a failure that did not
+    happen.
+
+    ``unload`` is a reservation already taken by ``_evicted_for_start`` (caretaker#65
+    review 5): the destructive step then runs under it instead of asking the manager
+    for the same non-reentrant lock again. Its failures map exactly like the
+    manager's.
+    """
     manager = _manager()
     try:
-        await manager.unload()
+        if unload is not None:
+            await unload()
+        else:
+            await manager.unload(
+                wait_budget=None if budget is None else budget.remaining()
+            )
+    except LifecycleBusyError:
+        raise
     except Exception as exc:
         raise BasaltLifecycleError(
             f"llama-server did not unload ({exc}) — refusing to start basalt next to it",
@@ -1362,108 +1455,310 @@ def _reconcile_exited_tree() -> None:
     _tail.clear()
 
 
-def _lifecycle_busy() -> BasaltLifecycleError:
-    """Typed refusal when another lifecycle operation holds the basalt lock."""
-    return BasaltLifecycleError(
-        "basalt ensure is busy with another lifecycle operation; retry after "
-        "it finishes",
-        code=CODE_LIFECYCLE_BUSY,
-    )
+@contextlib.asynccontextmanager
+async def _llama_unload_held(
+    budget: AdmissionBudget,
+    held: Callable[[], Awaitable[None]] | None,
+) -> AsyncIterator[Callable[[], Awaitable[None]]]:
+    """Yield the llama unload to run, every reservation already in place.
 
+    The in-body orphan cleanup is the first destructive step of a start that has no
+    Strata to evict, so the llama admission must be held before it too: a busy llama
+    lifecycle then refuses with the tree untouched instead of returning ``409
+    lifecycle_busy`` after an actual stop (caretaker#65 review 6).
 
-def _refuse_if_lock_held() -> None:
-    """Fail fast before any probe when another lifecycle operation holds the lock."""
-    if _lock.locked():
-        logger.info("basalt: ensure refused while lifecycle lock is held")
-        raise _lifecycle_busy()
-
-
-def _require_start_budget(deadline: float, budget: float) -> None:
-    """Refuse before the destructive spawn when preparation spent the wake budget."""
-    if time.monotonic() >= deadline:
-        raise BasaltLifecycleError(
-            f"basalt did not start within {budget:g}s: the wake budget was "
-            "exhausted before the spawn",
-            code=CODE_NOT_READY,
-        )
-
-
-async def _abandon_lock_probe(probe: asyncio.Task[bool]) -> None:
-    """Cancel a lock-acquire probe, draining it and releasing a lock it took.
-
-    A probe that acquired a free, unwaited lock reports True and holds it; a
-    cancelled request must hand that lock back rather than leak it to a release
-    that will never come. A probe that was queued holds nothing; draining it
-    stops it from taking the lock later.
+    ``held`` is the reservation the strata eviction already took, or ``None`` for the
+    plain path, where one is taken here — right before the cleanup and the unload.
     """
-    probe.cancel()
-    with contextlib.suppress(asyncio.CancelledError):
-        if await probe:
-            _lock.release()
+    if held is not None:
+        yield held
+        return
+
+    async with _reserved_llama_unload(budget) as unload:
+        yield unload
+
+
+async def _bounded_probe(awaitable: Any, deadline: float | None, what: str) -> Any:
+    """Await a probe, bounded by the ensure's remaining deadline when it has one.
+
+    A probe that outlives the deadline is reported as ``basalt_not_ready`` — never as
+    a conflict or a busy answer: nothing refused this request, the engine just could
+    not be confirmed in time (the #92 deadline, kept alongside the #90 lock budget).
+    """
+    if deadline is None:
+        return await awaitable
+    try:
+        return await asyncio.wait_for(
+            awaitable, timeout=max(0.0, deadline - time.monotonic())
+        )
+    except TimeoutError as exc:
+        raise BasaltLifecycleError(
+            f"basalt {what} exceeded the ensure deadline", code=CODE_NOT_READY
+        ) from exc
+
+
+def _orphan_cleanup_due() -> bool:
+    """True when this caretaker owns a launcher that exited but may still hold VRAM.
+
+    The group check is deliberately not part of this: a surviving descendant can keep
+    answering the port, and that is still ours to clean up — not a foreign engine.
+    """
+    return _owns_engine and _process is not None and _process.returncode is not None
+
+
+async def _refuse_impossible_start(deadline: float | None = None) -> bool:
+    """Refuse a start that cannot work, touching no other engine.
+
+    Runs under ``_lock`` and before any admission: a launch spec that cannot work, a
+    port somebody else serves, or a tree of ours that is not ready yet are all
+    *persistent* refusals, and a busy llama lifecycle must not mask them behind
+    ``409 lifecycle_busy`` nor cost the Strata engine an eviction for a start that was
+    never going to happen (caretaker#65 review 8).
+
+    The order is the body's own: an owned tree that is not ready is answered first, then
+    a port somebody else serves (``basalt_foreign_engine`` is a better answer than the
+    ``basalt_not_configured`` a broken launch spec would give), then the launch spec.
+    The owned-unready check skips the orphan case on purpose — that tree is cleaned up
+    behind its llama admission, and the post-cleanup guard in the caller refuses only if
+    it survives.
+
+    An owned tree that is *running* is probed before it is refused: the preflight that
+    would normally have told us whether it serves is inconclusive when the allowance is
+    spent (``CARETAKER_LIFECYCLE_WAIT_SECONDS=0`` and the documented "never queue"), and
+    refusing a tree that is in fact serving its model as ``basalt_start_conflict`` is
+    wrong (caretaker#65 review 15). The probe is bounded by the wake deadline, so a
+    hanging ``/v1/models`` on our own tree can delay a busy answer up to that deadline
+    — the trade-off the reviewer named.
+
+    Returns ``True`` when an owned tree turned out to be serving after all: the caller
+    must then answer idempotently and must NOT take the llama reservation or stop
+    Strata (caretaker#65 review 17). ``False`` means "nothing here proves the engine is
+    already serving".
+    """
+    if _owns_engine and _process is not None and _process.returncode is None:
+        serving = False
+        try:
+            serving = await _bounded_probe(
+                _serving(), deadline, "readiness probe"
+            )
+        except BasaltLifecycleError:
+            # Inconclusive: the deadline is gone, so treat it as not serving and let the
+            # owned-tree refusal speak.
+            serving = False
+        if not serving:
+            # We hold a tree that is not ready (still loading, or wedged). Starting a
+            # second one is the one thing E7 says must never happen: that tree is at its
+            # peak.
+            raise BasaltLifecycleError(
+                "this caretaker already owns a basalt tree that is not ready yet; "
+                "wait for it or release it — starting a second engine now would compete "
+                "with one that is still allocating",
+                code=CODE_START_CONFLICT,
+            )
+        return True
+    if not _orphan_cleanup_due() and await _bounded_probe(
+        _port_answers(), deadline, "port probe"
+    ):
+        # Something answers but we did not start it: never adopt it (its model is
+        # unprovable) and never kill it (it is not ours). Deferred when our own launcher
+        # exited: its surviving descendants answer the port too, and calling that foreign
+        # would keep the orphan resident forever — the cleanup runs first, behind its
+        # admission, and asks again afterwards (caretaker#65 review 9).
+        raise BasaltLifecycleError(
+            "a basalt engine is already serving on "
+            f"{base_url()} but this caretaker did not start it; refusing to adopt "
+            "or replace a foreign engine",
+            code=CODE_FOREIGN_ENGINE,
+        )
+    _validate_launch()
+    return False
 
 
 @contextlib.asynccontextmanager
-async def _fail_fast_lock() -> AsyncIterator[None]:
-    """Take the basalt lifecycle lock only when it is free; never queue behind a switch.
+async def _evicted_for_start(
+    budget: AdmissionBudget,
+    *,
+    deadline: float | None = None,
+    wake_budget: float | None = None,
+) -> AsyncIterator[Callable[[], Awaitable[None]] | None]:
+    """Run the caller's start with Strata's reservation taken and ``_lock`` held.
 
-    A warm switch can hold this lock for the whole engine load (measured ~41 s).
-    Queueing a second ensure behind it recreates caretaker#65 on this surface:
-    Guardian's client times out long before the lock is taken. A held lock
-    therefore answers immediately with the distinct ``basalt_lifecycle_busy``
-    code (never ``basalt_start_conflict``, which would tempt a caller to kill the
-    in-flight switch). For the unlocked case one loop turn decides without
-    queueing: an unwaited free lock is acquired, while a pending waiter means the
-    probe is cancelled, drained (releasing a lock it took) and refused as busy.
-    The lock is released on every acquired path.
+    Every refusable admission on the path is established before the first
+    destructive step (caretaker#65 rounds 4 and 5), in the only order that cannot
+    deadlock: ``strata lifecycle → basalt module lock → llama lifecycle`` — the
+    direction strata's own ensure uses when it holds its lock, takes this module's
+    and then unloads llama-server. Taking the llama reservation any earlier would
+    invert the existing basalt-to-llama edge and close a cycle.
+
+    Strata's reservation is taken on **every** start, before anything is probed or
+    decided: a Strata that reports ``up: false`` may simply still be loading, and
+    without the reservation this request would queue only on basalt's own lock and
+    then start on the same two cards while Strata allocated them (caretaker#65
+    review 14). The reservation is dropped as soon as the decision is made unless an
+    eviction really follows.
+
+    Yields the reserved llama unload for the body to run instead of calling the
+    manager again (the lifecycle lock is not reentrant), or ``None`` when there was
+    nothing to evict — that path keeps the bounded admission ``manager.unload`` takes
+    right before its own destructive step.
     """
-    _refuse_if_lock_held()
-    probe = asyncio.ensure_future(_lock.acquire())
+    from . import strata as _strata
+
+    strata_admission = _strata.admit_release(budget.remaining())
+    stop_strata = await strata_admission.__aenter__()
+    strata_open = True
+
+    async def _close_strata() -> None:
+        nonlocal strata_open
+        if strata_open:
+            strata_open = False
+            await strata_admission.__aexit__(None, None, None)
+
     try:
-        await asyncio.sleep(0)
+        # Bounded, and before anything is destroyed: a busy module lock must refuse
+        # with Strata still serving.
+        await budget.acquire(
+            _lock,
+            holder="another basalt lifecycle operation",
+            lock_label="basalt lifecycle lock",
+        )
     except BaseException:
-        await _abandon_lock_probe(probe)
+        await _close_strata()
         raise
-    if probe.done() and not probe.cancelled() and probe.result():
+    try:
+        if not await _strata_eviction_needed(budget, deadline=deadline):
+            # Nothing to evict. The reservation made sure no Strata start slipped in,
+            # and the body's fast path (and its persistent refusals) answer from here.
+            await _close_strata()
+            yield None
+            return
+        # The re-check is a probe like the preflight's: bounded by what is left of the
+        # admission allowance (min with the readiness deadline) and skipped once it is
+        # spent — an inconclusive answer means "let the ordered reservations decide",
+        # never "raise basalt_not_ready" (caretaker#65 reviews 12 and 13).
+        remaining = budget.remaining()
+        serving_now = False
+        if remaining is None or remaining > 0:
+            # Both bounds are optional and independent: no wake deadline means only the
+            # allowance bounds the probe, and no allowance means only the deadline does.
+            # ``min(None, float)`` raised a TypeError for a caller that passed only the
+            # budget (caretaker#65 review 16); the sibling preflight guards the same way.
+            probe_deadline = deadline
+            if remaining is not None:
+                allowance_deadline = time.monotonic() + remaining
+                probe_deadline = (
+                    allowance_deadline
+                    if probe_deadline is None
+                    else min(probe_deadline, allowance_deadline)
+                )
+            try:
+                serving_now = await _bounded_probe(
+                    _serving(), probe_deadline, "readiness probe"
+                )
+            except BasaltLifecycleError:
+                serving_now = False
+        if serving_now:
+            # An earlier ensure finished starting while this request queued for the
+            # lock: the eviction is moot and the body's fast path answers it. Stopping
+            # Strata and reserving llama here would cost an engine — or refuse an
+            # already-ready one — for a start that is not needed (caretaker#65 review 6).
+            await _close_strata()
+            yield None
+            return
+        # Last look at the clock before the only destructive step in this frame: a
+        # start that cannot finish must leave Strata serving rather than stop it and
+        # then fail on its own deadline (caretaker#65 review 14). It comes before the
+        # persistent refusals on purpose: with an expired deadline nothing about this
+        # request can be decided any more, and refusing it as a conflict would blame a
+        # tree that may be serving perfectly well.
+        _require_start_budget(deadline, wake_budget, step="the Strata stop")
+        # Persistent refusals before any admission and before the stop: an impossible
+        # start must not evict Strata, and `busy` must not hide it. ``True`` means our
+        # own tree serves after all — the spent-allowance path can only learn that here —
+        # so the reservations and the stop are skipped entirely and the body answers it
+        # idempotently (caretaker#65 review 17).
+        if await _refuse_impossible_start(deadline):
+            await _close_strata()
+            yield None
+            return
+        # The llama admission is the last refusable one, so it comes last — and still
+        # BEFORE the stop, which is the first destructive step.
+        async with _reserved_llama_unload(budget) as unload:
+            try:
+                # Shielded on this side: the stop has begun, and a caller cancellation
+                # must not hand the reservation back while the engine is still draining
+                # (#92's protection, now applied to the reservation basalt takes).
+                await _await_shielded(stop_strata())
+            except _strata.StrataLifecycleError as exc:
+                # A strata that will not release is the in-lock refusal's problem: it
+                # answers with the typed conflict instead of guessing a second message.
+                # It is logged because this frame is the only place that knows the stop
+                # was attempted and failed (caretaker#92 kept that evidence).
+                logger.warning("basalt: the Strata stop failed: %s", exc)
+            finally:
+                # The start does not need Strata's lock; a 240 s start must not hold it.
+                await _close_strata()
+            yield unload
+    finally:
         try:
-            yield
+            await _close_strata()  # no-op when the stop already dropped it
         finally:
             _lock.release()
+
+
+def _require_start_budget(
+    deadline: float | None, budget: float | None, *, step: str = "the spawn"
+) -> None:
+    """Refuse before a destructive step when preparation spent the wake budget."""
+    if deadline is None or time.monotonic() < deadline:
         return
-    await _abandon_lock_probe(probe)
-    logger.info("basalt: ensure refused while lifecycle lock is held")
-    raise _lifecycle_busy()
+    window = "" if budget is None else f" within {budget:g}s"
+    raise BasaltLifecycleError(
+        f"basalt did not start{window}: the wake budget was exhausted before {step}",
+        code=CODE_NOT_READY,
+    )
 
 
-async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
+async def ensure_basalt(
+    model: str | None = None, *, wait_budget: float | None = None
+) -> dict[str, Any]:
     """Start the engine if it is not serving, or switch it to ``model``; idempotent.
 
     Serialised by a module lock so two concurrent callers cannot both spawn a tree —
     the failure mode that leaves one orphaned group holding the VRAM.
 
+    ``wait_budget`` is the whole admission allowance of this request
+    (caretaker#65), and **one** budget covers every lock it must take: strata's
+    (the eviction in front of the start), this module's own, and the llama
+    lifecycle lock. A queued request therefore waits its budget in total, never
+    a fresh budget per stage. Lock waits that outlive it raise
+    :class:`~caretaker.manager_llamacpp.LifecycleBusyError`, which escapes
+    unwrapped (a busy answer, not a start failure) and which the route turns into
+    ``409 lifecycle_busy`` with ``Retry-After``. ``None`` keeps the historical
+    unbounded wait for callers without a client deadline.
+
     ``model`` may carry a ``@basalt`` engine suffix; it is normalised before the
     engine's aliases are compared. When the engine already serves another model the
     switch goes through the engine's own ``POST /v1/load`` and waits for the requested
-    model to be the loaded one, bounded by ``CARETAKER_BASALT_READY_TIMEOUT``. The
-    same model (or no model) is a no-op.
+    model to be the loaded one, bounded by the ensure's shared deadline
+    (``CARETAKER_BASALT_READY_TIMEOUT`` from entry). The same model (or no model) is a
+    no-op.
     """
     global _owns_engine, _last_use, _ready, _process, _capture_task
     global _pgid, _anchor_seen, _launch_version, _launch_version_known
-    # A held lock must refuse before the Strata preflight probes anything: during a
-    # switch a slow /v1/models would otherwise delay the advertised immediate 409.
-    # The atomic probe inside `_fail_fast_lock` stays the authoritative acquisition;
-    # Strata eviction still runs outside the Basalt lock to keep the lock order.
-    _refuse_if_lock_held()
-    budget = ready_timeout()
-    deadline = time.monotonic() + budget
+    # The single ensure deadline bounds every probe, the switch and the readiness wait
+    # (#92), while the AdmissionBudget bounds every lock wait (#90). They are different
+    # quantities on purpose: a probe that answers slowly must not spend another
+    # request's lock allowance, and a lock wait must not extend the start's deadline.
+    budget_seconds = ready_timeout()
+    deadline = time.monotonic() + budget_seconds
     target = _normalise_model(model)
-    await _release_strata_before_start(deadline)
-    if time.monotonic() >= deadline:
-        raise BasaltLifecycleError(
-            f"basalt did not start within {budget:g}s: the wake budget was spent "
-            "before the start could begin",
-            code=CODE_NOT_READY,
-        )
-    async with _fail_fast_lock():
+    budget = AdmissionBudget(wait_budget, operation="ensure_basalt")
+    # Both admissions come first (strata's lock, then this module's — the only order
+    # that cannot deadlock), because the strata eviction is destructive.
+    async with _evicted_for_start(
+        budget, deadline=deadline, wake_budget=budget_seconds
+    ) as reserved_unload:
         # Reconcile *before* the readiness branch: a dead tree whose group is gone must
         # not lend its ownership, and its latched anchor must not vouch for whatever
         # answers on the port next.
@@ -1474,7 +1769,7 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
             )
         except TimeoutError as exc:
             raise BasaltLifecycleError(
-                f"basalt readiness probe exceeded the {budget:g}s budget",
+                f"basalt readiness probe exceeded the {budget_seconds:g}s budget",
                 code=CODE_NOT_READY,
             ) from exc
         if serving:
@@ -1487,101 +1782,67 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
                     "adopt or replace a foreign engine",
                     code=CODE_FOREIGN_ENGINE,
                 )
-            # This ensure uses the engine even if the requested switch is refused
-            # or cancelled: refresh the idle clock before awaiting model selection so
-            # an owned tree cannot be left without a release clock while it is busy.
-            _last_use = time.monotonic()
-            loaded, ready = await _bounded_model_probe(deadline)
-            if time.monotonic() >= deadline:
-                raise BasaltLifecycleError(
-                    f"basalt reported a loaded model only after the "
-                    f"{budget:g}s budget expired",
-                    code=CODE_NOT_READY,
+            return await _serve_idempotently(target, deadline, budget_seconds)
+
+        # Two destructive steps may follow (an orphan cleanup, then the llama unload),
+        # and both run under the llama admission — but it is taken lazily: only when a
+        # cleanup really is due, or just before the unload itself. A busy llama lock then
+        # cannot mask a persistent refusal (a launch config error, an occupied port, an
+        # owned unready tree), and a no-op request does not hold the lock at all.
+        # Both readiness shortcuts in _evicted_for_start can have skipped the preflight,
+        # and this body can become not-serving after the reconciliation: ask again here,
+        # still before anything destructive, so a state change cannot unload llama or
+        # spawn for a start that is impossible right now (caretaker#65 review 10). The
+        # port refusal stays deferred when our own orphan is due, exactly as in the
+        # preflight. ``True`` means the engine answers after all — nobody may unload
+        # llama or start a second tree for that.
+        if await _refuse_impossible_start(deadline):
+            return await _serve_idempotently(target, deadline, budget_seconds)
+        async with contextlib.AsyncExitStack() as exits:
+            unload = reserved_unload
+            orphan = _orphan_cleanup_due()
+            if orphan:
+                unload = await exits.enter_async_context(
+                    _llama_unload_held(budget, reserved_unload)
                 )
-            if not ready:
-                raise BasaltLifecycleError(
-                    f"basalt is no longer serving within the {budget:g}s budget: "
-                    "the final model probe reported an unloaded or unreachable engine",
-                    code=CODE_NOT_READY,
+                # The launcher ended but its group survives: a descendant is holding
+                # VRAM with nobody left to reap it. Clean that up instead of refusing
+                # forever.
+                await _await_shielded(
+                    _stop_tree("launcher exited while its engine survived")
                 )
-            if target is not None and loaded != target:
-                await _switch_model(target, deadline=deadline)
-                final_loaded, final_ready = await _bounded_model_probe(deadline)
-                if time.monotonic() >= deadline:
-                    raise BasaltLifecycleError(
-                        f"basalt reported a loaded model only after the "
-                        f"{budget:g}s budget expired",
-                        code=CODE_NOT_READY,
-                    )
-                if not final_ready:
-                    raise BasaltLifecycleError(
-                        f"basalt is no longer serving within the {budget:g}s budget: "
-                        "the final model probe reported an unloaded or unreachable "
-                        "engine",
-                        code=CODE_NOT_READY,
-                    )
-                if final_loaded is not None and final_loaded != target:
-                    raise BasaltLifecycleError(
-                        f"basalt did not report model {target!r} after the switch "
-                        f"(engine reports {final_loaded!r})",
-                        code=CODE_NOT_READY,
-                    )
-                loaded = final_loaded if final_loaded is not None else target
-            # Refresh again on success: a 41 s swap (or even a slow same-model
-            # probe) can outlive the idle budget, and a watcher already waiting
-            # for the lock would otherwise release the freshly ensured model as
-            # soon as this ensure returns.
-            _last_use = time.monotonic()
-            _ready = True
-            return {"ok": True, **_snapshot(up=True, model=loaded)}
 
-        if _owns_engine and _process is not None and _process.returncode is not None:
-            # The launcher ended but its group survives: a descendant is holding VRAM
-            # with nobody left to reap it. Clean that up instead of refusing forever.
-            await _await_shielded(
-                _stop_tree("launcher exited while its engine survived")
-            )
+            if _owns_engine and _process is not None:
+                # The post-cleanup guard: the orphan case above must leave no owned tree
+                # behind, and one that is still running refuses the start (E7). The other
+                # persistent refusals ran under `_lock` before any admission.
+                raise BasaltLifecycleError(
+                    "this caretaker already owns a basalt tree that is not ready yet; "
+                    "wait for it or release it — starting a second engine now would compete "
+                    "with one that is still allocating",
+                    code=CODE_START_CONFLICT,
+                )
 
-        if _owns_engine and _process is not None:
-            # We hold a tree that is not ready (still loading, or wedged). Starting a
-            # second one is the one thing E7 says must never happen: the dying tree is
-            # at its allocation peak.
-            raise BasaltLifecycleError(
-                "this caretaker already owns a basalt tree that is not ready yet; "
-                "wait for it or release it — starting a second engine now would compete "
-                "with one that is still allocating",
-                code=CODE_START_CONFLICT,
-            )
+            # The preflight could not call the port foreign while our own orphan was still
+            # resident; with the cleanup done, the persistent refusals get their normal
+            # order and answer it now.
+            if orphan and await _refuse_impossible_start(deadline):
+                return await _serve_idempotently(target, deadline, budget_seconds)
 
-        try:
-            port_answers = await asyncio.wait_for(
-                _port_answers(), timeout=max(0.0, deadline - time.monotonic())
-            )
-        except TimeoutError as exc:
-            raise BasaltLifecycleError(
-                f"basalt port probe exceeded the {budget:g}s budget",
-                code=CODE_NOT_READY,
-            ) from exc
-        if port_answers:
-            # Something answers but we did not start it: never adopt it (its model is
-            # unprovable) and never kill it (it is not ours).
-            raise BasaltLifecycleError(
-                "a basalt engine is already serving on "
-                f"{base_url()} but this caretaker did not start it; refusing to adopt "
-                "or replace a foreign engine",
-                code=CODE_FOREIGN_ENGINE,
-            )
+            await _refuse_if_strata_warm(deadline)
+            if unload is None:
+                unload = await exits.enter_async_context(
+                    _llama_unload_held(budget, reserved_unload)
+                )
+            await _unload_llama(budget, unload=unload)
 
-        _validate_launch()
-        await _refuse_if_strata_warm(deadline)
-        await _unload_llama()
-        _require_start_budget(deadline, budget)
+        _require_start_budget(deadline, budget_seconds, step="the spawn")
 
         # Which build this start runs is decided now, before the spawn: the readiness
         # wait below can take minutes, and an upgrade landing in it must not be frozen
         # onto the process that is already starting.
         launch_version = await _launch_identity()
-        _require_start_budget(deadline, budget)
+        _require_start_budget(deadline, budget_seconds, step="the spawn")
 
         _tail.clear()
         logger.info("basalt: starting %s", " ".join(_argv()))
@@ -1628,43 +1889,7 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
 
         if became_ready:
             try:
-                loaded, ready = await _bounded_model_probe(deadline)
-                if time.monotonic() >= deadline:
-                    raise BasaltLifecycleError(
-                        f"basalt reported a loaded model only after the "
-                        f"{budget:g}s budget expired",
-                        code=CODE_NOT_READY,
-                    )
-                if not ready:
-                    raise BasaltLifecycleError(
-                        f"basalt is no longer serving within the {budget:g}s budget: "
-                        "the final model probe reported an unloaded or unreachable "
-                        "engine",
-                        code=CODE_NOT_READY,
-                    )
-                if target is not None and loaded != target:
-                    await _switch_model(target, deadline=deadline)
-                    final_loaded, final_ready = await _bounded_model_probe(deadline)
-                    if time.monotonic() >= deadline:
-                        raise BasaltLifecycleError(
-                            f"basalt reported a loaded model only after the "
-                            f"{budget:g}s budget expired",
-                            code=CODE_NOT_READY,
-                        )
-                    if not final_ready:
-                        raise BasaltLifecycleError(
-                            f"basalt is no longer serving within the {budget:g}s "
-                            "budget: the final model probe reported an unloaded or "
-                            "unreachable engine",
-                            code=CODE_NOT_READY,
-                        )
-                    if final_loaded is not None and final_loaded != target:
-                        raise BasaltLifecycleError(
-                            f"basalt did not report model {target!r} after the switch "
-                            f"(engine reports {final_loaded!r})",
-                            code=CODE_NOT_READY,
-                        )
-                    loaded = final_loaded if final_loaded is not None else target
+                loaded = await _select_model(target, deadline, budget_seconds)
             except asyncio.CancelledError:
                 # A cancelled ensure must not leave the newly spawned tree behind,
                 # whether it was still waiting for readiness or already selecting
@@ -1708,14 +1933,82 @@ async def ensure_basalt(model: str | None = None) -> dict[str, Any]:
             # the leak behind a milder error. `_last_use` is unset on this path, so the
             # idle watcher will not retry either.
             raise BasaltLifecycleError(
-                f"basalt did not become ready within {budget:g}s and could not "
+                f"basalt did not become ready within {budget_seconds:g}s and could not "
                 f"be stopped ({exc}) — its VRAM is still held; last output: {detail}",
                 code=CODE_STOP_FAILED,
             ) from exc
         raise BasaltLifecycleError(
-            f"basalt did not become ready within {budget:g}s; last output: {detail}",
+            f"basalt did not become ready within {budget_seconds:g}s; "
+            f"last output: {detail}",
             code=CODE_NOT_READY,
         )
+
+
+async def _serve_idempotently(
+    target: str | None, deadline: float, budget_seconds: float
+) -> dict[str, Any]:
+    """Answer an ensure that found the engine already serving (switching if asked).
+
+    One implementation for the three ways to discover it: the body's own readiness
+    probe, an owned tree the persistent refusals probed, and (through them) the
+    spent-allowance path. The idle clock is refreshed both before and after the model
+    selection: a switch can take a minute, and a watcher already waiting for the lock
+    would otherwise release the freshly ensured model as soon as this returns.
+    """
+    global _last_use, _ready
+    _last_use = time.monotonic()
+    loaded = await _select_model(target, deadline, budget_seconds)
+    _last_use = time.monotonic()
+    _ready = True
+    return {"ok": True, **_snapshot(up=True, model=loaded)}
+
+
+async def _select_model(
+    target: str | None, deadline: float, budget_seconds: float
+) -> str | None:
+    """Probe the loaded model and, when it differs, switch to ``target``; return it.
+
+    Shared by the already-serving path and the freshly-ready path so both use one
+    deadline and one probe/switch/verify sequence (#92). The deadline checks stay
+    explicit rather than folded into a single ``wait_for``: a probe that answered
+    *after* the deadline must not be accepted as timely.
+    """
+    loaded, ready = await _bounded_model_probe(deadline)
+    if time.monotonic() >= deadline:
+        raise BasaltLifecycleError(
+            f"basalt reported a loaded model only after the {budget_seconds:g}s "
+            "budget expired",
+            code=CODE_NOT_READY,
+        )
+    if not ready:
+        raise BasaltLifecycleError(
+            f"basalt is no longer serving within the {budget_seconds:g}s budget: "
+            "the final model probe reported an unloaded or unreachable engine",
+            code=CODE_NOT_READY,
+        )
+    if target is None or loaded == target:
+        return loaded if loaded is not None else target
+    await _switch_model(target, deadline=deadline)
+    final_loaded, final_ready = await _bounded_model_probe(deadline)
+    if time.monotonic() >= deadline:
+        raise BasaltLifecycleError(
+            f"basalt reported a loaded model only after the {budget_seconds:g}s "
+            "budget expired",
+            code=CODE_NOT_READY,
+        )
+    if not final_ready:
+        raise BasaltLifecycleError(
+            f"basalt is no longer serving within the {budget_seconds:g}s budget: "
+            "the final model probe reported an unloaded or unreachable engine",
+            code=CODE_NOT_READY,
+        )
+    if final_loaded is not None and final_loaded != target:
+        raise BasaltLifecycleError(
+            f"basalt did not report model {target!r} after the switch "
+            f"(engine reports {final_loaded!r})",
+            code=CODE_NOT_READY,
+        )
+    return final_loaded if final_loaded is not None else target
 
 
 async def _wait_until_ready(timeout: float | None = None) -> bool:
@@ -1750,16 +2043,53 @@ async def _wait_until_ready(timeout: float | None = None) -> bool:
     return False
 
 
-async def release_basalt() -> dict[str, Any]:
+@contextlib.asynccontextmanager
+async def admit_release(
+    wait_budget: float | None = None,
+) -> AsyncIterator[Callable[[], Awaitable[dict[str, Any]]]]:
+    """Reserve the release of the engine, then hand the release itself back.
+
+    Split out of :func:`release_basalt` for the cross-engine eviction
+    (caretaker#65): ``strata`` must establish this admission **before** it
+    unloads llama-server, because both evictions are destructive and a busy
+    basalt must not turn into a refusal that has already cost the host its chat
+    engine. The caller runs the returned callable after its own destructive step
+    — inside the reservation, where it cannot be refused any more.
+
+    ``wait_budget`` bounds the wait for the module lock; past it the admission
+    raises :class:`~caretaker.manager_llamacpp.LifecycleBusyError` and nothing
+    has been attempted. ``None`` keeps the historical unbounded wait.
+    """
+    async with AdmissionBudget(wait_budget, operation="release_basalt").hold(
+        _lock,
+        holder="another basalt lifecycle operation",
+        lock_label="basalt lifecycle lock",
+    ):
+
+        async def _release() -> dict[str, Any]:
+            """Stop the engine now; the module lock is held by ``admit_release``."""
+            return await _await_shielded(_release_locked())
+
+        yield _release
+
+
+async def release_basalt(*, wait_budget: float | None = None) -> dict[str, Any]:
     """Stop the engine this caretaker owns; refuse to touch a foreign one.
 
     The stop runs as a shielded task and is waited for even when the *caller* is
     cancelled. A half-finished escalation (SIGTERM sent, SIGKILL never reached) would
     hand the lock back while a wedged engine still holds its VRAM, and with the idle
     release disabled nothing would ever come back for it.
+
+    ``wait_budget`` bounds the wait for the module lock (caretaker#65); past it the
+    release raises
+    :class:`~caretaker.manager_llamacpp.LifecycleBusyError` instead of queueing.
+    ``None`` (the release route, the idle watcher, the Comfy eviction hook) keeps the
+    historical wait. A caller that has its own destructive step to run first uses
+    :func:`admit_release` directly.
     """
-    async with _lock:
-        return await _await_shielded(_release_locked())
+    async with admit_release(wait_budget) as release:
+        return await release()
 
 
 async def _release_if_idle() -> dict[str, Any] | None:
