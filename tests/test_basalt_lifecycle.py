@@ -2872,6 +2872,38 @@ async def test_an_inconclusive_readiness_probe_still_answers_busy(monkeypatch):
     assert order == [], "the refusal must not stop or start anything"
 
 
+async def test_a_served_ensure_never_takes_the_llama_reservation(monkeypatch):
+    """The idempotent answer must not queue on the llama lock either (review 17)."""
+    from caretaker import strata as strata_mod
+
+    state = await _owned_serving_engine(monkeypatch, [("qwen4-35b-a3b", "loaded")])
+    monkeypatch.setattr(basalt_mod, "_lock", asyncio.Lock())
+    admissions: list[float | None] = []
+
+    class _Recorder:
+        def admit_unload(self, *, wait_budget: float | None = None):
+            admissions.append(wait_budget)
+            raise AssertionError("a served ensure must not reserve the llama unload")
+
+    async def down():
+        return {"up": False}
+
+    async def stop_locked():
+        raise AssertionError("a served ensure must not stop Strata")
+
+    monkeypatch.setattr(basalt_mod, "_manager", lambda: _Recorder())
+    monkeypatch.setattr(strata_mod, "status_strata", down)
+    monkeypatch.setattr(strata_mod, "_stop_locked", stop_locked)
+    monkeypatch.setattr(strata_mod, "_lifecycle_lock", asyncio.Lock())
+
+    result = await basalt_mod.ensure_basalt("qwen4-35b-a3b", wait_budget=0)
+
+    assert result["ok"] is True
+    assert result["model"] == "qwen4-35b-a3b"
+    assert admissions == [], admissions
+    assert state["loads"] == []
+
+
 async def test_the_eviction_entry_point_accepts_a_missing_deadline(monkeypatch):
     """A caller with a budget and no wake deadline must not raise TypeError.
 
@@ -2951,6 +2983,10 @@ async def test_a_zero_budget_does_not_refuse_our_own_serving_tree(monkeypatch):
     assert result["ok"] is True
     assert result["model"] == "qwen4-35b-a3b"
     assert state["loads"] == [], "a served model must not be reloaded"
+    # The served answer must cost nothing: no Strata stop, no llama reservation — the
+    # latter would answer 409 against a busy lifecycle for a request that is a no-op
+    # (review 17).
+    assert stopped == [], "a served model must not evict Strata"
 
     # The same tree, once it is no longer serving, is still refused as a conflict.
     async def down():

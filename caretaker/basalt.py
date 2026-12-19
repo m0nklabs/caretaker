@@ -1175,18 +1175,20 @@ async def _strata_eviction_needed(
 ) -> bool:
     """Preflight: is a warm Strata in the way of this start?
 
-    Nothing is touched here, and the three "no" answers are deliberate (they were
-    the early-outs of the release this reserves):
+    Nothing is touched here. ``False`` means "do not evict", and only two answers say
+    it (they were the early-outs of the release this reserves):
 
     - basalt already serves: the caller asked for something that is already there,
       and evicting the other engine would cost production for a no-op;
     - the launch spec is invalid: a config error must not take the host's other
       engine down for a start that was never going to happen (the in-lock path
-      raises the typed refusal);
-    - strata is not reachable or not up: nothing to release.
+      raises the typed refusal).
 
-    A probe that cannot be answered answers False as well: an unprovable probe must
-    not block a start.
+    Everything else answers ``True``, including "strata is not up" (nothing to stop,
+    and stopping an absent engine is a no-op) and every **inconclusive** probe: a
+    spent admission allowance, an expired wake deadline (that one raises the typed
+    not-ready above) or a Strata that cannot be reached all mean "cannot prove it is
+    not in the way", and taking the reservations is what keeps the decision safe.
 
     The probes are bounded by **both** budgets: the admission allowance (their answer
     only decides which reservations to take, so they must not spend a caller's whole
@@ -1504,7 +1506,7 @@ def _orphan_cleanup_due() -> bool:
     return _owns_engine and _process is not None and _process.returncode is not None
 
 
-async def _refuse_impossible_start(deadline: float | None = None) -> None:
+async def _refuse_impossible_start(deadline: float | None = None) -> bool:
     """Refuse a start that cannot work, touching no other engine.
 
     Runs under ``_lock`` and before any admission: a launch spec that cannot work, a
@@ -1527,6 +1529,11 @@ async def _refuse_impossible_start(deadline: float | None = None) -> None:
     wrong (caretaker#65 review 15). The probe is bounded by the wake deadline, so a
     hanging ``/v1/models`` on our own tree can delay a busy answer up to that deadline
     — the trade-off the reviewer named.
+
+    Returns ``True`` when an owned tree turned out to be serving after all: the caller
+    must then answer idempotently and must NOT take the llama reservation or stop
+    Strata (caretaker#65 review 17). ``False`` means "nothing here proves the engine is
+    already serving".
     """
     if _owns_engine and _process is not None and _process.returncode is None:
         serving = False
@@ -1548,7 +1555,7 @@ async def _refuse_impossible_start(deadline: float | None = None) -> None:
                 "with one that is still allocating",
                 code=CODE_START_CONFLICT,
             )
-        return
+        return True
     if not _orphan_cleanup_due() and await _bounded_probe(
         _port_answers(), deadline, "port probe"
     ):
@@ -1564,6 +1571,7 @@ async def _refuse_impossible_start(deadline: float | None = None) -> None:
             code=CODE_FOREIGN_ENGINE,
         )
     _validate_launch()
+    return False
 
 
 @contextlib.asynccontextmanager
@@ -1665,8 +1673,14 @@ async def _evicted_for_start(
         # tree that may be serving perfectly well.
         _require_start_budget(deadline, wake_budget, step="the Strata stop")
         # Persistent refusals before any admission and before the stop: an impossible
-        # start must not evict Strata, and `busy` must not hide it.
-        await _refuse_impossible_start(deadline)
+        # start must not evict Strata, and `busy` must not hide it. ``True`` means our
+        # own tree serves after all — the spent-allowance path can only learn that here —
+        # so the reservations and the stop are skipped entirely and the body answers it
+        # idempotently (caretaker#65 review 17).
+        if await _refuse_impossible_start(deadline):
+            await _close_strata()
+            yield None
+            return
         # The llama admission is the last refusable one, so it comes last — and still
         # BEFORE the stop, which is the first destructive step.
         async with _reserved_llama_unload(budget) as unload:
@@ -1768,18 +1782,7 @@ async def ensure_basalt(
                     "adopt or replace a foreign engine",
                     code=CODE_FOREIGN_ENGINE,
                 )
-            # This ensure uses the engine even if the requested switch is refused
-            # or cancelled: refresh the idle clock before awaiting model selection so
-            # an owned tree cannot be left without a release clock while it is busy.
-            _last_use = time.monotonic()
-            loaded = await _select_model(target, deadline, budget_seconds)
-            # Refresh again on success: a 41 s swap (or even a slow same-model
-            # probe) can outlive the idle budget, and a watcher already waiting
-            # for the lock would otherwise release the freshly ensured model as
-            # soon as this ensure returns.
-            _last_use = time.monotonic()
-            _ready = True
-            return {"ok": True, **_snapshot(up=True, model=loaded)}
+            return await _serve_idempotently(target, deadline, budget_seconds)
 
         # Two destructive steps may follow (an orphan cleanup, then the llama unload),
         # and both run under the llama admission — but it is taken lazily: only when a
@@ -1791,8 +1794,10 @@ async def ensure_basalt(
         # still before anything destructive, so a state change cannot unload llama or
         # spawn for a start that is impossible right now (caretaker#65 review 10). The
         # port refusal stays deferred when our own orphan is due, exactly as in the
-        # preflight.
-        await _refuse_impossible_start(deadline)
+        # preflight. ``True`` means the engine answers after all — nobody may unload
+        # llama or start a second tree for that.
+        if await _refuse_impossible_start(deadline):
+            return await _serve_idempotently(target, deadline, budget_seconds)
         async with contextlib.AsyncExitStack() as exits:
             unload = reserved_unload
             orphan = _orphan_cleanup_due()
@@ -1818,11 +1823,11 @@ async def ensure_basalt(
                     code=CODE_START_CONFLICT,
                 )
 
-            if orphan:
-                # The preflight could not call the port foreign while our own orphan was
-                # still resident; with the cleanup done, the persistent refusals get their
-                # normal order and answer it now.
-                await _refuse_impossible_start(deadline)
+            # The preflight could not call the port foreign while our own orphan was still
+            # resident; with the cleanup done, the persistent refusals get their normal
+            # order and answer it now.
+            if orphan and await _refuse_impossible_start(deadline):
+                return await _serve_idempotently(target, deadline, budget_seconds)
 
             await _refuse_if_strata_warm(deadline)
             if unload is None:
@@ -1937,6 +1942,25 @@ async def ensure_basalt(
             f"last output: {detail}",
             code=CODE_NOT_READY,
         )
+
+
+async def _serve_idempotently(
+    target: str | None, deadline: float, budget_seconds: float
+) -> dict[str, Any]:
+    """Answer an ensure that found the engine already serving (switching if asked).
+
+    One implementation for the three ways to discover it: the body's own readiness
+    probe, an owned tree the persistent refusals probed, and (through them) the
+    spent-allowance path. The idle clock is refreshed both before and after the model
+    selection: a switch can take a minute, and a watcher already waiting for the lock
+    would otherwise release the freshly ensured model as soon as this returns.
+    """
+    global _last_use, _ready
+    _last_use = time.monotonic()
+    loaded = await _select_model(target, deadline, budget_seconds)
+    _last_use = time.monotonic()
+    _ready = True
+    return {"ok": True, **_snapshot(up=True, model=loaded)}
 
 
 async def _select_model(
