@@ -1631,11 +1631,18 @@ async def _evicted_for_start(
         remaining = budget.remaining()
         serving_now = False
         if remaining is None or remaining > 0:
-            probe_deadline = (
-                deadline
-                if remaining is None
-                else min(deadline, time.monotonic() + remaining)
-            )
+            # Both bounds are optional and independent: no wake deadline means only the
+            # allowance bounds the probe, and no allowance means only the deadline does.
+            # ``min(None, float)`` raised a TypeError for a caller that passed only the
+            # budget (caretaker#65 review 16); the sibling preflight guards the same way.
+            probe_deadline = deadline
+            if remaining is not None:
+                allowance_deadline = time.monotonic() + remaining
+                probe_deadline = (
+                    allowance_deadline
+                    if probe_deadline is None
+                    else min(probe_deadline, allowance_deadline)
+                )
             try:
                 serving_now = await _bounded_probe(
                     _serving(), probe_deadline, "readiness probe"

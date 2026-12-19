@@ -2872,6 +2872,49 @@ async def test_an_inconclusive_readiness_probe_still_answers_busy(monkeypatch):
     assert order == [], "the refusal must not stop or start anything"
 
 
+async def test_the_eviction_entry_point_accepts_a_missing_deadline(monkeypatch):
+    """A caller with a budget and no wake deadline must not raise TypeError.
+
+    The re-check combined both bounds with ``min(deadline, ...)``, so the documented
+    default (``deadline=None``) crashed as soon as a finite allowance was left; only
+    ``ensure_basalt`` always passing a float kept it hidden (review 16).
+    """
+    from caretaker import strata as strata_mod
+    from caretaker.manager_llamacpp import AdmissionBudget
+
+    _patch_manager_admission(monkeypatch)
+    probes: list[int] = []
+    stops: list[int] = []
+
+    async def serving():
+        probes.append(1)
+        return False
+
+    async def up():
+        return {"up": True}
+
+    async def stop_locked():
+        stops.append(1)
+        return {"ok": True}
+
+    monkeypatch.setattr(basalt_mod, "_serving", serving)
+    monkeypatch.setattr(basalt_mod, "_validate_launch", lambda: None)
+    monkeypatch.setattr(basalt_mod, "_port_answers", lambda *a, **k: asyncio.sleep(0, result=False))
+    monkeypatch.setattr(strata_mod, "status_strata", up)
+    monkeypatch.setattr(strata_mod, "_stop_locked", stop_locked)
+    monkeypatch.setattr(strata_mod, "_lifecycle_lock", asyncio.Lock())
+    monkeypatch.setattr(basalt_mod, "_lock", asyncio.Lock())
+
+    async with basalt_mod._evicted_for_start(
+        AdmissionBudget(1.0, operation="x")
+    ) as unload:
+        # The preflight and the in-lock re-check both probed; the reservation and the
+        # stop happened, so the yield is the real llama unload callable.
+        assert len(probes) == 2
+        assert stops == [1]
+        assert unload is not None
+
+
 async def test_a_zero_budget_does_not_refuse_our_own_serving_tree(monkeypatch):
     """``wait_budget=0`` must not turn a served model into basalt_start_conflict.
 
