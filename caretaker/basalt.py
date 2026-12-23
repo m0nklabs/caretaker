@@ -66,8 +66,12 @@ CODE_MODEL_LOAD_FAILED = "basalt_model_load_failed"
 #: Supervisor output anchors. ``ready`` means "the HTTP server is up", which is
 #: *not* readiness; ``kv`` is printed after the weights are resident and the KV
 #: cache is allocated, so it is the last thing that happens before serving.
+#: Basalt v0.10 also prints ``[server] weights  loaded, ctx=...`` for models that
+#: do not emit an engine load-progress ``kv`` line (Mistral 5); accept that final
+#: weights anchor as readiness evidence too, still only with a ready status.
 READY_ANCHOR = "[server] ready"
 SERVING_ANCHOR = "[server] kv"
+SERVING_ANCHOR_WEIGHTS = "[server] weights"
 
 #: Statuses that positively mean "serving". A status outside these sets is *not*
 #: readiness: an allowlist is the only form that cannot mistake ``failed``, a new
@@ -658,7 +662,7 @@ def _is_serving(payload: Any) -> bool:
     """
     if payload is None or _status_verdict(payload) is not True:
         return False
-    return _anchor_seen or _tail_has(SERVING_ANCHOR)
+    return _anchor_seen or _tail_has(SERVING_ANCHOR) or _tail_has(SERVING_ANCHOR_WEIGHTS)
 
 
 async def _serving() -> bool:
@@ -966,7 +970,7 @@ async def _capture_output(
                 # dead engine, and its KV line must not vouch for whatever answers next.
                 continue
             _tail.append(text)
-            if SERVING_ANCHOR in text:
+            if SERVING_ANCHOR in text or SERVING_ANCHOR_WEIGHTS in text:
                 _anchor_seen = True
     except asyncio.CancelledError:
         raise
