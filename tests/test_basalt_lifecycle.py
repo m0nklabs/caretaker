@@ -129,8 +129,56 @@ async def test_ready_status_accepts_the_v010_weights_anchor(monkeypatch):
         return _payload("ready")
 
     monkeypatch.setattr(basalt_mod, "_models_payload", ready)
+
+    assert await basalt_mod._serving() is False
+
     basalt_mod._tail.append("[server] weights  loaded, ctx=262144 images=on")
 
+    assert await basalt_mod._serving() is True
+
+
+class _LineStream:
+    """Minimal ``asyncio.StreamReader`` stand-in: yields pre-encoded lines, then EOF."""
+
+    def __init__(self, lines: list[bytes]) -> None:
+        self._lines = list(lines)
+
+    async def readline(self) -> bytes:
+        return self._lines.pop(0) if self._lines else b""
+
+
+async def test_weights_anchor_is_latched_by_capture_output(monkeypatch):
+    """The production latch, not just the tail fallback, carries weights readiness."""
+
+    async def ready():
+        return _payload("ready")
+
+    monkeypatch.setattr(basalt_mod, "_models_payload", ready)
+    proc = _FakeProcess()
+    basalt_mod._process = proc
+
+    # Ready status plus the non-anchor loading progress line is still not readiness:
+    # "[server] loading model weights" has no "[server] weights" prefix and must not latch.
+    await basalt_mod._capture_output(
+        _LineStream(
+            [
+                b"[server] ready    http://127.0.0.1:11470/v1\n",
+                b"[server] loading model weights [===>   ]  12.0/30.3 GiB\n",
+            ]
+        ),
+        proc,
+    )
+    assert basalt_mod._anchor_seen is False
+    assert await basalt_mod._serving() is False
+
+    # The final weights line latches inside _capture_output ...
+    await basalt_mod._capture_output(
+        _LineStream([b"[server] weights  loaded, ctx=262144 images=on\n"]), proc
+    )
+    assert basalt_mod._anchor_seen is True
+
+    # ... and the latch, unlike the bounded tail, survives eviction of that line.
+    basalt_mod._tail.clear()
     assert await basalt_mod._serving() is True
 
 
