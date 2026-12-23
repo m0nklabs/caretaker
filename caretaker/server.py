@@ -240,7 +240,7 @@ async def _lifespan(app: FastAPI):
         await _comfy.shutdown_async()
 
 
-app = FastAPI(title="caretaker", version="0.1.0", lifespan=_lifespan)
+app = FastAPI(title="caretaker", version="0.1.1", lifespan=_lifespan)
 
 # Lazily-built manager singleton. Tests inject a manager (e.g. one backed by a
 # fake ServerProcess) via :func:`init` so route tests never build a real one.

@@ -122,6 +122,18 @@ async def test_ready_status_still_needs_the_kv_anchor(monkeypatch):
     assert await basalt_mod._serving() is True
 
 
+async def test_ready_status_accepts_the_v010_weights_anchor(monkeypatch):
+    """Basalt v0.10 Mistral 5 ends the load with ``[server] weights  loaded``, no KV line."""
+
+    async def ready():
+        return _payload("ready")
+
+    monkeypatch.setattr(basalt_mod, "_models_payload", ready)
+    basalt_mod._tail.append("[server] weights  loaded, ctx=262144 images=on")
+
+    assert await basalt_mod._serving() is True
+
+
 async def test_missing_status_does_not_read_as_ready(monkeypatch):
     """An engine that does not say must not be taken as ready on the strength of a 200."""
 
