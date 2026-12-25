@@ -3302,10 +3302,13 @@ class Caretaker:
         # One deadline covers the whole admission path (review 5055811969): the
         # peer admissions and the lifecycle lock share the request's wait budget
         # instead of each granting a fresh one. A request with no peer engines
-        # keeps the historical full budget for the lifecycle lock.
-        deadline = None if wait_budget is None else time.monotonic() + wait_budget
+        # keeps the historical full budget for the lifecycle lock. It starts
+        # only after the read-only probes (review 5055932141): a slow or wedged
+        # peer status probe must not eat the admission budget that decides
+        # whether a stop is safe — the probe has its own HTTP timeout.
         strata_probe = await self._arbitrate_strata_engine(model_name)
         basalt_probe = await self._arbitrate_basalt_engine(model_name)
+        deadline = None if wait_budget is None else time.monotonic() + wait_budget
         peer_admitted = await self._swap_out_peer_engines(
             model_name,
             strata_probe=strata_probe,

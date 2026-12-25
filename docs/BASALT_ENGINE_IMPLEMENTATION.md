@@ -129,11 +129,13 @@ on this host on 2026-12-25 14:38Z: the owned Basalt engine held 13,840 MiB on th
   already gone/absent is skipped and the llama load proceeds; a foreign or
   unreadable state still refuses with the typed conflict; only a still-owned
   engine is released (caretaker#97 review 5055811959);
-- one wall-clock deadline computed in `switch_model` is shared by the Strata
-  admission, the Basalt admission (remaining time re-read between them) and the
-  llama lifecycle-lock wait, so a slow/busy peer path cannot spend the wait
-  budget three times; a request with no peer engine keeps the full budget for
-  the lifecycle lock (caretaker#97 review 5055811969);
+- one wall-clock deadline computed in `switch_model` **after** the read-only
+  peer probes is shared by the Strata admission, the Basalt admission (remaining
+  time re-read between them) and the llama lifecycle-lock wait, so a slow/busy
+  peer path cannot spend the wait budget three times; probe time is not charged
+  to the admission budget (the probe carries its own HTTP timeout), and a
+  request with no peer engine keeps the full budget for the lifecycle lock
+  (caretaker#97 review 5055811969, 5055932141);
 - a Basalt engine that appears *after* the swap is refused under the llama
   lifecycle lock, never stopped there: Basalt holds its module lock while
   unloading llama-server, so taking that lock under the llama lock would invert

@@ -1970,3 +1970,181 @@ async def test_strata_release_failure_with_both_owned_unwinds_the_basalt_admissi
         )
     assert released.status_code == 200, released.text
     assert basalt_fake.up is False
+
+
+# ------------------------ review 5055932141: probe time is not admission budget
+async def test_slow_basalt_probe_does_not_eat_the_admission_budget(
+    tmp_path: Path,
+    basalt_engine,
+    monkeypatch: pytest.MonkeyPatch,
+    injection_reset: None,
+) -> None:
+    """The deadline starts after the read-only probes, not before them.
+
+    ``status_basalt()`` is slowed to 0.3 s while another basalt operation holds
+    the module lock: the admission must still wait its full 0.5 s budget before
+    refusing ``lifecycle_busy`` (and report ~0.5 s, not ~0.2 s), so a slow peer
+    probe can never shrink the budget that decides whether a stop is safe.
+    """
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    engine = basalt_engine(events, owned=True, up=True)
+    real_status = basalt_mod.status_basalt
+
+    async def _slow_status():
+        await asyncio.sleep(0.3)
+        return await real_status()
+
+    monkeypatch.setattr(basalt_mod, "status_basalt", _slow_status)
+    monkeypatch.setenv("CARETAKER_LIFECYCLE_WAIT_SECONDS", "0.5")
+    init(mgr)
+
+    started = time.monotonic()
+    async with basalt_mod._lock, _async_client() as client:
+        resp = await client.post("/ensure", json={"model": NAME}, headers=AUTH_HEADER)
+    elapsed = time.monotonic() - started
+
+    assert resp.status_code == 409, resp.text
+    body = resp.json()
+    assert body["error"] == "lifecycle_busy"
+    assert resp.headers.get("Retry-After")
+    match = re.search(r"wait budget ([0-9.]+)s", body["message"])
+    assert match is not None, body["message"]
+    reported = float(match.group(1))
+    assert reported > 0.4, (
+        f"the 0.3s probe must not be charged to the 0.5s admission budget: {reported}"
+    )
+    assert elapsed >= 0.7, f"probe + admission wait took only {elapsed:.3f}s"
+    assert engine.signals == []
+    assert engine.up is True
+    assert _llama_actions(events) == []
+    assert mgr.current_model is None
+
+
+# ------------------------ review 5055932164: re-probe refuses foreign/unknown
+async def test_concurrent_ensure_reprobe_refuses_a_foreign_basalt_engine(
+    tmp_path: Path,
+    basalt_engine,
+    monkeypatch: pytest.MonkeyPatch,
+    injection_reset: None,
+) -> None:
+    """The under-admission re-probe refuses a foreign engine, never skips it.
+
+    Both requests read ``owned`` before the admission; the first stops the tree
+    and, once its admission is done, a foreign basalt engine answers on the
+    port. The waiting request's re-probe under the held admission must raise
+    409 ``basalt_engine_running`` with ``ownership: "foreign"`` — a regression
+    that treated the non-owned probe as "nothing left to stop" would load llama
+    next to the foreign engine.
+    """
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    engine = basalt_engine(events, owned=True, up=True)
+    monkeypatch.setenv("CARETAKER_LIFECYCLE_WAIT_SECONDS", "5")
+    real_admit = basalt_mod.admit_release
+    attempts = 0
+    second_at_admission = asyncio.Event()
+
+    @contextlib.asynccontextmanager
+    async def _admission(wait_budget: float | None = None):
+        nonlocal attempts
+        attempts += 1
+        first = attempts == 1
+        if first:
+            await asyncio.wait_for(second_at_admission.wait(), timeout=2.0)
+        elif attempts == 2:
+            second_at_admission.set()
+        ctx = real_admit(wait_budget)
+        release = await ctx.__aenter__()
+        stops_before = events.count("basalt_stop")
+        try:
+            yield release
+        finally:
+            if events.count("basalt_stop") > stops_before:
+                # The first request stopped and verified its own engine. A
+                # foreign engine now answers for the request still waiting on
+                # the admission (set before the lock is released).
+                engine.up = True
+            await ctx.__aexit__(None, None, None)
+
+    monkeypatch.setattr(basalt_mod, "admit_release", _admission)
+    init(mgr)
+
+    async with _async_client() as client:
+        responses = await asyncio.gather(
+            client.post("/ensure", json={"model": NAME}, headers=AUTH_HEADER),
+            client.post("/ensure", json={"model": NAME}, headers=AUTH_HEADER),
+        )
+
+    assert attempts == 2, "both requests reached the admission on an owned probe"
+    for response in responses:
+        assert response.status_code == 409, response.text
+        body = response.json()
+        assert body["error"] == BASALT_REFUSAL_CODE
+        assert body["engine"] == "basalt"
+        assert body["ownership"] == "foreign"
+    assert events.count("basalt_stop") == 1
+    assert _llama_actions(events) == []
+    assert engine.up is True, "the foreign engine still serves, untouched"
+    assert mgr.current_model is None
+
+
+async def test_concurrent_ensure_reprobe_refuses_a_foreign_strata_engine(
+    tmp_path: Path,
+    strata_engine,
+    monkeypatch: pytest.MonkeyPatch,
+    injection_reset: None,
+) -> None:
+    """The same foreign re-probe pin for the Strata lane."""
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    engine = strata_engine(events, owned=True)
+    monkeypatch.setenv("CARETAKER_LIFECYCLE_WAIT_SECONDS", "5")
+    real_admit = strata.admit_release
+    attempts = 0
+    second_at_admission = asyncio.Event()
+
+    @contextlib.asynccontextmanager
+    async def _admission(wait_budget: float | None = None):
+        nonlocal attempts
+        attempts += 1
+        first = attempts == 1
+        if first:
+            await asyncio.wait_for(second_at_admission.wait(), timeout=2.0)
+        elif attempts == 2:
+            second_at_admission.set()
+        ctx = real_admit(wait_budget)
+        release = await ctx.__aenter__()
+        stops_before = events.count("strata_stop")
+        try:
+            yield release
+        finally:
+            if events.count("strata_stop") > stops_before:
+                # A foreign Strata engine answers for the waiter's re-probe.
+                strata._owns_engine = False
+                engine.up = True
+            await ctx.__aexit__(None, None, None)
+
+    monkeypatch.setattr(strata, "admit_release", _admission)
+    init(mgr)
+
+    async with _async_client() as client:
+        responses = await asyncio.gather(
+            client.post("/ensure", json={"model": NAME}, headers=AUTH_HEADER),
+            client.post("/ensure", json={"model": NAME}, headers=AUTH_HEADER),
+        )
+
+    assert attempts == 2
+    for response in responses:
+        assert response.status_code == 409, response.text
+        body = response.json()
+        assert body["error"] == REFUSAL_CODE
+        assert body["engine"] == "strata"
+        assert body["ownership"] == "foreign"
+    assert events.count("strata_stop") == 1
+    assert _llama_actions(events) == []
+    assert engine.up is True, "the foreign engine still serves, untouched"
+    assert mgr.current_model is None
