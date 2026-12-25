@@ -40,10 +40,14 @@ any real I/O).
 from __future__ import annotations
 
 import asyncio
+import contextlib
+from collections import deque
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
+from caretaker import basalt as basalt_mod
 from caretaker import strata
 from caretaker.manager_llamacpp import Caretaker
 from caretaker.server import app, init
@@ -70,6 +74,11 @@ STRATA_MODEL = "qwen4-35b-a3b"
 #: the client contract, and the requirement is that it is NOT ``model_load_failed``.
 REFUSAL_CODE = "strata_engine_running"
 STOP_FAILED_CODE = "strata_engine_stop_failed"
+
+#: The Basalt lane pins (caretaker#97): the same contract, naming the other engine.
+BASALT_REFUSAL_CODE = "basalt_engine_running"
+BASALT_STOP_FAILED_CODE = "basalt_engine_stop_failed"
+BASALT_MODEL = "nemochonk-nano-95b-a7b-heretic"
 
 FLAT_LLAMA: dict[str, Any] = {"path": LLAMA_PATH, "context": 4096}
 FLAT_STRATA: dict[str, Any] = {
@@ -141,6 +150,44 @@ class _StrataManagerStub:
         self.unloads += 1
 
 
+class _FakeBasaltProcess:
+    """Minimal stand-in for the Basalt launcher handle ``_stop_tree`` reaps."""
+
+    def __init__(self, *, pid: int = 5151) -> None:
+        self.pid = pid
+        self.returncode: int | None = None
+
+    async def wait(self) -> int:
+        self.returncode = 0
+        return 0
+
+
+class _FakeBasaltEngine:
+    """The Basalt surface's state: is it up, and what does stopping do."""
+
+    def __init__(
+        self, events: list[str], *, up: bool, stop_works: bool, ready: bool
+    ) -> None:
+        self.events = events
+        self.up = up
+        self.stop_works = stop_works
+        self.ready = ready
+        self.signals: list[int] = []
+
+
+def _basalt_payload(*, ready: bool) -> dict:
+    return {
+        "object": "list",
+        "data": [
+            {
+                "id": BASALT_MODEL,
+                "object": "model",
+                "status": {"value": "ready" if ready else "loading"},
+            }
+        ],
+    }
+
+
 # ------------------------------------------------------------------- fixtures
 @pytest.fixture(autouse=True)
 def _isolated_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -209,6 +256,100 @@ def injection_reset(monkeypatch: pytest.MonkeyPatch) -> None:
     init(None)
 
 
+@pytest.fixture
+def basalt_engine(monkeypatch: pytest.MonkeyPatch):
+    """Install the Basalt engine with the module state its real surface reads.
+
+    Mirrors the doubles in ``test_basalt_lifecycle.py``: the readiness payload,
+    the process handle and the group probes are answered for the test, so the
+    real ``status_basalt()`` / ``admit_release()`` / ``_release_locked()`` path
+    runs without a process, a socket or a GPU. ``owned=True`` is a tree this
+    caretaker started, ``owned=False`` an external one; ``owned="probe-fails"``
+    makes the status probe raise, and ``owned="no-record"`` returns a snapshot
+    whose ownership record cannot be read.
+    """
+
+    def install(
+        events: list[str],
+        *,
+        up: bool = True,
+        owned: bool | str = True,
+        stop_works: bool = True,
+        ready: bool | None = None,
+    ) -> _FakeBasaltEngine:
+        engine = _FakeBasaltEngine(
+            events,
+            up=up,
+            stop_works=stop_works,
+            ready=up if ready is None else ready,
+        )
+        monkeypatch.setattr(basalt_mod, "_lock", asyncio.Lock())
+        monkeypatch.setattr(basalt_mod, "_process", None)
+        monkeypatch.setattr(basalt_mod, "_pgid", None)
+        monkeypatch.setattr(basalt_mod, "_anchor_seen", engine.ready)
+        monkeypatch.setattr(basalt_mod, "_owns_engine", False)
+        monkeypatch.setattr(basalt_mod, "_ready", False)
+        monkeypatch.setattr(basalt_mod, "_tail", deque())
+        monkeypatch.setattr(basalt_mod, "_last_use", None)
+        monkeypatch.setattr(basalt_mod, "_capture_task", None)
+        monkeypatch.setattr(basalt_mod, "_launch_version", None)
+        monkeypatch.setattr(basalt_mod, "_launch_version_known", False)
+        monkeypatch.setattr(basalt_mod, "stop_timeout", lambda: 0.05)
+        monkeypatch.setattr(basalt_mod, "kill_timeout", lambda: 0.05)
+        monkeypatch.setattr(basalt_mod, "base_url", lambda: "http://127.0.0.1:11470")
+
+        async def _models_payload():
+            if not engine.up:
+                return None
+            return _basalt_payload(ready=engine.ready)
+
+        async def _port_answers():
+            return engine.up
+
+        def _group_alive():
+            return engine.up
+
+        def _signal_group(sig):
+            engine.signals.append(sig)
+            if engine.stop_works and engine.up:
+                # A tree that stops normally is gone on the first SIGTERM.
+                engine.up = False
+                events.append("basalt_stop")
+
+        monkeypatch.setattr(basalt_mod, "_models_payload", _models_payload)
+        monkeypatch.setattr(basalt_mod, "_port_answers", _port_answers)
+        monkeypatch.setattr(basalt_mod, "_group_alive", _group_alive)
+        monkeypatch.setattr(basalt_mod, "_signal_group", _signal_group)
+
+        if owned is True:
+            proc = _FakeBasaltProcess()
+            monkeypatch.setattr(basalt_mod, "_process", proc)
+            monkeypatch.setattr(basalt_mod, "_pgid", proc.pid)
+            monkeypatch.setattr(basalt_mod, "_owns_engine", True)
+        elif owned == "probe-fails":
+
+            async def _raising_status():
+                raise RuntimeError("basalt status probe exploded")
+
+            monkeypatch.setattr(basalt_mod, "status_basalt", _raising_status)
+        elif owned == "no-record":
+
+            async def _missing_owned():
+                return {
+                    "up": engine.up,
+                    "ready": engine.ready,
+                    "owned": None,
+                    "model": BASALT_MODEL,
+                    "pid": None,
+                    "config_error": None,
+                }
+
+            monkeypatch.setattr(basalt_mod, "status_basalt", _missing_owned)
+        return engine
+
+    return install
+
+
 def _manager(
     tmp_path: Path,
     models: dict[str, Any],
@@ -240,6 +381,14 @@ def _post(path: str, model: str | None = None) -> Any:
     """
     body = {} if model is None else {"model": model}
     return TestClient(app).post(path, json=body, headers=AUTH_HEADER)
+
+
+@contextlib.asynccontextmanager
+async def _async_client():
+    """Call the real app in THIS event loop, so a held basalt lock is really held."""
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://caretaker") as client:
+        yield client
 
 
 # ------------------------------------------- owned engine: swap, then the load
@@ -649,3 +798,386 @@ def test_api_ensure_leaves_strata_alone_for_an_entry_it_cannot_launch(
     assert engine.stop_calls == 0, "a doomed request must not take the engine offline"
     assert engine.up is True
     assert _llama_actions(events) == []
+
+
+# ------------------------------------- caretaker#97: the Basalt direction
+# Measured 2026-12-25 14:38Z: caretaker's own basalt engine held 13,840 MiB on
+# the 5060 Ti while the llama surface had no probe for it, so the next llama
+# load died inside llama.cpp with ``cudaMalloc failed: out of memory`` (503),
+# and POST /basalt/release freed the GPU. The llama -> Basalt direction mirrors
+# the Strata lane above: an owned engine is swapped out, a foreign or
+# unreadable one is refused with a typed 409, and a busy admission takes
+# nothing down.
+def test_api_ensure_stops_an_owned_basalt_engine_before_loading_llama(
+    tmp_path: Path,
+    basalt_engine,
+    injection_reset: None,
+) -> None:
+    """RED before #97: llama-server started while the basalt engine held the GPU."""
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    engine = basalt_engine(events, owned=True)
+    up_at_llama_start: list[bool] = []
+    real_start = llama.start
+
+    async def _recording_start() -> None:
+        up_at_llama_start.append(engine.up)
+        await real_start()
+
+    llama.start = _recording_start  # type: ignore[method-assign]
+    init(mgr)
+
+    resp = _post("/ensure", NAME)
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["ok"] is True
+    assert resp.json()["fresh_load"] is True
+    # The swap happened, and it happened first.
+    assert "basalt_stop" in events
+    assert events.index("basalt_stop") < events.index("start")
+    # The engine was gone by the time llama-server started: no overlap.
+    assert up_at_llama_start == [False]
+    assert engine.signals, "the stop signalled the basalt tree"
+    assert mgr.current_model == NAME
+
+
+def test_owned_basalt_swap_is_logged(
+    tmp_path: Path,
+    basalt_engine,
+    injection_reset: None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The Basalt unload is reported, not silent: an operator must be able to read it."""
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    basalt_engine(events, owned=True)
+    init(mgr)
+
+    with caplog.at_level("INFO", logger="caretaker.manager"):
+        resp = _post("/ensure", NAME)
+
+    assert resp.status_code == 200, resp.text
+    assert any(
+        "basalt" in record.getMessage().lower()
+        and "llama" in record.getMessage().lower()
+        for record in caplog.records
+    ), [r.getMessage() for r in caplog.records]
+
+
+def test_api_ensure_releases_an_owned_basalt_engine_that_is_not_ready(
+    tmp_path: Path,
+    basalt_engine,
+    injection_reset: None,
+) -> None:
+    """Readiness is not a footprint witness: an owned tree holds VRAM while loading."""
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    engine = basalt_engine(events, owned=True, up=True, ready=False)
+    init(mgr)
+
+    resp = _post("/ensure", NAME)
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["fresh_load"] is True
+    assert "basalt_stop" in events
+    assert events.index("basalt_stop") < events.index("start")
+    assert engine.up is False
+    assert mgr.current_model == NAME
+
+
+def test_api_ensure_refuses_a_foreign_basalt_engine_with_a_typed_error(
+    tmp_path: Path,
+    basalt_engine,
+    injection_reset: None,
+) -> None:
+    """An externally started basalt engine is never killed, and no llama action runs."""
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    engine = basalt_engine(events, owned=False)
+    init(mgr)
+
+    resp = _post("/ensure", NAME)
+
+    assert resp.status_code == 409, resp.text
+    body = resp.json()
+    assert body["error"] == BASALT_REFUSAL_CODE
+    assert body["error"] != "model_load_failed"
+    assert body["engine"] == "basalt"
+    assert body["model"] == NAME
+    assert body["ownership"] == "foreign"
+    assert "basalt" in body["message"].lower()
+    assert body["action"]
+    # The foreign engine is untouched and still serving.
+    assert engine.signals == []
+    assert engine.up is True
+    # Nothing of the llama lifecycle ran: no stop, no args write, no start.
+    assert _llama_actions(events) == []
+    assert llama.stop_calls == 0
+    assert mgr.current_model is None
+
+
+@pytest.mark.parametrize(
+    "owned",
+    ["probe-fails", "no-record"],
+    ids=["status-probe-raises", "ownership-record-unreadable"],
+)
+def test_api_ensure_refuses_when_basalt_ownership_cannot_be_determined(
+    owned: str,
+    tmp_path: Path,
+    basalt_engine,
+    injection_reset: None,
+) -> None:
+    """Fail-safe: unreadable ownership never means "the GPU is free"."""
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    engine = basalt_engine(events, owned=owned)
+    init(mgr)
+
+    resp = _post("/ensure", NAME)
+
+    assert resp.status_code == 409, resp.text
+    body = resp.json()
+    assert body["error"] == BASALT_REFUSAL_CODE
+    assert body["engine"] == "basalt"
+    assert body["ownership"] == "unknown"
+    assert body["action"]
+    assert engine.signals == []
+    assert engine.up is True
+    assert _llama_actions(events) == []
+    assert mgr.current_model is None
+
+
+def test_api_ensure_refuses_when_the_owned_basalt_stop_fails(
+    tmp_path: Path,
+    basalt_engine,
+    injection_reset: None,
+) -> None:
+    """A stop that did not take must not be followed by a doomed llama load."""
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    engine = basalt_engine(events, owned=True, stop_works=False)
+    init(mgr)
+
+    resp = _post("/ensure", NAME)
+
+    assert resp.status_code == 409, resp.text
+    body = resp.json()
+    assert body["error"] == BASALT_STOP_FAILED_CODE
+    assert body["error"] != "model_load_failed"
+    assert body["engine"] == "basalt"
+    assert body["ownership"] == "owned"
+    assert body["action"]
+    assert engine.up is True
+    # The doomed load was refused before it touched the llama engine.
+    assert _llama_actions(events) == []
+    assert llama.stop_calls == 0
+    assert mgr.current_model is None
+
+
+def test_api_ensure_refuses_when_the_owned_basalt_release_leaves_the_engine_up(
+    tmp_path: Path,
+    basalt_engine,
+    monkeypatch: pytest.MonkeyPatch,
+    injection_reset: None,
+) -> None:
+    """A release callable that returns success over a serving engine is not enough."""
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    engine = basalt_engine(events, owned=True)
+
+    @contextlib.asynccontextmanager
+    async def _lying_release(wait_budget: float | None = None):
+        async def _release() -> dict:
+            # Returns "ok" without stopping anything: the engine keeps serving.
+            return {"ok": True, "up": False}
+
+        yield _release
+
+    monkeypatch.setattr(basalt_mod, "admit_release", _lying_release)
+    init(mgr)
+
+    resp = _post("/ensure", NAME)
+
+    assert resp.status_code == 409, resp.text
+    body = resp.json()
+    assert body["error"] == BASALT_STOP_FAILED_CODE
+    assert body["engine"] == "basalt"
+    assert body["ownership"] == "owned"
+    assert body["action"]
+    assert engine.up is True
+    assert _llama_actions(events) == []
+    assert mgr.current_model is None
+
+
+def test_api_ensure_loads_normally_when_basalt_is_not_configured(
+    tmp_path: Path,
+    injection_reset: None,
+) -> None:
+    """A host that never configured Basalt must still load llama normally."""
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    init(mgr)
+
+    resp = _post("/ensure", NAME)
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["ok"] is True
+    assert resp.json()["fresh_load"] is True
+    assert mgr.current_model == NAME
+    assert "start" in events
+
+
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda: basalt_mod.BasaltLifecycleError(
+            "basalt config is not readable", code=basalt_mod.CODE_NOT_CONFIGURED
+        ),
+        lambda: FileNotFoundError("no basalt installation"),
+    ],
+    ids=["not-configured", "missing-installation"],
+)
+def test_api_ensure_loads_normally_when_the_basalt_probe_reports_no_installation(
+    exc_factory,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    injection_reset: None,
+) -> None:
+    """Both not-configured shapes the probe can raise let the llama load proceed."""
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+
+    async def _unconfigured():
+        raise exc_factory()
+
+    monkeypatch.setattr(basalt_mod, "status_basalt", _unconfigured)
+    init(mgr)
+
+    resp = _post("/ensure", NAME)
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["fresh_load"] is True
+    assert mgr.current_model == NAME
+    assert "start" in events
+
+
+def test_api_ensure_loads_normally_when_basalt_is_absent(
+    tmp_path: Path,
+    basalt_engine,
+    injection_reset: None,
+) -> None:
+    """Configured but down: nothing on the device, so the normal load runs."""
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    engine = basalt_engine(events, owned=False, up=False)
+    init(mgr)
+
+    resp = _post("/ensure", NAME)
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["fresh_load"] is True
+    assert engine.signals == []
+    assert "start" in events
+    assert mgr.current_model == NAME
+
+
+async def test_api_ensure_refuses_a_busy_basalt_admission_without_touching_anything(
+    tmp_path: Path,
+    basalt_engine,
+    monkeypatch: pytest.MonkeyPatch,
+    injection_reset: None,
+) -> None:
+    """A busy basalt admission answers 409 lifecycle_busy before any destructive step.
+
+    The held lock is a real one in this event loop (ASGITransport), like the
+    2026-12-09 incident shape. Nothing may be taken down: the basalt engine is
+    untouched and no llama stop/start ran.
+    """
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    engine = basalt_engine(events, owned=True)
+    monkeypatch.setenv("CARETAKER_LIFECYCLE_WAIT_SECONDS", "0.05")
+    init(mgr)
+
+    async with basalt_mod._lock, _async_client() as client:
+        # Another basalt operation owns that surface while the request arrives.
+        resp = await client.post("/ensure", json={"model": NAME}, headers=AUTH_HEADER)
+
+    assert resp.status_code == 409, resp.text
+    body = resp.json()
+    assert body["error"] == "lifecycle_busy"
+    assert resp.headers.get("Retry-After")
+    assert engine.signals == [], "the refusal must not signal the basalt engine"
+    assert engine.up is True
+    assert _llama_actions(events) == []
+    assert llama.stop_calls == 0
+    assert mgr.current_model is None
+
+
+def test_api_ensure_refuses_an_owned_basalt_engine_that_appeared_after_the_swap(
+    tmp_path: Path,
+    basalt_engine,
+    monkeypatch: pytest.MonkeyPatch,
+    injection_reset: None,
+) -> None:
+    """The under-lock gate refuses, never stops (that would invert the lock order)."""
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    engine = basalt_engine(events, owned=True)
+
+    async def _skip_arbitration(
+        self: Caretaker, model_name: str, wait_budget: float | None = None
+    ) -> None:
+        """The pre-lock swap already ran and found nothing: simulate that window."""
+
+    monkeypatch.setattr(Caretaker, "_arbitrate_basalt_engine", _skip_arbitration)
+    init(mgr)
+
+    resp = _post("/ensure", NAME)
+
+    assert resp.status_code == 409, resp.text
+    body = resp.json()
+    assert body["error"] == BASALT_REFUSAL_CODE
+    assert body["engine"] == "basalt"
+    assert body["ownership"] == "owned"
+    assert "retry" in body["action"].lower()
+    assert engine.signals == [], "the locked gate must never stop the other engine"
+    assert engine.up is True
+    assert _llama_actions(events) == []
+    assert mgr.current_model is None
+
+
+async def test_watchdog_restart_defers_while_a_foreign_basalt_engine_holds_the_gpu(
+    tmp_path: Path,
+    basalt_engine,
+) -> None:
+    """A background recovery must not restart llama onto an occupied device."""
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    await mgr.switch_model(NAME)  # a healthy backend first: the crash comes later
+    assert mgr.current_model == NAME
+    engine = basalt_engine(events, owned=False)  # then an external engine takes the GPU
+    llama._health_ok = False  # the backend dies *after* the load
+    mgr._watchdog_backoff = 1.0
+    starts_before = events.count("start")
+
+    restarted = await mgr._watchdog_tick()
+
+    assert restarted is False, "no restart while the other engine holds the GPU"
+    assert events.count("start") == starts_before
+    assert engine.signals == [], "a foreign engine is never killed by the watchdog"
+    assert mgr._watchdog_backoff == 2.0, "the tick backs off like a failed load"
+    assert mgr._watchdog_retry_model == NAME, "the retry target survives for the next tick"
