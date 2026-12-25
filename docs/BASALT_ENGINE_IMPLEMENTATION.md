@@ -90,7 +90,7 @@ caretaker is now explicit:
 |---|---|
 | `POST /basalt/ensure` | unloads `llama-server` first; a warm Strata engine is refused with `basalt_start_conflict` (Strata needs both cards) |
 | `POST /strata/ensure` | unloads `llama-server` and evicts a warm Basalt engine first (caretaker#54, #75) |
-| `POST /ensure` (llama) | for an owned, launchable llama entry: stops an owned Strata engine and since caretaker#97 an owned **Basalt** engine before the load; refuses a foreign or unreadable engine |
+| `POST /ensure` (llama) | for an owned, launchable llama entry: decides both peer refusals read-only first, then stops an owned Strata engine and since caretaker#97 an owned **Basalt** engine before the load; refuses a foreign or unreadable engine without touching the other |
 
 The llama → Basalt lane (caretaker#97) mirrors the llama → Strata lane. Measured
 on this host on 2026-12-25 14:38Z: the owned Basalt engine held 13,840 MiB on the
@@ -110,8 +110,13 @@ on this host on 2026-12-25 14:38Z: the owned Basalt engine held 13,840 MiB on th
   `409 basalt_engine_running`, `ownership: "unknown"`;
 - an owned release that fails, or returns while the engine still answers, is
   `409 basalt_engine_stop_failed` (`ownership: "owned"`);
+- both peer decisions (Strata probe + Basalt probe/refusal) are read-only and
+  complete before any destructive step; only when no refusal stands does the
+  owned Strata engine stop and the owned Basalt engine release. A foreign or
+  unreadable Basalt refusal never costs the host its serving Strata engine;
 - a busy Basalt admission (another Basalt lifecycle operation past the wait
-  budget) answers `409 lifecycle_busy` with nothing taken down yet;
+  budget) answers `409 lifecycle_busy` with nothing taken down yet: the Basalt
+  admission is reserved before the owned Strata engine is stopped;
 - a Basalt engine that appears *after* the swap is refused under the llama
   lifecycle lock, never stopped there: Basalt holds its module lock while
   unloading llama-server, so taking that lock under the llama lock would invert
@@ -123,7 +128,10 @@ normally. That classification is evidence-based: when the status snapshot report
 the engine up or owned, that wins over an unreadable config — a serving foreign
 engine refuses as foreign, and an owned release that cannot resolve its config
 or binary fails as `basalt_engine_stop_failed` rather than letting llama load
-next to it (caretaker#97 review 5055670164).
+next to it (caretaker#97 review 5055670164). The same fail-safe covers a raising
+status probe: a raise while an ownership or process record exists is treated as
+`unknown` and refuses; only a raise with no such record (or a not-up snapshot)
+counts as absent (caretaker#97 review 5055705742).
 
 ## Configuration
 

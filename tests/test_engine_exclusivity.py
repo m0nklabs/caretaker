@@ -1154,10 +1154,8 @@ def test_api_ensure_refuses_an_owned_basalt_engine_that_appeared_after_the_swap(
     _share_events(llama, events)
     engine = basalt_engine(events, owned=True)
 
-    async def _skip_arbitration(
-        self: Caretaker, model_name: str, wait_budget: float | None = None
-    ) -> None:
-        """The pre-lock swap already ran and found nothing: simulate that window."""
+    async def _skip_arbitration(self: Caretaker, model_name: str) -> None:
+        """The pre-lock decision already ran and found nothing: simulate that window."""
 
     monkeypatch.setattr(Caretaker, "_arbitrate_basalt_engine", _skip_arbitration)
     init(mgr)
@@ -1393,3 +1391,223 @@ def test_api_ensure_loads_normally_for_a_not_up_basalt_snapshot_with_a_config_er
     assert resp.json()["fresh_load"] is True
     assert mgr.current_model == NAME
     assert "start" in events
+
+
+# --------------------------- review 5055705742: a raising probe with a live tree
+# `status_basalt()` catches its config/version failures today (so neither raise
+# escapes with live state), but the probe's absent/unknown split must not depend
+# on that: a status raise while `_owns_engine`/`_process` still exists is
+# `unknown` and refuses, never the not-configured `absent`.
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda: basalt_mod.BasaltLifecycleError(
+            "basalt config vanished", code=basalt_mod.CODE_NOT_CONFIGURED
+        ),
+        lambda: FileNotFoundError("basalt installation vanished"),
+    ],
+    ids=["not-configured", "missing-file"],
+)
+def test_api_ensure_refuses_when_the_basalt_probe_raises_with_a_live_owned_tree(
+    exc_factory,
+    tmp_path: Path,
+    basalt_engine,
+    monkeypatch: pytest.MonkeyPatch,
+    injection_reset: None,
+) -> None:
+    """Live ownership/process state turns a raising status probe into unknown."""
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    engine = basalt_engine(events, owned=True, up=True)
+
+    async def _raising():
+        raise exc_factory()
+
+    monkeypatch.setattr(basalt_mod, "status_basalt", _raising)
+    init(mgr)
+
+    resp = _post("/ensure", NAME)
+
+    assert resp.status_code == 409, resp.text
+    body = resp.json()
+    assert body["error"] == BASALT_REFUSAL_CODE
+    assert body["engine"] == "basalt"
+    assert body["ownership"] == "unknown"
+    assert body["action"]
+    assert engine.signals == []
+    assert engine.up is True
+    assert _llama_actions(events) == []
+    assert mgr.current_model is None
+
+
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda: basalt_mod.BasaltLifecycleError(
+            "basalt config vanished", code=basalt_mod.CODE_NOT_CONFIGURED
+        ),
+        lambda: FileNotFoundError("basalt installation vanished"),
+    ],
+    ids=["not-configured", "missing-file"],
+)
+def test_api_ensure_loads_normally_when_a_status_raise_has_no_ownership_state(
+    exc_factory,
+    tmp_path: Path,
+    basalt_engine,
+    monkeypatch: pytest.MonkeyPatch,
+    injection_reset: None,
+) -> None:
+    """The same raise without an ownership/process record is still absent."""
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    engine = basalt_engine(events, owned=False, up=False)
+
+    async def _raising():
+        raise exc_factory()
+
+    monkeypatch.setattr(basalt_mod, "status_basalt", _raising)
+    init(mgr)
+
+    resp = _post("/ensure", NAME)
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["fresh_load"] is True
+    assert engine.signals == []
+    assert "start" in events
+    assert mgr.current_model == NAME
+
+
+# ------------------------ review 5055705745: decisions before destructive stops
+# Both peer probes/refusals are read-only and complete before either owned
+# engine is stopped, so a foreign/unreadable Basalt refusal can no longer cost
+# the host its Strata engine.
+def test_api_ensure_refuses_a_foreign_basalt_without_stopping_owned_strata(
+    tmp_path: Path,
+    strata_engine,
+    basalt_engine,
+    injection_reset: None,
+) -> None:
+    """Owned strata + foreign basalt: 409 basalt_engine_running, strata untouched."""
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    strata_fake = strata_engine(events, owned=True)
+    basalt_fake = basalt_engine(events, owned=False, up=True)
+    init(mgr)
+
+    resp = _post("/ensure", NAME)
+
+    assert resp.status_code == 409, resp.text
+    body = resp.json()
+    assert body["error"] == BASALT_REFUSAL_CODE
+    assert body["engine"] == "basalt"
+    assert body["ownership"] == "foreign"
+    assert body["action"]
+    # The refusal was decided before any destructive step: strata still serves.
+    assert "strata_stop" not in events
+    assert strata_fake.stop_calls == 0
+    assert strata_fake.up is True
+    assert basalt_fake.signals == []
+    assert basalt_fake.up is True
+    assert _llama_actions(events) == []
+    assert mgr.current_model is None
+
+
+def test_api_ensure_refuses_unknown_basalt_without_stopping_owned_strata(
+    tmp_path: Path,
+    strata_engine,
+    basalt_engine,
+    monkeypatch: pytest.MonkeyPatch,
+    injection_reset: None,
+) -> None:
+    """Owned strata + unreadable basalt ownership: 409 unknown, strata untouched."""
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    strata_fake = strata_engine(events, owned=True)
+    basalt_engine(events, owned=True, up=True)
+
+    async def _raising():
+        raise RuntimeError("basalt status probe exploded")
+
+    monkeypatch.setattr(basalt_mod, "status_basalt", _raising)
+    init(mgr)
+
+    resp = _post("/ensure", NAME)
+
+    assert resp.status_code == 409, resp.text
+    body = resp.json()
+    assert body["error"] == BASALT_REFUSAL_CODE
+    assert body["engine"] == "basalt"
+    assert body["ownership"] == "unknown"
+    assert body["action"]
+    assert "strata_stop" not in events
+    assert strata_fake.stop_calls == 0
+    assert strata_fake.up is True
+    assert _llama_actions(events) == []
+    assert mgr.current_model is None
+
+
+def test_api_ensure_stops_both_owned_peer_engines_before_loading_llama(
+    tmp_path: Path,
+    strata_engine,
+    basalt_engine,
+    injection_reset: None,
+) -> None:
+    """No refusal stands: both owned engines are stopped before the llama start."""
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    strata_fake = strata_engine(events, owned=True)
+    basalt_fake = basalt_engine(events, owned=True, up=True)
+    init(mgr)
+
+    resp = _post("/ensure", NAME)
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["fresh_load"] is True
+    assert "strata_stop" in events
+    assert "basalt_stop" in events
+    assert events.index("strata_stop") < events.index("start")
+    assert events.index("basalt_stop") < events.index("start")
+    assert strata_fake.up is False
+    assert basalt_fake.up is False
+    assert mgr.current_model == NAME
+
+
+async def test_api_ensure_busy_basalt_admission_keeps_owned_strata_serving(
+    tmp_path: Path,
+    strata_engine,
+    basalt_engine,
+    monkeypatch: pytest.MonkeyPatch,
+    injection_reset: None,
+) -> None:
+    """The Basalt admission is reserved before the owned Strata stop.
+
+    A busy Basalt lock must answer 409 lifecycle_busy with the serving Strata
+    engine untouched — the reservation before the destructive step.
+    """
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    strata_fake = strata_engine(events, owned=True)
+    basalt_fake = basalt_engine(events, owned=True, up=True)
+    monkeypatch.setenv("CARETAKER_LIFECYCLE_WAIT_SECONDS", "0.05")
+    init(mgr)
+
+    async with basalt_mod._lock, _async_client() as client:
+        resp = await client.post("/ensure", json={"model": NAME}, headers=AUTH_HEADER)
+
+    assert resp.status_code == 409, resp.text
+    body = resp.json()
+    assert body["error"] == "lifecycle_busy"
+    assert resp.headers.get("Retry-After")
+    assert "strata_stop" not in events
+    assert strata_fake.stop_calls == 0
+    assert strata_fake.up is True
+    assert basalt_fake.signals == []
+    assert basalt_fake.up is True
+    assert _llama_actions(events) == []
+    assert mgr.current_model is None
