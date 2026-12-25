@@ -81,6 +81,83 @@ dying tree.
 | `lifecycle_busy` | another lifecycle operation currently holds a lock this request needs — basalt's module lock, the Strata lock during the eviction, or the llama lifecycle lock (409 with `Retry-After`) | retry after the in-flight operation; it was not cancelled, and its wait was bounded by `CARETAKER_LIFECYCLE_WAIT_SECONDS` (caretaker#65) |
 | `basalt_stop_failed` | the group survived `SIGKILL`, or llama did not unload, or the port still answers after the stop | the memory is still held; do not start another engine |
 
+## Cross-engine exclusivity
+
+Only one engine holds the GPU at a time. Every direction that can be driven from
+caretaker is now explicit:
+
+| request | what happens to the other engine |
+|---|---|
+| `POST /basalt/ensure` | unloads `llama-server` first; a warm Strata engine is refused with `basalt_start_conflict` (Strata needs both cards) |
+| `POST /strata/ensure` | unloads `llama-server` and evicts a warm Basalt engine first (caretaker#54, #75) |
+| `POST /ensure` (llama) | for an owned, launchable llama entry: decides both peer refusals read-only first, then stops an owned Strata engine and since caretaker#97 an owned **Basalt** engine before the load; refuses a foreign or unreadable engine without touching the other |
+
+The llama → Basalt lane (caretaker#97) mirrors the llama → Strata lane. Measured
+on this host on 2026-12-25 14:38Z: the owned Basalt engine held 13,840 MiB on the
+5060 Ti while the llama surface had no probe for it, so the next llama load
+(`muse-glimmer-1.5-30b-uncensored`) died inside `llama-server` with
+`cudaMalloc failed: out of memory` and `/ensure` answered 503; `POST
+/basalt/release` freed the GPU. Now:
+
+- an **owned** Basalt engine (whether serving or merely holding its memory
+  while loading) is released through `admit_release(wait_budget)` before the
+  llama load, and the swap is logged at INFO ("Basalt engine released to free
+  the GPU for llama model …");
+- a **foreign** engine (serving, not started by this caretaker) is never touched
+  and answers `409 basalt_engine_running` with `engine: "basalt"`,
+  `ownership: "foreign"` and an `action` naming where to stop it;
+- unreadable ownership or a failing status probe is the fail-safe direction:
+  `409 basalt_engine_running`, `ownership: "unknown"`;
+- an owned release that fails, or returns while the engine still answers, is
+  `409 basalt_engine_stop_failed` (`ownership: "owned"`);
+- both peer decisions (Strata probe + Basalt probe/refusal) are read-only and
+  complete before any destructive step; only when no refusal stands does the
+  owned Strata engine stop and the owned Basalt engine release. A foreign or
+  unreadable Basalt refusal never costs the host its serving Strata engine;
+- both admissions are reserved in the shared lock order — Strata's lifecycle
+  lock first, then Basalt's module lock (the order `POST /strata/ensure`
+  already takes them) — before either owned engine is stopped; a busy admission
+  on either answers `409 lifecycle_busy` with both engines still serving, and
+  the reserved release callables run under those held admissions (nothing
+  re-acquires a non-reentrant lock); a release failure (for example the Strata
+  release raising while the Basalt admission is reserved) still unwinds the
+  other admission through the exit stack, so the untouched peer stays serving
+  and its lock is free again (caretaker#97 review 5055766397, 5055866541);
+- the pre-lock decision can be stale by the time the admission is granted (a
+  concurrent `/ensure` may have stopped the engine), so each reserved release
+  re-probes its own surface under the held admission first: an engine that is
+  already gone/absent is skipped and the llama load proceeds; a foreign or
+  unreadable state still refuses with the typed conflict; only a still-owned
+  engine is released (caretaker#97 review 5055811959);
+- one wall-clock deadline computed in `switch_model` **after** the read-only
+  peer probes is shared by the Strata admission, the Basalt admission (remaining
+  time re-read between them) and the llama lifecycle-lock wait, so a slow/busy
+  peer path cannot spend the wait budget three times; probe time is not charged
+  to the admission budget (the probe carries its own HTTP timeout), and a
+  request with no peer engine keeps the full budget for the lifecycle lock.
+  Stop time itself can consume the budget; an expired budget still takes a
+  genuinely free, unwaited lock (only a held or queued lock refuses with
+  `lifecycle_busy`), so a slow peer stop cannot turn a free lifecycle lock into
+  a spurious 409 (caretaker#97 review 5055811969, 5055932141, 5056465503);
+- a Basalt engine that appears *after* the swap is refused under the llama
+  lifecycle lock, never stopped there: Basalt holds its module lock while
+  unloading llama-server, so taking that lock under the llama lock would invert
+  the order and deadlock.
+
+A host with no Basalt configuration (no `basalt_config.json`, an unreadable
+config, or a missing installation) is treated as absent: the llama load proceeds
+normally. That classification is evidence-based: when the status snapshot reports
+the engine up or owned, that wins over an unreadable config — a serving foreign
+engine refuses as foreign, and an owned release that cannot resolve its config
+or binary fails as `basalt_engine_stop_failed` rather than letting llama load
+next to it (caretaker#97 review 5055670164). The same fail-safe covers a raising
+status probe: `CODE_NOT_CONFIGURED` or `FileNotFoundError` from
+`status_basalt()` counts as absent only when the surface carries no ownership or
+process record (`_owns_engine` is not true and `_process` is `None`); either of
+those with a live record is `unknown`, and any other exception from
+`status_basalt()` is `unknown` and refuses regardless of ownership
+(caretaker#97 review 5055705742, 5055766403). A not-up snapshot stays absent.
+
 ## Configuration
 
 Every value is environment-driven with a documented default; the port is read from the

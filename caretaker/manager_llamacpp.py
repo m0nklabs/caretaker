@@ -32,7 +32,7 @@ import time
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -308,6 +308,35 @@ class _StrataProbe:
 CODE_STRATA_ENGINE_RUNNING = "strata_engine_running"
 CODE_STRATA_ENGINE_STOP_FAILED = "strata_engine_stop_failed"
 
+#: Basalt's half of the same rule (caretaker#97): a warm Basalt engine holds its
+#: VRAM too (measured 2026-12-25: 13,840 MiB on the 5060 Ti while the llama
+#: surface had no probe for it), so a llama load died inside llama.cpp with
+#: ``cudaMalloc failed: out of memory``. The verdicts mirror the ``STRATA_*``
+#: values; the codes are that engine's own.
+BASALT_ABSENT = "absent"
+BASALT_OWNED = "owned"
+BASALT_FOREIGN = "foreign"
+BASALT_UNKNOWN = "unknown"
+
+CODE_BASALT_ENGINE_RUNNING = "basalt_engine_running"
+CODE_BASALT_ENGINE_STOP_FAILED = "basalt_engine_stop_failed"
+
+
+@dataclass(frozen=True)
+class _BasaltProbe:
+    """What the Basalt exclusivity probe found, and the evidence behind it.
+
+    ``verdict`` is one of the ``BASALT_*`` values; ``serving`` is the readiness
+    witness (``None`` when it could not be read) and ``model``/``pid`` are the
+    engine's own report, carried only so the release log can name what was
+    swapped out.
+    """
+
+    verdict: str
+    serving: bool | None = None
+    model: str | None = None
+    pid: int | None = None
+
 
 class StrataEngineConflictError(ValueError):
     """A llama load cannot proceed while the other engine holds the GPU.
@@ -317,13 +346,14 @@ class StrataEngineConflictError(ValueError):
     :class:`ModelLoadError`, whose ``model_load_failed`` code would blame the
     model for a host that is busy.
 
-    ``code`` is the machine-readable reason, ``engine`` the engine in the way,
-    and ``ownership`` the evidence behind the refusal: ``"foreign"`` (provably
-    not this process's child), ``"unknown"`` (no readable ownership record — the
-    fail-safe direction refuses rather than guess) or ``"owned"`` (ours, but the
-    request arrived after the swap window closed). ``action`` is what the caller
-    must do; it is part of the body because a refusal that does not say how to
-    unblock is only half an answer.
+    ``code`` is the machine-readable reason, ``engine`` the engine in the way
+    (``"strata"`` or ``"basalt"``, caretaker#97), and ``ownership`` the evidence
+    behind the refusal: ``"foreign"`` (provably not this process's child),
+    ``"unknown"`` (no readable ownership record — the fail-safe direction refuses
+    rather than guess) or ``"owned"`` (ours, but the request arrived after the
+    swap window closed). ``action`` is what the caller must do; it is part of the
+    body because a refusal that does not say how to unblock is only half an
+    answer.
     """
 
     def __init__(
@@ -331,13 +361,14 @@ class StrataEngineConflictError(ValueError):
         message: str,
         *,
         model: str | None = None,
+        engine: str = "strata",
         code: str = CODE_STRATA_ENGINE_RUNNING,
         ownership: str = STRATA_FOREIGN,
         action: str,
     ) -> None:
         super().__init__(message)
         self.model = model
-        self.engine = "strata"
+        self.engine = engine
         self.code = code
         self.ownership = ownership
         self.action = action
@@ -668,6 +699,227 @@ def _strata_stop_refusal(model_name: str, detail: str) -> StrataEngineConflictEr
         code=CODE_STRATA_ENGINE_STOP_FAILED,
         ownership=STRATA_OWNED,
         action="release the engine (POST /strata/release, or GET /strata/status first) and retry",
+    )
+
+
+def _basalt_surface():
+    """Return the Basalt lifecycle surface, imported on use.
+
+    ``caretaker.basalt`` imports :class:`AdmissionBudget`, the busy error and
+    :func:`parse_model_id` from this module, so a module-level import here would
+    be circular. Resolving it at call time keeps the dependency one-directional:
+    the llama engine asks the Basalt surface a question, never the other way
+    round.
+    """
+    from . import basalt
+
+    return basalt
+
+
+def _remaining_budget(deadline: float | None) -> float | None:
+    """Seconds left until ``deadline``, or ``None`` when the wait is unbounded.
+
+    One request's admission budget is a wall-clock deadline shared by every
+    lock it has to take (caretaker#65, and the shared peer/lifecycle budget in
+    :meth:`Caretaker.switch_model`, review 5055811969): a stage that spent the
+    allowance must not hand the next stage a fresh one.
+    """
+    if deadline is None:
+        return None
+    return max(0.0, deadline - time.monotonic())
+
+
+def _basalt_ownership_state(surface) -> bool:
+    """Whether the Basalt surface still carries an ownership/process record.
+
+    The witness consulted when ``status_basalt()`` itself raises. In current
+    ``basalt.py`` neither ``CODE_NOT_CONFIGURED`` nor ``FileNotFoundError``
+    escapes that call (``_models_payload``/``_health_payload`` catch every
+    exception from ``base_url()``, ``_snapshot`` catches ``BasaltLifecycleError``
+    and ``_reported_version`` catches everything from the version probe), so a
+    raise with a live tree is hypothetical today. If it ever happens, a raise
+    while this process may still hold a tree on the GPU is ``unknown`` (refuse),
+    never the not-configured ``absent`` (caretaker#97 review 5055705742).
+    ``_owns_engine`` and a non-``None`` ``_process`` are both checked, mirroring
+    ``basalt._release_locked``'s own ownership test.
+    """
+    return (
+        getattr(surface, "_owns_engine", None) is True
+        or getattr(surface, "_process", None) is not None
+    )
+
+
+async def _probe_basalt_engine(surface, model_name: str) -> _BasaltProbe:
+    """Read what the Basalt surface reports, fail-safe on anything unreadable.
+
+    ``status_basalt()`` is the surface's live, read-only status answer (``up``,
+    ``owned``, ``ready``, ``model``, ``pid``): it reconciles an exited tree and
+    probes the engine port, never starting or stopping anything. A host with no
+    Basalt configuration is reported *inside* that snapshot (``config_error``)
+    rather than raised, so that case is "absent" too — a llama load on a host
+    that never configured Basalt must proceed normally.
+
+    Ownership decides, readiness only corroborates, exactly like the Strata
+    probe: an owned tree that is not ready still holds its memory (mid-load or
+    wedged), so it is released either way; ownership that cannot be read while
+    something serves is ``unknown`` and refuses. Evidence on the device outranks
+    the configuration state: an owned or serving engine is never reclassified as
+    absent because its config became unreadable (caretaker#97 review 5055670164).
+    The same rule covers a raising probe: only ``CODE_NOT_CONFIGURED`` or
+    ``FileNotFoundError`` with no ownership/process record is ``absent``; either
+    of those while such a record exists, and any other exception, is ``unknown``
+    (reviews 5055705742, 5055766403).
+    """
+    try:
+        snapshot = await surface.status_basalt()
+    except surface.BasaltLifecycleError as exc:
+        if (
+            exc.code == surface.CODE_NOT_CONFIGURED
+            and not _basalt_ownership_state(surface)
+        ):
+            # Not configured with no tree this process could be holding: nothing
+            # to clear, so the llama load proceeds normally.
+            return _BasaltProbe(BASALT_ABSENT)
+        logger.warning(
+            "Engine exclusivity: the Basalt status probe failed (%s: %r)%s — "
+            "refusing to load llama model '%s' while a second engine cannot be "
+            "ruled out",
+            exc.code,
+            exc,
+            " while an ownership/process record exists"
+            if _basalt_ownership_state(surface)
+            else "",
+            model_name,
+        )
+        return _BasaltProbe(BASALT_UNKNOWN)
+    except FileNotFoundError:
+        if not _basalt_ownership_state(surface):
+            # The absent-configuration case reached through a path that resolves
+            # before it can report the typed error, with no tree of ours.
+            return _BasaltProbe(BASALT_ABSENT)
+        logger.warning(
+            "Engine exclusivity: the Basalt status probe raised FileNotFoundError "
+            "while an ownership/process record exists — refusing to load llama "
+            "model '%s' while a second engine cannot be ruled out",
+            model_name,
+        )
+        return _BasaltProbe(BASALT_UNKNOWN)
+    except Exception as exc:  # noqa: BLE001 — an unreadable probe refuses
+        logger.warning(
+            "Engine exclusivity: the Basalt status probe failed (%r) — refusing "
+            "to load llama model '%s' while a second engine cannot be ruled out",
+            exc,
+            model_name,
+        )
+        return _BasaltProbe(BASALT_UNKNOWN)
+    if not isinstance(snapshot, Mapping):
+        return _BasaltProbe(BASALT_UNKNOWN)
+    up = snapshot.get("up")
+    owned = snapshot.get("owned")
+    ready = snapshot.get("ready")
+    model = snapshot.get("model")
+    pid = snapshot.get("pid")
+    serving = ready if isinstance(ready, bool) else None
+    reported_model = model if isinstance(model, str) else None
+    reported_pid = pid if isinstance(pid, int) and not isinstance(pid, bool) else None
+    if owned is True:
+        # Positively ours: release it whether or not it reports ready. Readiness
+        # is not a footprint witness — a tree that is still loading or wedged
+        # holds its VRAM while answering "not ready" (caretaker#97's collision
+        # is an engine on the device, not one serving requests). Ownership is
+        # decided before the configuration state on purpose: a config that
+        # vanished or rotated while the tree runs must not hide it.
+        return _BasaltProbe(BASALT_OWNED, serving, reported_model, reported_pid)
+    if not isinstance(up, bool):
+        return _BasaltProbe(BASALT_UNKNOWN)
+    if up:
+        # Something answers on the engine port. That is never "absent", even
+        # when the config cannot be read (a config rotating away while a tree
+        # serves): a foreign engine is refused as foreign, and an unreadable
+        # ownership record with something serving is the fail-safe refusal.
+        return _BasaltProbe(
+            BASALT_FOREIGN if owned is False else BASALT_UNKNOWN,
+            serving,
+            reported_model,
+            reported_pid,
+        )
+    # Nothing is proven on the device. A host with no Basalt configuration lands
+    # here too (up False, owned False, config_error set), so "not configured" is
+    # absent without needing its own branch — and nothing to sign for is not a
+    # conflict.
+    return _BasaltProbe(
+        BASALT_ABSENT,
+        serving,
+        reported_model,
+        reported_pid,
+    )
+
+
+def _basalt_engine_refusal(
+    model_name: str, verdict: str
+) -> StrataEngineConflictError:
+    """Build the typed refusal for a Basalt engine this load may not clear.
+
+    ``verdict`` decides both ownership and what the caller can do about it: a
+    foreign or unreadable engine needs a human (this process will not kill what
+    it cannot sign for), while an engine that reappeared inside the swap window
+    only needs a retry.
+    """
+    if verdict == BASALT_OWNED:
+        return StrataEngineConflictError(
+            f"model {model_name!r} was not loaded: the Basalt engine this caretaker "
+            "started began serving between the engine swap and this load, so the GPU "
+            "is not free — refusing rather than putting two engines on it",
+            model=model_name,
+            engine="basalt",
+            code=CODE_BASALT_ENGINE_RUNNING,
+            ownership=BASALT_OWNED,
+            action=(
+                "retry the request: the next call stops that engine before it loads, "
+                "because this caretaker owns it"
+            ),
+        )
+    if verdict == BASALT_FOREIGN:
+        return StrataEngineConflictError(
+            f"model {model_name!r} was not loaded: a Basalt engine is serving and this "
+            "caretaker did not start it, so it will not stop it — an engine whose child "
+            "handle this process cannot sign for is never killed",
+            model=model_name,
+            engine="basalt",
+            code=CODE_BASALT_ENGINE_RUNNING,
+            ownership=BASALT_FOREIGN,
+            action=(
+                "stop the externally started Basalt engine where it was launched, then "
+                "retry; caretaker only takes ownership of engines it starts itself "
+                "(POST /basalt/release frees a Basalt engine this caretaker started)"
+            ),
+        )
+    return StrataEngineConflictError(
+        f"model {model_name!r} was not loaded: whether a Basalt engine is serving could "
+        "not be established (an unreadable readiness probe, or an ownership record this "
+        "process cannot read), so the GPU cannot be proven free and an engine that may "
+        "not be ours is never stopped",
+        model=model_name,
+        engine="basalt",
+        code=CODE_BASALT_ENGINE_RUNNING,
+        ownership=BASALT_UNKNOWN,
+        action=(
+            "check GET /basalt/status, stop any Basalt engine where it was launched, "
+            "then retry"
+        ),
+    )
+
+
+def _basalt_stop_refusal(model_name: str, detail: str) -> StrataEngineConflictError:
+    """Build the refusal for an owned Basalt engine that did not actually go away."""
+    return StrataEngineConflictError(
+        f"model {model_name!r} was not loaded: the Basalt engine this caretaker started "
+        f"did not stop ({detail}), so the GPU is still held and two engines cannot share it",
+        model=model_name,
+        engine="basalt",
+        code=CODE_BASALT_ENGINE_STOP_FAILED,
+        ownership=BASALT_OWNED,
+        action="release the engine (POST /basalt/release, or GET /basalt/status first) and retry",
     )
 
 
@@ -2553,7 +2805,7 @@ class Caretaker:
         Read-only by construction: it never stops, starts or signals anything,
         and it takes no Strata lifecycle lock — which is exactly why it is safe
         to call from inside the llama lifecycle lock (see
-        :meth:`_arbitrate_strata_engine` for where stopping is allowed).
+        :meth:`_swap_out_peer_engines` for where stopping is allowed).
         """
         surface = _strata_surface()
         try:
@@ -2585,14 +2837,17 @@ class Caretaker:
         # an unreadable record is the fail-safe case and refuses.
         return _StrataProbe(STRATA_UNKNOWN if up else STRATA_ABSENT, up)
 
-    async def _arbitrate_strata_engine(self, model_name: str) -> None:
-        """Clear the GPU for a llama load, or refuse — never silently overlap.
+    async def _arbitrate_strata_engine(self, model_name: str) -> _StrataProbe | None:
+        """Decide whether a Strata engine blocks this llama load — read-only.
 
         The mirror of the Strata surface's ``STOP_LLAMA``: for an engine *this
-        process started* the swap is caretaker's job, so it is stopped (and the
-        unload logged) before the llama load runs. For an engine it did not
-        start — or cannot prove it started — nothing is touched and the request
-        is refused with :class:`StrataEngineConflictError`.
+        process started* the swap is caretaker's job, but stopping it is
+        :meth:`_swap_out_peer_engines`' step; this decision only reads the
+        surface and refuses a foreign or unreadable engine with
+        :class:`StrataEngineConflictError` before anything is touched
+        (caretaker#97 review 5055705745). It returns the probe (``owned`` or
+        ``absent``) for that swap step, or ``None`` when the entry is not this
+        surface's business.
 
         Runs before the lifecycle lock, which is the only place the Strata
         lifecycle lock may be taken from here: ``ensure_strata`` holds its
@@ -2616,12 +2871,12 @@ class Caretaker:
         try:
             name, engine = self.resolve_model_target(model_name)
         except Exception:  # noqa: BLE001 — see above: the locked path owns the error
-            return
+            return None
         if name not in self.models or engine != DEFAULT_MODEL_ENGINE:
             # Unknown model (the locked path answers 404) or another engine's
             # entry (it refuses with the surface that serves it): neither is a
             # device conflict, and neither may cost the host its engine.
-            return
+            return None
         if self._launch_refusal(name) is not None:
             # An entry this engine cannot launch as configured (e.g. no GGUF
             # path) is refused by the locked path. Validating it here is what
@@ -2629,30 +2884,47 @@ class Caretaker:
             # the same order the Strata surface keeps for its own launch spec
             # (``_preflight_launch`` before ``_unload_llama``), and it keeps a
             # foreign engine from masking a configuration error as a conflict.
-            return
+            return None
 
         probe = await self._probe_strata_engine(model_name)
-        if probe.verdict == STRATA_ABSENT:
-            return
-        if probe.verdict == STRATA_OWNED:
-            await self._stop_owned_strata_engine(model_name, serving=probe.serving)
-            return
+        if probe.verdict in (STRATA_ABSENT, STRATA_OWNED):
+            return probe
         raise _strata_engine_refusal(model_name, probe.verdict)
 
-    async def _stop_owned_strata_engine(
-        self, model_name: str, *, serving: bool | None = None
+    async def _release_owned_strata_engine(
+        self,
+        model_name: str,
+        *,
+        release,
     ) -> None:
-        """Stop the Strata engine this caretaker started, and log the unload.
+        """Run an already-reserved Strata release and log the unload.
 
-        Total by design: either the engine is gone when this returns, or the
-        caller gets a typed refusal. A release that fails — including the
-        surface's own "still serving after the stop" verdict for a handle it
-        cannot sign for — leaves the GPU occupied, and loading next to it is the
-        exact failure this issue is about.
+        The admission (the strata lifecycle lock) is held by the caller, so the
+        reserved callable is awaited instead of ``release_strata()`` — which
+        would try to re-acquire the non-reentrant lock (caretaker#97 review
+        5055766397).
+
+        The probe from the pre-lock decision is stale by now: a concurrent
+        ``/ensure`` can have stopped the engine before this admission was
+        granted (review 5055811959). The surface is re-probed under the held
+        admission first — absent means nothing is left to stop, and the llama
+        load proceeds; a foreign/unreadable state still refuses with the typed
+        conflict rather than stopping something this process cannot sign for.
+        Only a still-owned engine is released. Total by design: either the
+        engine is gone when this returns, or the caller gets a typed refusal. A
+        release that fails — including the surface's own "still serving after
+        the stop" verdict for a handle it cannot sign for — leaves the GPU
+        occupied, and loading next to it is the exact failure this issue is
+        about.
         """
         surface = _strata_surface()
+        current = await self._probe_strata_engine(model_name)
+        if current.verdict == STRATA_ABSENT:
+            return
+        if current.verdict != STRATA_OWNED:
+            raise _strata_engine_refusal(model_name, current.verdict)
         try:
-            released = await surface.release_strata()
+            released = await release()
         except surface.StrataLifecycleError as exc:
             raise _strata_stop_refusal(model_name, f"{exc.code}: {exc}") from exc
         except Exception as exc:
@@ -2665,7 +2937,7 @@ class Caretaker:
             "(serving=%s engine model=%s profile=%s pid=%s) — the engines are peers, "
             "the device is not shared",
             model_name,
-            serving,
+            current.serving,
             report.get("model"),
             report.get("profile"),
             report.get("pid"),
@@ -2690,6 +2962,232 @@ class Caretaker:
         if probe.verdict == STRATA_ABSENT:
             return
         raise _strata_engine_refusal(model_name, probe.verdict)
+
+    async def _arbitrate_basalt_engine(
+        self, model_name: str
+    ) -> _BasaltProbe | None:
+        """Decide whether a Basalt engine blocks this llama load — read-only.
+
+        The Basalt mirror of :meth:`_arbitrate_strata_engine`. Measured on this
+        host (2026-12-25): the Basalt engine held 13,840 MiB on the 5060 Ti and
+        the next llama load died inside llama.cpp with ``cudaMalloc failed: out
+        of memory``. Basalt's ensure already unloads llama-server and Strata's
+        ensure already evicts a warm Basalt; this closes the missing direction.
+
+        Returns the probe for an owned or absent engine so
+        :meth:`_swap_out_peer_engines` can release it once every engine's
+        refusal has been ruled out; an engine this process did not start — or
+        cannot prove it started — is never touched and raises
+        :class:`StrataEngineConflictError` here (caretaker#97 review
+        5055705745). ``None`` means the entry is not this surface's business.
+
+        Runs before the llama lifecycle lock, like the Strata arbitration:
+        Basalt's own ensure holds its module lock while unloading llama-server,
+        so stopping Basalt while holding the llama lifecycle lock would close
+        that cycle into a deadlock. A model this surface does not drive, or
+        cannot launch as configured, returns untouched for the reasons the
+        Strata lane documents.
+        """
+        # Resolve against the freshest catalog, exactly like the locked path
+        # does: an unknown model (404) or another engine's entry (refused with
+        # its surface) is not a device conflict and must not cost the host its
+        # engine.
+        self._maybe_reload_config()
+        try:
+            name, engine = self.resolve_model_target(model_name)
+        except Exception:  # noqa: BLE001 — the locked path owns the error
+            return None
+        if name not in self.models or engine != DEFAULT_MODEL_ENGINE:
+            return None
+        if self._launch_refusal(name) is not None:
+            # An entry this engine cannot launch is refused by the locked path;
+            # validating it here keeps that refusal from first taking the
+            # serving engine offline or masking a configuration error behind a
+            # device conflict.
+            return None
+
+        surface = _basalt_surface()
+        probe = await _probe_basalt_engine(surface, model_name)
+        if probe.verdict in (BASALT_ABSENT, BASALT_OWNED):
+            return probe
+        raise _basalt_engine_refusal(model_name, probe.verdict)
+
+    async def _swap_out_peer_engines(
+        self,
+        model_name: str,
+        *,
+        strata_probe: _StrataProbe | None,
+        basalt_probe: _BasaltProbe | None,
+        deadline: float | None = None,
+    ) -> bool:
+        """Stop the owned peer engines this llama load may clear, and log it.
+
+        Runs only after both :meth:`_arbitrate_strata_engine` and
+        :meth:`_arbitrate_basalt_engine` returned without a refusal
+        (caretaker#97 review 5055705745): a foreign or unreadable Basalt engine
+        can no longer cost the host its owned Strata engine before the 409.
+
+        Both admissions are reserved **before** either engine is stopped, in the
+        one order both surfaces already agree on: strata's lifecycle lock first,
+        then basalt's module lock — exactly the order ``strata.ensure_strata``
+        takes them through ``_admit_basalt_eviction`` (caretaker#97 review
+        5055766397). Taking basalt's lock and then calling ``release_strata()``
+        (which wants strata's lock) would close that cycle into a deadlock with
+        a concurrent llama ensure + strata ensure. A busy admission past the wait
+        budget answers ``lifecycle_busy`` while both engines are still serving,
+        and ``lifecycle_busy`` passes through untouched.
+
+        The reserved releases run under the held admissions (release callables,
+        never ``release_strata()``/``release_basalt()``, which would re-acquire
+        their own non-reentrant locks): the owned Strata engine first, then the
+        owned Basalt engine; either failure is the typed refusal the
+        corresponding lane defines.
+
+        ``deadline`` is the one wall-clock deadline ``switch_model`` computed for
+        this request; the remaining time is re-read before each admission so the
+        peer waits share the single budget the 409 contract advertises
+        (caretaker#97 review 5055811969). Returns ``True`` when a peer admission
+        was taken (the caller then hands the lifecycle lock only what is left) and
+        ``False`` when neither engine is owned (no peer wait was spent).
+        """
+        strata_owned = strata_probe is not None and strata_probe.verdict == STRATA_OWNED
+        basalt_owned = basalt_probe is not None and basalt_probe.verdict == BASALT_OWNED
+        if not strata_owned and not basalt_owned:
+            return False
+        strata_surface = _strata_surface() if strata_owned else None
+        basalt_surface = _basalt_surface() if basalt_owned else None
+
+        # AsyncExitStack unwinds in reverse order (basalt's lock, then strata's)
+        # and only tracks an admission that actually entered — a busy or broken
+        # admission leaves nothing half-held.
+        async with AsyncExitStack() as reservations:
+            strata_release = None
+            basalt_release = None
+            if strata_surface is not None:
+                try:
+                    strata_release = await reservations.enter_async_context(
+                        strata_surface.admit_release(_remaining_budget(deadline))
+                    )
+                except LifecycleBusyError:
+                    raise
+                except strata_surface.StrataLifecycleError as exc:
+                    raise _strata_stop_refusal(
+                        model_name, f"{exc.code}: {exc}"
+                    ) from exc
+                except Exception as exc:
+                    raise _strata_stop_refusal(model_name, repr(exc)) from exc
+            if basalt_surface is not None:
+                try:
+                    basalt_release = await reservations.enter_async_context(
+                        basalt_surface.admit_release(_remaining_budget(deadline))
+                    )
+                except LifecycleBusyError:
+                    raise
+                except basalt_surface.BasaltLifecycleError as exc:
+                    # An owned engine was on the device when the decision ran; a
+                    # release that cannot resolve its configuration is a failed
+                    # stop, never a no-op (caretaker#97 review 5055670164).
+                    raise _basalt_stop_refusal(
+                        model_name, f"{exc.code}: {exc}"
+                    ) from exc
+                except FileNotFoundError as exc:
+                    raise _basalt_stop_refusal(model_name, repr(exc)) from exc
+                except Exception as exc:
+                    raise _basalt_stop_refusal(model_name, repr(exc)) from exc
+            if strata_surface is not None:
+                await self._release_owned_strata_engine(
+                    model_name,
+                    release=strata_release,
+                )
+            if basalt_surface is not None:
+                await self._release_owned_basalt_engine(
+                    model_name, release=basalt_release
+                )
+        return True
+
+    async def _release_owned_basalt_engine(
+        self,
+        model_name: str,
+        *,
+        release,
+    ) -> None:
+        """Run an already-reserved Basalt release, verify it, and log the swap.
+
+        The probe from the pre-lock decision is stale by now: a concurrent
+        ``/ensure`` can have stopped the engine before this admission was
+        granted (review 5055811959), and ``_release_locked`` treats an empty
+        port as an idempotent success while a replacement on the port is a
+        conflict. The surface is therefore re-probed under the held admission
+        first — absent means nothing is left to stop and the llama load
+        proceeds; a foreign/unreadable state still refuses with the typed
+        conflict; only a still-owned engine is released. Total by design:
+        either the engine is gone when this returns, or the caller gets a typed
+        refusal. The admission is held by the caller, so anything answering the
+        post-release probe is an engine the release did not remove rather than a
+        concurrent ensure. ``lifecycle_busy`` is not possible here and passes
+        through if it ever surfaces.
+        """
+        surface = _basalt_surface()
+        current = await _probe_basalt_engine(surface, model_name)
+        if current.verdict == BASALT_ABSENT:
+            return
+        if current.verdict != BASALT_OWNED:
+            raise _basalt_engine_refusal(model_name, current.verdict)
+        try:
+            report = await release()
+            # The admission is still held here, so anything answering now
+            # is not a concurrent ensure: it is an engine this release did
+            # not remove. Verify instead of trusting the return value.
+            left = await _probe_basalt_engine(surface, model_name)
+        except LifecycleBusyError:
+            raise
+        except surface.BasaltLifecycleError as exc:
+            # This method is only entered once the probe said the engine is OURS
+            # and on the device (caretaker#97 review 5055670164). A release that
+            # cannot resolve its configuration or its binary is therefore a
+            # failed stop, never the probe's "not configured" no-op: returning
+            # would let llama load next to the still-running tree.
+            raise _basalt_stop_refusal(model_name, f"{exc.code}: {exc}") from exc
+        except FileNotFoundError as exc:
+            raise _basalt_stop_refusal(model_name, repr(exc)) from exc
+        except Exception as exc:
+            # Any other failure means the engine may still be holding the GPU:
+            # "we tried" is not "it is gone", so the load refuses.
+            raise _basalt_stop_refusal(model_name, repr(exc)) from exc
+        if left.verdict != BASALT_ABSENT:
+            raise _basalt_stop_refusal(
+                model_name,
+                "the engine still answers after the release"
+                if left.verdict in (BASALT_OWNED, BASALT_FOREIGN)
+                else "the release could not prove the engine is gone",
+            )
+        report_map = report if isinstance(report, Mapping) else {}
+        logger.info(
+            "🔀 Basalt engine released to free the GPU for llama model '%s' "
+            "(serving=%s engine model=%s pid=%s) — the engines are peers, "
+            "the device is not shared",
+            model_name,
+            current.serving,
+            report_map.get("model") or current.model,
+            report_map.get("pid") or current.pid,
+        )
+
+    async def _refuse_basalt_overlap(self, model_name: str) -> None:
+        """Refuse a llama load if a Basalt engine is serving *right now*.
+
+        The under-lock counterpart of :meth:`_arbitrate_basalt_engine`, mirroring
+        :meth:`_refuse_strata_overlap`: a concurrent ``/basalt/ensure`` can put
+        its engine on the GPU between the pre-lock swap and this load, and the
+        watchdog reaches :meth:`_switch_model_locked` without the arbitration.
+        This step only refuses — stopping here would take the Basalt module lock
+        while holding the llama lifecycle lock, the inverse of the order
+        Basalt's ensure takes (its lock, then llama's unload), so it would
+        deadlock the two surfaces against each other.
+        """
+        probe = await _probe_basalt_engine(_basalt_surface(), model_name)
+        if probe.verdict == BASALT_ABSENT:
+            return
+        raise _basalt_engine_refusal(model_name, probe.verdict)
 
     # ------------------------------------------------------------- orchestrator
     def _current_lifecycle_holder(self) -> str | None:
@@ -2779,7 +3277,8 @@ class Caretaker:
         this engine *does* own still cannot load while another engine holds the
         GPU: an engine this process started is stopped first, and one it did not
         (or cannot prove it did) refuses with :class:`StrataEngineConflictError`
-        instead of failing deeper inside llama.cpp (caretaker#54).
+        instead of failing deeper inside llama.cpp — for both the Strata
+        (caretaker#54) and the Basalt engine (caretaker#97).
 
         ``wait_budget`` bounds the wait for the lifecycle lock (caretaker#65):
         the ensure surface passes the caller's budget so a concurrent switch
@@ -2789,10 +3288,38 @@ class Caretaker:
         # Engine exclusivity runs BEFORE the lifecycle lock, deliberately: the
         # Strata surface serializes its own ensure on a surface lock and then
         # calls ``manager.unload()``, which takes this one. Stopping it while
-        # holding this lock would close that cycle into a deadlock.
-        await self._arbitrate_strata_engine(model_name)
+        # holding this lock would close that cycle into a deadlock. The Basalt
+        # surface does the same (its module lock, then ``manager.unload()``), so
+        # its arbitration runs here too (caretaker#97).
+        #
+        # Both peer decisions are read-only and run first, so a refusal from one
+        # lane can no longer cost the host an engine the other lane already
+        # stopped (review 5055705745). Only once no refusal stands does
+        # ``_swap_out_peer_engines`` stop/release the owned engines, reserving
+        # both peer admissions (Strata's lock then Basalt's) before any
+        # destructive step.
+        #
+        # One deadline covers the whole admission path (review 5055811969): the
+        # peer admissions and the lifecycle lock share the request's wait budget
+        # instead of each granting a fresh one. A request with no peer engines
+        # keeps the historical full budget for the lifecycle lock. It starts
+        # only after the read-only probes (review 5055932141): a slow or wedged
+        # peer status probe must not eat the admission budget that decides
+        # whether a stop is safe — the probe has its own HTTP timeout.
+        strata_probe = await self._arbitrate_strata_engine(model_name)
+        basalt_probe = await self._arbitrate_basalt_engine(model_name)
+        deadline = None if wait_budget is None else time.monotonic() + wait_budget
+        peer_admitted = await self._swap_out_peer_engines(
+            model_name,
+            strata_probe=strata_probe,
+            basalt_probe=basalt_probe,
+            deadline=deadline,
+        )
+        lifecycle_budget = (
+            _remaining_budget(deadline) if peer_admitted else wait_budget
+        )
         async with self._hold_lifecycle(
-            f"switch_model {model_name}", wait_budget=wait_budget
+            f"switch_model {model_name}", wait_budget=lifecycle_budget
         ):
             # Config hot-reload first: this switch must resolve aliases and
             # validate against the freshest models.local.settings.yaml, not a
@@ -2830,13 +3357,15 @@ class Caretaker:
         refusal = self._launch_refusal(model_name)
         if refusal is not None:
             raise refusal
-        # Engine exclusivity, re-checked under the lock (caretaker#54): the swap
-        # in ``switch_model`` ran before this lock, so a concurrent
-        # ``/strata/ensure`` can have put the other engine back on the GPU since
-        # — and internal callers (the watchdog) reach this method without the
-        # arbitration at all. Refuse rather than load two engines onto one
-        # device; never report a no-op success over a foreign engine either.
+        # Engine exclusivity, re-checked under the lock (caretaker#54, #97): the
+        # swaps in ``switch_model`` ran before this lock, so a concurrent
+        # ``/strata/ensure`` or ``/basalt/ensure`` can have put the other engine
+        # back on the GPU since — and internal callers (the watchdog) reach this
+        # method without the arbitration at all. Refuse rather than load two
+        # engines onto one device; never report a no-op success over a foreign
+        # engine either.
         await self._refuse_strata_overlap(model_name)
+        await self._refuse_basalt_overlap(model_name)
 
         desired_vision = self._resolve_runtime_vision_flag(model_name, enable_vision)
         drifted = self._config_drifted(model_name, enable_vision=desired_vision, context_hint=context_hint)
@@ -3658,15 +4187,17 @@ class Caretaker:
                 )
                 raise
             except StrataEngineConflictError as exc:
-                # The other engine holds the GPU (caretaker#54). Back off like a
-                # failed load instead of raising: the refusal is a host-state
-                # answer, not a crash, and the tick must not turn a busy GPU into
-                # a traceback per interval. The retry target is kept, so the next
-                # tick (after a swap or after the engine is freed) recovers.
+                # The other engine holds the GPU (caretaker#54 for Strata,
+                # caretaker#97 for Basalt). Back off like a failed load instead
+                # of raising: the refusal is a host-state answer, not a crash,
+                # and the tick must not turn a busy GPU into a traceback per
+                # interval. The retry target is kept, so the next tick (after a
+                # swap or after the engine is freed) recovers.
                 logger.warning(
-                    "Watchdog: cannot restart '%s' while the Strata engine holds the "
+                    "Watchdog: cannot restart '%s' while the %s engine holds the "
                     "GPU (%s) — %s",
                     model,
+                    exc.engine,
                     exc.code,
                     exc.action,
                 )

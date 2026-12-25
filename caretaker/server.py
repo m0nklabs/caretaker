@@ -362,14 +362,16 @@ def _entry_not_launchable(exc: LlamaLaunchConfigError) -> JSONResponse:
 
 
 def _engine_holds_the_gpu(exc: StrataEngineConflictError) -> JSONResponse:
-    """Typed refusal for a llama load while the other engine holds the GPU.
+    """Typed refusal for a llama load while another engine holds the GPU.
 
     ``409`` for the same reason as the two refusals above: the model exists, the
     body is well formed and the surface is right — what conflicts is the device.
-    ``error`` is the manager's own code (``strata_engine_running`` or
-    ``strata_engine_stop_failed``), never ``model_load_failed``: the repair is to
-    free the other engine, not to fix the model. ``ownership`` says whose engine
-    it is and ``action`` what the caller can do about it.
+    ``error`` is the manager's own code (``strata_engine_running`` /
+    ``strata_engine_stop_failed``, or ``basalt_engine_running`` /
+    ``basalt_engine_stop_failed`` for the Basalt lane, caretaker#97), never
+    ``model_load_failed``: the repair is to free the other engine, not to fix
+    the model. ``engine`` names which engine is in the way, ``ownership`` says
+    whose it is and ``action`` what the caller can do about it.
     """
     return JSONResponse(
         status_code=status.HTTP_409_CONFLICT,
@@ -395,7 +397,8 @@ def _lifecycle_busy(exc: LifecycleBusyError) -> JSONResponse:
     2026-12-09 incident turned a busy daemon into "model load crash" precisely
     because nothing separated the two. ``409`` is also what this API already
     answers for a well-formed request the host cannot honour right now
-    (``model_engine_not_served``, ``strata_engine_running``), and the caller
+    (``model_engine_not_served``, ``strata_engine_running``,
+    ``basalt_engine_running``), and the caller
     branches on the top-level ``error`` code in all of them.
 
     ``Retry-After`` (seconds) plus ``retry_after_seconds`` in the body, because
