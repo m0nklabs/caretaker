@@ -42,6 +42,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import re
+import signal
 import time
 from collections import deque
 from pathlib import Path
@@ -2147,4 +2148,88 @@ async def test_concurrent_ensure_reprobe_refuses_a_foreign_strata_engine(
     assert events.count("strata_stop") == 1
     assert _llama_actions(events) == []
     assert engine.up is True, "the foreign engine still serves, untouched"
+    assert mgr.current_model is None
+
+
+# ------------------------ review 5056465503: stop time is not an admission wait
+async def test_slow_peer_stop_outliving_the_budget_still_takes_a_free_lifecycle_lock(
+    tmp_path: Path,
+    basalt_engine,
+    monkeypatch: pytest.MonkeyPatch,
+    injection_reset: None,
+) -> None:
+    """A stop that outlives the wait budget must not 409 on a FREE lifecycle lock.
+
+    The owned Basalt tree ignores SIGTERM and dies only on SIGKILL after the
+    0.35 s stop timeout — longer than the 0.15 s wait budget. The budget is then
+    spent (<= 0 left), but the llama lifecycle lock is free and unwaited:
+    ``AdmissionBudget.acquire``'s expired-budget probe path still takes it, so
+    the switch succeeds and llama loads (review 5056465503).
+    """
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    engine = basalt_engine(events, owned=True, up=True)
+
+    def _wedged_signal_group(sig) -> None:
+        engine.signals.append(sig)
+        if sig == signal.SIGKILL:
+            engine.up = False
+            events.append("basalt_stop")
+
+    monkeypatch.setattr(basalt_mod, "stop_timeout", lambda: 0.35)
+    monkeypatch.setattr(basalt_mod, "kill_timeout", lambda: 0.05)
+    monkeypatch.setattr(basalt_mod, "_signal_group", _wedged_signal_group)
+    monkeypatch.setenv("CARETAKER_LIFECYCLE_WAIT_SECONDS", "0.15")
+    init(mgr)
+
+    async with _async_client() as client:
+        resp = await client.post("/ensure", json={"model": NAME}, headers=AUTH_HEADER)
+
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["loaded_model"] == NAME
+    assert engine.up is False
+    assert engine.signals == [signal.SIGTERM, signal.SIGKILL]
+    assert events.count("basalt_stop") == 1
+    assert "start" in events, "the free lifecycle lock was taken and llama loaded"
+    assert mgr.current_model == NAME
+
+
+async def test_slow_peer_stop_with_a_busy_lifecycle_lock_still_refuses_lifecycle_busy(
+    tmp_path: Path,
+    basalt_engine,
+    monkeypatch: pytest.MonkeyPatch,
+    injection_reset: None,
+) -> None:
+    """The same slow stop with a HELD lifecycle lock still refuses at 0 remaining."""
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    engine = basalt_engine(events, owned=True, up=True)
+
+    def _wedged_signal_group(sig) -> None:
+        engine.signals.append(sig)
+        if sig == signal.SIGKILL:
+            engine.up = False
+            events.append("basalt_stop")
+
+    monkeypatch.setattr(basalt_mod, "stop_timeout", lambda: 0.35)
+    monkeypatch.setattr(basalt_mod, "kill_timeout", lambda: 0.05)
+    monkeypatch.setattr(basalt_mod, "_signal_group", _wedged_signal_group)
+    monkeypatch.setenv("CARETAKER_LIFECYCLE_WAIT_SECONDS", "0.15")
+    init(mgr)
+
+    async with mgr._lifecycle_lock, _async_client() as client:
+        resp = await client.post("/ensure", json={"model": NAME}, headers=AUTH_HEADER)
+
+    assert resp.status_code == 409, resp.text
+    body = resp.json()
+    assert body["error"] == "lifecycle_busy"
+    assert resp.headers.get("Retry-After")
+    assert "wait budget 0s" in body["message"], body["message"]
+    assert engine.up is False, "the owned peer stop did run before the refusal"
+    assert events.count("basalt_stop") == 1
+    assert _llama_actions(events) == []
     assert mgr.current_model is None

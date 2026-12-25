@@ -134,8 +134,11 @@ on this host on 2026-12-25 14:38Z: the owned Basalt engine held 13,840 MiB on th
   time re-read between them) and the llama lifecycle-lock wait, so a slow/busy
   peer path cannot spend the wait budget three times; probe time is not charged
   to the admission budget (the probe carries its own HTTP timeout), and a
-  request with no peer engine keeps the full budget for the lifecycle lock
-  (caretaker#97 review 5055811969, 5055932141);
+  request with no peer engine keeps the full budget for the lifecycle lock.
+  Stop time itself can consume the budget; an expired budget still takes a
+  genuinely free, unwaited lock (only a held or queued lock refuses with
+  `lifecycle_busy`), so a slow peer stop cannot turn a free lifecycle lock into
+  a spurious 409 (caretaker#97 review 5055811969, 5055932141, 5056465503);
 - a Basalt engine that appears *after* the swap is refused under the llama
   lifecycle lock, never stopped there: Basalt holds its module lock while
   unloading llama-server, so taking that lock under the llama lock would invert
