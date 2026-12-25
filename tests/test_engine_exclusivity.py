@@ -41,6 +41,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import re
+import time
 from collections import deque
 from pathlib import Path
 from typing import Any
@@ -1610,6 +1612,167 @@ def test_api_ensure_refuses_an_unlaunchable_llama_entry_without_touching_owned_b
     assert engine.up is True
     assert _llama_actions(events) == []
     assert mgr.current_model is None
+
+
+# --------------------------- review 5055811959: re-probe under the held admission
+# Two concurrent `/ensure` requests both decide "owned" from probes taken before
+# the admission; only the first may stop the engine. The second must re-probe
+# under the held admission, see nothing left to release, skip the release and
+# still load llama — never a spurious `basalt_engine_stop_failed` from calling
+# the reserved release on an engine that is already gone.
+async def test_two_concurrent_ensures_stop_an_owned_basalt_engine_once(
+    tmp_path: Path,
+    basalt_engine,
+    monkeypatch: pytest.MonkeyPatch,
+    injection_reset: None,
+) -> None:
+    """Exactly one stop; the stale second decision skips the release and loads."""
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    engine = basalt_engine(events, owned=True, up=True)
+    monkeypatch.setenv("CARETAKER_LIFECYCLE_WAIT_SECONDS", "5")
+    real_admit = basalt_mod.admit_release
+    attempts = 0
+    second_at_admission = asyncio.Event()
+
+    @contextlib.asynccontextmanager
+    async def _barrier_admission(wait_budget: float | None = None):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            # Hold the first requester before its admission so the second
+            # request's own pre-lock probe also reads the engine as owned.
+            await asyncio.wait_for(second_at_admission.wait(), timeout=2.0)
+        elif attempts == 2:
+            second_at_admission.set()
+        async with real_admit(wait_budget) as release:
+            yield release
+
+    monkeypatch.setattr(basalt_mod, "admit_release", _barrier_admission)
+    init(mgr)
+
+    async with _async_client() as client:
+        responses = await asyncio.gather(
+            client.post("/ensure", json={"model": NAME}, headers=AUTH_HEADER),
+            client.post("/ensure", json={"model": NAME}, headers=AUTH_HEADER),
+        )
+
+    assert [response.status_code for response in responses] == [200, 200], [
+        response.text for response in responses
+    ]
+    assert all(response.json()["ok"] is True for response in responses)
+    assert attempts == 2, "both requests reached the admission on an owned probe"
+    assert events.count("basalt_stop") == 1, "the engine is stopped exactly once"
+    assert len(engine.signals) == 1
+    assert engine.up is False
+    assert mgr.current_model == NAME
+
+
+async def test_two_concurrent_ensures_stop_an_owned_strata_engine_once(
+    tmp_path: Path,
+    strata_engine,
+    monkeypatch: pytest.MonkeyPatch,
+    injection_reset: None,
+) -> None:
+    """The Strata lane has the same stale-probe guard: exactly one stop, both 200."""
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    engine = strata_engine(events, owned=True)
+    monkeypatch.setenv("CARETAKER_LIFECYCLE_WAIT_SECONDS", "5")
+    real_admit = strata.admit_release
+    attempts = 0
+    second_at_admission = asyncio.Event()
+
+    @contextlib.asynccontextmanager
+    async def _barrier_admission(wait_budget: float | None = None):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            await asyncio.wait_for(second_at_admission.wait(), timeout=2.0)
+        elif attempts == 2:
+            second_at_admission.set()
+        async with real_admit(wait_budget) as release:
+            yield release
+
+    monkeypatch.setattr(strata, "admit_release", _barrier_admission)
+    init(mgr)
+
+    async with _async_client() as client:
+        responses = await asyncio.gather(
+            client.post("/ensure", json={"model": NAME}, headers=AUTH_HEADER),
+            client.post("/ensure", json={"model": NAME}, headers=AUTH_HEADER),
+        )
+
+    assert [response.status_code for response in responses] == [200, 200], [
+        response.text for response in responses
+    ]
+    assert all(response.json()["ok"] is True for response in responses)
+    assert attempts == 2
+    assert events.count("strata_stop") == 1, "the engine is stopped exactly once"
+    assert engine.stop_calls == 1
+    assert engine.up is False
+    assert mgr.current_model == NAME
+
+
+# ------------------------ review 5055811969: one wait budget for the whole path
+async def test_switch_model_spends_one_wait_budget_across_peer_and_lifecycle_waits(
+    tmp_path: Path,
+    strata_engine,
+    basalt_engine,
+    monkeypatch: pytest.MonkeyPatch,
+    injection_reset: None,
+) -> None:
+    """The peer admissions and the lifecycle wait share one deadline.
+
+    A held Strata admission succeeds after 0.3 s; the held llama lifecycle lock
+    then refuses with what is left of the 0.6 s budget — total elapsed stays
+    near one budget instead of three, and the 409 message reports the remaining
+    wait budget rather than the original one.
+    """
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    strata_engine(events, owned=True)
+    basalt_engine(events, owned=True, up=True)
+    monkeypatch.setenv("CARETAKER_LIFECYCLE_WAIT_SECONDS", "0.6")
+    init(mgr)
+
+    holder_ready = asyncio.Event()
+
+    async def _hold_strata_then_release() -> None:
+        async with strata._lifecycle_lock:
+            holder_ready.set()
+            await asyncio.sleep(0.3)
+
+    async with mgr._lifecycle_lock:  # a switch in flight holds the llama lock
+        holder = asyncio.create_task(_hold_strata_then_release())
+        try:
+            await holder_ready.wait()  # the strata admission really has to wait
+            started = time.monotonic()
+            async with _async_client() as client:
+                resp = await client.post(
+                    "/ensure", json={"model": NAME}, headers=AUTH_HEADER
+                )
+        finally:
+            await holder
+    elapsed = time.monotonic() - started
+
+    assert resp.status_code == 409, resp.text
+    body = resp.json()
+    assert body["error"] == "lifecycle_busy"
+    assert resp.headers.get("Retry-After")
+    assert "lifecycle lock" in body["message"]
+    # Total wait across strata admission + basalt admission + lifecycle lock is
+    # bounded by the single ~0.6s budget, not 0.3 + 0.6 + 0.6.
+    assert 0.35 <= elapsed < 0.85, f"waited {elapsed:.3f}s"
+    match = re.search(r"wait budget ([0-9.]+)s", body["message"])
+    assert match is not None, body["message"]
+    reported = float(match.group(1))
+    assert 0.05 < reported < 0.45, (
+        f"the 409 must report the remaining budget, not the original 0.6s: {reported}"
+    )
 
 
 def test_api_ensure_refuses_unknown_basalt_without_stopping_owned_strata(

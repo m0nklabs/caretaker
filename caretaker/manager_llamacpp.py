@@ -716,6 +716,19 @@ def _basalt_surface():
     return basalt
 
 
+def _remaining_budget(deadline: float | None) -> float | None:
+    """Seconds left until ``deadline``, or ``None`` when the wait is unbounded.
+
+    One request's admission budget is a wall-clock deadline shared by every
+    lock it has to take (caretaker#65, and the shared peer/lifecycle budget in
+    :meth:`Caretaker.switch_model`, review 5055811969): a stage that spent the
+    allowance must not hand the next stage a fresh one.
+    """
+    if deadline is None:
+        return None
+    return max(0.0, deadline - time.monotonic())
+
+
 def _basalt_ownership_state(surface) -> bool:
     """Whether the Basalt surface still carries an ownership/process record.
 
@@ -2882,7 +2895,6 @@ class Caretaker:
         self,
         model_name: str,
         *,
-        serving: bool | None = None,
         release,
     ) -> None:
         """Run an already-reserved Strata release and log the unload.
@@ -2890,13 +2902,27 @@ class Caretaker:
         The admission (the strata lifecycle lock) is held by the caller, so the
         reserved callable is awaited instead of ``release_strata()`` — which
         would try to re-acquire the non-reentrant lock (caretaker#97 review
-        5055766397). Total by design: either the engine is gone when this
-        returns, or the caller gets a typed refusal. A release that fails —
-        including the surface's own "still serving after the stop" verdict for a
-        handle it cannot sign for — leaves the GPU occupied, and loading next to
-        it is the exact failure this issue is about.
+        5055766397).
+
+        The probe from the pre-lock decision is stale by now: a concurrent
+        ``/ensure`` can have stopped the engine before this admission was
+        granted (review 5055811959). The surface is re-probed under the held
+        admission first — absent means nothing is left to stop, and the llama
+        load proceeds; a foreign/unreadable state still refuses with the typed
+        conflict rather than stopping something this process cannot sign for.
+        Only a still-owned engine is released. Total by design: either the
+        engine is gone when this returns, or the caller gets a typed refusal. A
+        release that fails — including the surface's own "still serving after
+        the stop" verdict for a handle it cannot sign for — leaves the GPU
+        occupied, and loading next to it is the exact failure this issue is
+        about.
         """
         surface = _strata_surface()
+        current = await self._probe_strata_engine(model_name)
+        if current.verdict == STRATA_ABSENT:
+            return
+        if current.verdict != STRATA_OWNED:
+            raise _strata_engine_refusal(model_name, current.verdict)
         try:
             released = await release()
         except surface.StrataLifecycleError as exc:
@@ -2911,7 +2937,7 @@ class Caretaker:
             "(serving=%s engine model=%s profile=%s pid=%s) — the engines are peers, "
             "the device is not shared",
             model_name,
-            serving,
+            current.serving,
             report.get("model"),
             report.get("profile"),
             report.get("pid"),
@@ -2992,8 +3018,8 @@ class Caretaker:
         *,
         strata_probe: _StrataProbe | None,
         basalt_probe: _BasaltProbe | None,
-        wait_budget: float | None = None,
-    ) -> None:
+        deadline: float | None = None,
+    ) -> bool:
         """Stop the owned peer engines this llama load may clear, and log it.
 
         Runs only after both :meth:`_arbitrate_strata_engine` and
@@ -3016,11 +3042,18 @@ class Caretaker:
         their own non-reentrant locks): the owned Strata engine first, then the
         owned Basalt engine; either failure is the typed refusal the
         corresponding lane defines.
+
+        ``deadline`` is the one wall-clock deadline ``switch_model`` computed for
+        this request; the remaining time is re-read before each admission so the
+        peer waits share the single budget the 409 contract advertises
+        (caretaker#97 review 5055811969). Returns ``True`` when a peer admission
+        was taken (the caller then hands the lifecycle lock only what is left) and
+        ``False`` when neither engine is owned (no peer wait was spent).
         """
         strata_owned = strata_probe is not None and strata_probe.verdict == STRATA_OWNED
         basalt_owned = basalt_probe is not None and basalt_probe.verdict == BASALT_OWNED
         if not strata_owned and not basalt_owned:
-            return
+            return False
         strata_surface = _strata_surface() if strata_owned else None
         basalt_surface = _basalt_surface() if basalt_owned else None
 
@@ -3033,7 +3066,7 @@ class Caretaker:
             if strata_surface is not None:
                 try:
                     strata_release = await reservations.enter_async_context(
-                        strata_surface.admit_release(wait_budget)
+                        strata_surface.admit_release(_remaining_budget(deadline))
                     )
                 except LifecycleBusyError:
                     raise
@@ -3046,7 +3079,7 @@ class Caretaker:
             if basalt_surface is not None:
                 try:
                     basalt_release = await reservations.enter_async_context(
-                        basalt_surface.admit_release(wait_budget)
+                        basalt_surface.admit_release(_remaining_budget(deadline))
                     )
                 except LifecycleBusyError:
                     raise
@@ -3064,30 +3097,42 @@ class Caretaker:
             if strata_surface is not None:
                 await self._release_owned_strata_engine(
                     model_name,
-                    serving=strata_probe.serving if strata_probe else None,
                     release=strata_release,
                 )
             if basalt_surface is not None:
                 await self._release_owned_basalt_engine(
-                    model_name, probe=basalt_probe, release=basalt_release
+                    model_name, release=basalt_release
                 )
+        return True
 
     async def _release_owned_basalt_engine(
         self,
         model_name: str,
         *,
-        probe: _BasaltProbe,
         release,
     ) -> None:
         """Run an already-reserved Basalt release, verify it, and log the swap.
 
-        Total by design: either the engine is gone when this returns, or the
-        caller gets a typed refusal. The admission is held by the caller, so
-        anything answering the post-release probe is an engine the release did
-        not remove rather than a concurrent ensure. ``lifecycle_busy`` is not
-        possible here and passes through if it ever surfaces.
+        The probe from the pre-lock decision is stale by now: a concurrent
+        ``/ensure`` can have stopped the engine before this admission was
+        granted (review 5055811959), and ``_release_locked`` treats an empty
+        port as an idempotent success while a replacement on the port is a
+        conflict. The surface is therefore re-probed under the held admission
+        first — absent means nothing is left to stop and the llama load
+        proceeds; a foreign/unreadable state still refuses with the typed
+        conflict; only a still-owned engine is released. Total by design:
+        either the engine is gone when this returns, or the caller gets a typed
+        refusal. The admission is held by the caller, so anything answering the
+        post-release probe is an engine the release did not remove rather than a
+        concurrent ensure. ``lifecycle_busy`` is not possible here and passes
+        through if it ever surfaces.
         """
         surface = _basalt_surface()
+        current = await _probe_basalt_engine(surface, model_name)
+        if current.verdict == BASALT_ABSENT:
+            return
+        if current.verdict != BASALT_OWNED:
+            raise _basalt_engine_refusal(model_name, current.verdict)
         try:
             report = await release()
             # The admission is still held here, so anything answering now
@@ -3122,9 +3167,9 @@ class Caretaker:
             "(serving=%s engine model=%s pid=%s) — the engines are peers, "
             "the device is not shared",
             model_name,
-            probe.serving,
-            report_map.get("model") or probe.model,
-            report_map.get("pid") or probe.pid,
+            current.serving,
+            report_map.get("model") or current.model,
+            report_map.get("pid") or current.pid,
         )
 
     async def _refuse_basalt_overlap(self, model_name: str) -> None:
@@ -3251,17 +3296,27 @@ class Caretaker:
         # lane can no longer cost the host an engine the other lane already
         # stopped (review 5055705745). Only once no refusal stands does
         # ``_swap_out_peer_engines`` stop/release the owned engines, reserving
-        # the Basalt admission before any destructive step.
+        # both peer admissions (Strata's lock then Basalt's) before any
+        # destructive step.
+        #
+        # One deadline covers the whole admission path (review 5055811969): the
+        # peer admissions and the lifecycle lock share the request's wait budget
+        # instead of each granting a fresh one. A request with no peer engines
+        # keeps the historical full budget for the lifecycle lock.
+        deadline = None if wait_budget is None else time.monotonic() + wait_budget
         strata_probe = await self._arbitrate_strata_engine(model_name)
         basalt_probe = await self._arbitrate_basalt_engine(model_name)
-        await self._swap_out_peer_engines(
+        peer_admitted = await self._swap_out_peer_engines(
             model_name,
             strata_probe=strata_probe,
             basalt_probe=basalt_probe,
-            wait_budget=wait_budget,
+            deadline=deadline,
+        )
+        lifecycle_budget = (
+            _remaining_budget(deadline) if peer_admitted else wait_budget
         )
         async with self._hold_lifecycle(
-            f"switch_model {model_name}", wait_budget=wait_budget
+            f"switch_model {model_name}", wait_budget=lifecycle_budget
         ):
             # Config hot-reload first: this switch must resolve aliases and
             # validate against the freshest models.local.settings.yaml, not a

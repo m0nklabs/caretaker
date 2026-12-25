@@ -120,6 +120,17 @@ on this host on 2026-12-25 14:38Z: the owned Basalt engine held 13,840 MiB on th
   on either answers `409 lifecycle_busy` with both engines still serving, and
   the reserved release callables run under those held admissions (nothing
   re-acquires a non-reentrant lock) (caretaker#97 review 5055766397);
+- the pre-lock decision can be stale by the time the admission is granted (a
+  concurrent `/ensure` may have stopped the engine), so each reserved release
+  re-probes its own surface under the held admission first: an engine that is
+  already gone/absent is skipped and the llama load proceeds; a foreign or
+  unreadable state still refuses with the typed conflict; only a still-owned
+  engine is released (caretaker#97 review 5055811959);
+- one wall-clock deadline computed in `switch_model` is shared by the Strata
+  admission, the Basalt admission (remaining time re-read between them) and the
+  llama lifecycle-lock wait, so a slow/busy peer path cannot spend the wait
+  budget three times; a request with no peer engine keeps the full budget for
+  the lifecycle lock (caretaker#97 review 5055811969);
 - a Basalt engine that appears *after* the swap is refused under the llama
   lifecycle lock, never stopped there: Basalt holds its module lock while
   unloading llama-server, so taking that lock under the llama lock would invert
