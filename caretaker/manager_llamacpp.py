@@ -32,7 +32,7 @@ import time
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -752,8 +752,10 @@ async def _probe_basalt_engine(surface, model_name: str) -> _BasaltProbe:
     something serves is ``unknown`` and refuses. Evidence on the device outranks
     the configuration state: an owned or serving engine is never reclassified as
     absent because its config became unreadable (caretaker#97 review 5055670164).
-    The same rule covers a raising probe: a status error while an ownership or
-    process record exists is ``unknown``, never ``absent`` (review 5055705742).
+    The same rule covers a raising probe: only ``CODE_NOT_CONFIGURED`` or
+    ``FileNotFoundError`` with no ownership/process record is ``absent``; either
+    of those while such a record exists, and any other exception, is ``unknown``
+    (reviews 5055705742, 5055766403).
     """
     try:
         snapshot = await surface.status_basalt()
@@ -2876,20 +2878,27 @@ class Caretaker:
             return probe
         raise _strata_engine_refusal(model_name, probe.verdict)
 
-    async def _stop_owned_strata_engine(
-        self, model_name: str, *, serving: bool | None = None
+    async def _release_owned_strata_engine(
+        self,
+        model_name: str,
+        *,
+        serving: bool | None = None,
+        release,
     ) -> None:
-        """Stop the Strata engine this caretaker started, and log the unload.
+        """Run an already-reserved Strata release and log the unload.
 
-        Total by design: either the engine is gone when this returns, or the
-        caller gets a typed refusal. A release that fails — including the
-        surface's own "still serving after the stop" verdict for a handle it
-        cannot sign for — leaves the GPU occupied, and loading next to it is the
-        exact failure this issue is about.
+        The admission (the strata lifecycle lock) is held by the caller, so the
+        reserved callable is awaited instead of ``release_strata()`` — which
+        would try to re-acquire the non-reentrant lock (caretaker#97 review
+        5055766397). Total by design: either the engine is gone when this
+        returns, or the caller gets a typed refusal. A release that fails —
+        including the surface's own "still serving after the stop" verdict for a
+        handle it cannot sign for — leaves the GPU occupied, and loading next to
+        it is the exact failure this issue is about.
         """
         surface = _strata_surface()
         try:
-            released = await surface.release_strata()
+            released = await release()
         except surface.StrataLifecycleError as exc:
             raise _strata_stop_refusal(model_name, f"{exc.code}: {exc}") from exc
         except Exception as exc:
@@ -2992,50 +3001,76 @@ class Caretaker:
         (caretaker#97 review 5055705745): a foreign or unreadable Basalt engine
         can no longer cost the host its owned Strata engine before the 409.
 
-        The Basalt admission is reserved **before** any destructive step (the
-        same order Strata's ``_admit_basalt_eviction`` keeps): a concurrent
-        Basalt operation past the wait budget answers ``lifecycle_busy`` while
-        both engines are still up, and ``lifecycle_busy`` passes through
-        untouched. Once admitted, an owned Strata engine is stopped first, then
-        the reserved Basalt release runs; either failure is the typed refusal
-        the corresponding lane already defines. A release that returns while the
-        Basalt engine still answers is that lane's ``basalt_engine_stop_failed``.
+        Both admissions are reserved **before** either engine is stopped, in the
+        one order both surfaces already agree on: strata's lifecycle lock first,
+        then basalt's module lock — exactly the order ``strata.ensure_strata``
+        takes them through ``_admit_basalt_eviction`` (caretaker#97 review
+        5055766397). Taking basalt's lock and then calling ``release_strata()``
+        (which wants strata's lock) would close that cycle into a deadlock with
+        a concurrent llama ensure + strata ensure. A busy admission past the wait
+        budget answers ``lifecycle_busy`` while both engines are still serving,
+        and ``lifecycle_busy`` passes through untouched.
+
+        The reserved releases run under the held admissions (release callables,
+        never ``release_strata()``/``release_basalt()``, which would re-acquire
+        their own non-reentrant locks): the owned Strata engine first, then the
+        owned Basalt engine; either failure is the typed refusal the
+        corresponding lane defines.
         """
         strata_owned = strata_probe is not None and strata_probe.verdict == STRATA_OWNED
         basalt_owned = basalt_probe is not None and basalt_probe.verdict == BASALT_OWNED
         if not strata_owned and not basalt_owned:
             return
-        if not basalt_owned:
-            await self._stop_owned_strata_engine(
-                model_name, serving=strata_probe.serving if strata_probe else None
-            )
-            return
+        strata_surface = _strata_surface() if strata_owned else None
+        basalt_surface = _basalt_surface() if basalt_owned else None
 
-        surface = _basalt_surface()
-        try:
-            admission = surface.admit_release(wait_budget)
-            release = await admission.__aenter__()
-        except LifecycleBusyError:
-            raise
-        except surface.BasaltLifecycleError as exc:
-            # An owned engine was on the device when the decision ran; a release
-            # that cannot resolve its configuration is a failed stop, never a
-            # no-op (caretaker#97 review 5055670164).
-            raise _basalt_stop_refusal(model_name, f"{exc.code}: {exc}") from exc
-        except FileNotFoundError as exc:
-            raise _basalt_stop_refusal(model_name, repr(exc)) from exc
-        except Exception as exc:
-            raise _basalt_stop_refusal(model_name, repr(exc)) from exc
-        try:
-            if strata_owned:
-                await self._stop_owned_strata_engine(
-                    model_name, serving=strata_probe.serving if strata_probe else None
+        # AsyncExitStack unwinds in reverse order (basalt's lock, then strata's)
+        # and only tracks an admission that actually entered — a busy or broken
+        # admission leaves nothing half-held.
+        async with AsyncExitStack() as reservations:
+            strata_release = None
+            basalt_release = None
+            if strata_surface is not None:
+                try:
+                    strata_release = await reservations.enter_async_context(
+                        strata_surface.admit_release(wait_budget)
+                    )
+                except LifecycleBusyError:
+                    raise
+                except strata_surface.StrataLifecycleError as exc:
+                    raise _strata_stop_refusal(
+                        model_name, f"{exc.code}: {exc}"
+                    ) from exc
+                except Exception as exc:
+                    raise _strata_stop_refusal(model_name, repr(exc)) from exc
+            if basalt_surface is not None:
+                try:
+                    basalt_release = await reservations.enter_async_context(
+                        basalt_surface.admit_release(wait_budget)
+                    )
+                except LifecycleBusyError:
+                    raise
+                except basalt_surface.BasaltLifecycleError as exc:
+                    # An owned engine was on the device when the decision ran; a
+                    # release that cannot resolve its configuration is a failed
+                    # stop, never a no-op (caretaker#97 review 5055670164).
+                    raise _basalt_stop_refusal(
+                        model_name, f"{exc.code}: {exc}"
+                    ) from exc
+                except FileNotFoundError as exc:
+                    raise _basalt_stop_refusal(model_name, repr(exc)) from exc
+                except Exception as exc:
+                    raise _basalt_stop_refusal(model_name, repr(exc)) from exc
+            if strata_surface is not None:
+                await self._release_owned_strata_engine(
+                    model_name,
+                    serving=strata_probe.serving if strata_probe else None,
+                    release=strata_release,
                 )
-            await self._release_owned_basalt_engine(
-                model_name, probe=basalt_probe, release=release
-            )
-        finally:
-            await admission.__aexit__(None, None, None)
+            if basalt_surface is not None:
+                await self._release_owned_basalt_engine(
+                    model_name, probe=basalt_probe, release=basalt_release
+                )
 
     async def _release_owned_basalt_engine(
         self,

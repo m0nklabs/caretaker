@@ -738,10 +738,16 @@ def test_api_ensure_refuses_when_the_owned_release_raises(
     _share_events(llama, events)
     strata_engine(events, owned=True)
 
-    async def _explode() -> dict:
-        raise RuntimeError("release path blew up")
+    @contextlib.asynccontextmanager
+    async def _exploding_admission(wait_budget: float | None = None):
+        # The arbitration uses the reserved release under its admission (the
+        # lock-order fix), not release_strata(); inject the failure there.
+        async def _release() -> dict:
+            raise RuntimeError("release path blew up")
 
-    monkeypatch.setattr(strata, "release_strata", _explode)
+        yield _release
+
+    monkeypatch.setattr(strata, "admit_release", _exploding_admission)
     init(mgr)
 
     resp = _post("/ensure", NAME)
@@ -1515,6 +1521,97 @@ def test_api_ensure_refuses_a_foreign_basalt_without_stopping_owned_strata(
     assert mgr.current_model is None
 
 
+async def test_api_ensure_busy_strata_admission_with_both_owned_keeps_both_serving(
+    tmp_path: Path,
+    strata_engine,
+    basalt_engine,
+    monkeypatch: pytest.MonkeyPatch,
+    injection_reset: None,
+) -> None:
+    """A busy Strata admission refuses before anything is stopped or released.
+
+    Strata's lifecycle lock is reserved first (the shared order); when it is
+    busy past the budget the answer is 409 lifecycle_busy with both engines
+    still serving and basalt's lock never entered.
+    """
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    strata_fake = strata_engine(events, owned=True)
+    basalt_fake = basalt_engine(events, owned=True, up=True)
+    monkeypatch.setenv("CARETAKER_LIFECYCLE_WAIT_SECONDS", "0.05")
+    init(mgr)
+
+    async with strata._lifecycle_lock, _async_client() as client:
+        resp = await client.post("/ensure", json={"model": NAME}, headers=AUTH_HEADER)
+
+    assert resp.status_code == 409, resp.text
+    body = resp.json()
+    assert body["error"] == "lifecycle_busy"
+    assert resp.headers.get("Retry-After")
+    assert "strata_stop" not in events
+    assert "basalt_stop" not in events
+    assert strata_fake.stop_calls == 0
+    assert strata_fake.up is True
+    assert basalt_fake.signals == []
+    assert basalt_fake.up is True
+    assert _llama_actions(events) == []
+    assert mgr.current_model is None
+
+
+# ------------------------------ review 5055766419: the Basalt gate needs pins
+# _arbitrate_basalt_engine repeats the Strata gate (llama-owned, launchable
+# entry). An entry it must not handle may never cost the host its owned Basalt
+# engine — and the locked path's own refusal has to stay the answer.
+def test_api_ensure_refuses_a_non_llama_entry_without_touching_an_owned_basalt_engine(
+    tmp_path: Path,
+    basalt_engine,
+    injection_reset: None,
+) -> None:
+    """Owned basalt + a Strata entry: the locked path's 409, basalt untouched."""
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {STRATA_MODEL: FLAT_STRATA})
+    _share_events(llama, events)
+    engine = basalt_engine(events, owned=True, up=True)
+    init(mgr)
+
+    resp = _post("/ensure", STRATA_MODEL)
+
+    assert resp.status_code == 409, resp.text
+    body = resp.json()
+    assert body["error"] == "model_engine_not_served"
+    assert body["engine"] == "strata"
+    assert body["model"] == STRATA_MODEL
+    assert engine.signals == [], "a foreign engine's entry must not cost the host its engine"
+    assert engine.up is True
+    assert _llama_actions(events) == []
+    assert mgr.current_model is None
+
+
+def test_api_ensure_refuses_an_unlaunchable_llama_entry_without_touching_owned_basalt(
+    tmp_path: Path,
+    basalt_engine,
+    injection_reset: None,
+) -> None:
+    """Owned basalt + an unlaunchable llama entry: 409 not-launchable, basalt untouched."""
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {"broken": {"context": 4096}})
+    _share_events(llama, events)
+    engine = basalt_engine(events, owned=True, up=True)
+    init(mgr)
+
+    resp = _post("/ensure", "broken")
+
+    assert resp.status_code == 409, resp.text
+    body = resp.json()
+    assert body["error"] == "model_entry_not_launchable"
+    assert body["model"] == "broken"
+    assert engine.signals == [], "a doomed request must not take the engine offline"
+    assert engine.up is True
+    assert _llama_actions(events) == []
+    assert mgr.current_model is None
+
+
 def test_api_ensure_refuses_unknown_basalt_without_stopping_owned_strata(
     tmp_path: Path,
     strata_engine,
@@ -1554,20 +1651,51 @@ def test_api_ensure_stops_both_owned_peer_engines_before_loading_llama(
     tmp_path: Path,
     strata_engine,
     basalt_engine,
+    monkeypatch: pytest.MonkeyPatch,
     injection_reset: None,
 ) -> None:
-    """No refusal stands: both owned engines are stopped before the llama start."""
+    """No refusal stands: both owned engines are stopped before the llama start.
+
+    Also pins the shared lock order (caretaker#97 review 5055766397): strata's
+    lifecycle lock is reserved first and basalt's module lock second — the
+    order ``strata.ensure_strata`` already takes them — and both are free again
+    for a following operation.
+    """
     events: list[str] = []
     mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
     _share_events(llama, events)
     strata_fake = strata_engine(events, owned=True)
     basalt_fake = basalt_engine(events, owned=True, up=True)
+
+    real_strata_admit = strata.admit_release
+
+    @contextlib.asynccontextmanager
+    async def _recording_strata_admit(wait_budget: float | None = None):
+        events.append("strata_admit")
+        async with real_strata_admit(wait_budget) as release:
+            yield release
+
+    real_basalt_admit = basalt_mod.admit_release
+
+    @contextlib.asynccontextmanager
+    async def _recording_basalt_admit(wait_budget: float | None = None):
+        events.append("basalt_admit")
+        async with real_basalt_admit(wait_budget) as release:
+            yield release
+
+    monkeypatch.setattr(strata, "admit_release", _recording_strata_admit)
+    monkeypatch.setattr(basalt_mod, "admit_release", _recording_basalt_admit)
     init(mgr)
 
     resp = _post("/ensure", NAME)
 
     assert resp.status_code == 200, resp.text
     assert resp.json()["fresh_load"] is True
+    # Both locks are reserved in the strata-path order before any stop runs.
+    assert "strata_admit" in events
+    assert "basalt_admit" in events
+    assert events.index("strata_admit") < events.index("basalt_admit")
+    assert events.index("basalt_admit") < events.index("strata_stop")
     assert "strata_stop" in events
     assert "basalt_stop" in events
     assert events.index("strata_stop") < events.index("start")
@@ -1575,6 +1703,13 @@ def test_api_ensure_stops_both_owned_peer_engines_before_loading_llama(
     assert strata_fake.up is False
     assert basalt_fake.up is False
     assert mgr.current_model == NAME
+    # The swap released both admissions: the shared locks are free again and a
+    # subsequent operation is served normally.
+    assert strata._lifecycle_lock.locked() is False
+    assert basalt_mod._lock.locked() is False
+    second = _post("/ensure", NAME)
+    assert second.status_code == 200, second.text
+    assert second.json()["ok"] is True
 
 
 async def test_api_ensure_busy_basalt_admission_keeps_owned_strata_serving(

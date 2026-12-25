@@ -114,9 +114,12 @@ on this host on 2026-12-25 14:38Z: the owned Basalt engine held 13,840 MiB on th
   complete before any destructive step; only when no refusal stands does the
   owned Strata engine stop and the owned Basalt engine release. A foreign or
   unreadable Basalt refusal never costs the host its serving Strata engine;
-- a busy Basalt admission (another Basalt lifecycle operation past the wait
-  budget) answers `409 lifecycle_busy` with nothing taken down yet: the Basalt
-  admission is reserved before the owned Strata engine is stopped;
+- both admissions are reserved in the shared lock order — Strata's lifecycle
+  lock first, then Basalt's module lock (the order `POST /strata/ensure`
+  already takes them) — before either owned engine is stopped; a busy admission
+  on either answers `409 lifecycle_busy` with both engines still serving, and
+  the reserved release callables run under those held admissions (nothing
+  re-acquires a non-reentrant lock) (caretaker#97 review 5055766397);
 - a Basalt engine that appears *after* the swap is refused under the llama
   lifecycle lock, never stopped there: Basalt holds its module lock while
   unloading llama-server, so taking that lock under the llama lock would invert
@@ -129,9 +132,12 @@ the engine up or owned, that wins over an unreadable config — a serving foreig
 engine refuses as foreign, and an owned release that cannot resolve its config
 or binary fails as `basalt_engine_stop_failed` rather than letting llama load
 next to it (caretaker#97 review 5055670164). The same fail-safe covers a raising
-status probe: a raise while an ownership or process record exists is treated as
-`unknown` and refuses; only a raise with no such record (or a not-up snapshot)
-counts as absent (caretaker#97 review 5055705742).
+status probe: `CODE_NOT_CONFIGURED` or `FileNotFoundError` from
+`status_basalt()` counts as absent only when the surface carries no ownership or
+process record (`_owns_engine` is not true and `_process` is `None`); either of
+those with a live record is `unknown`, and any other exception from
+`status_basalt()` is `unknown` and refuses regardless of ownership
+(caretaker#97 review 5055705742, 5055766403). A not-up snapshot stays absent.
 
 ## Configuration
 
