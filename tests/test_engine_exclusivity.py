@@ -188,6 +188,23 @@ def _basalt_payload(*, ready: bool) -> dict:
     }
 
 
+def _add_config_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the status snapshot report an unreadable config alongside its state.
+
+    The real snapshot reports ``config_error`` when the JSON config cannot be
+    read (e.g. it vanished or rotated while the tree runs); wrapping the live
+    answer makes that state reproducible without touching the filesystem.
+    """
+    real_status = basalt_mod.status_basalt
+
+    async def _status_with_config_error():
+        snapshot = await real_status()
+        snapshot["config_error"] = "basalt config vanished (simulated)"
+        return snapshot
+
+    monkeypatch.setattr(basalt_mod, "status_basalt", _status_with_config_error)
+
+
 # ------------------------------------------------------------------- fixtures
 @pytest.fixture(autouse=True)
 def _isolated_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -1181,3 +1198,198 @@ async def test_watchdog_restart_defers_while_a_foreign_basalt_engine_holds_the_g
     assert engine.signals == [], "a foreign engine is never killed by the watchdog"
     assert mgr._watchdog_backoff == 2.0, "the tick backs off like a failed load"
     assert mgr._watchdog_retry_model == NAME, "the retry target survives for the next tick"
+
+
+# ------------------------- review 5055670164: evidence beats configuration state
+# An engine that holds the GPU must never be reclassified as "absent" because
+# its config became unreadable, and a release that cannot resolve its config is
+# a failed stop rather than a no-op: either would put llama on top of a running
+# Basalt tree, which is the cudaMalloc OOM #97 exists to prevent.
+def test_api_ensure_stops_an_owned_basalt_engine_whose_config_reads_as_unreadable(
+    tmp_path: Path,
+    basalt_engine,
+    monkeypatch: pytest.MonkeyPatch,
+    injection_reset: None,
+) -> None:
+    """owned + config_error is still owned: the tree is stopped before llama loads."""
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    engine = basalt_engine(events, owned=True, up=True)
+    _add_config_error(monkeypatch)
+    init(mgr)
+
+    resp = _post("/ensure", NAME)
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["fresh_load"] is True
+    assert "basalt_stop" in events
+    assert events.index("basalt_stop") < events.index("start")
+    assert engine.up is False
+    assert mgr.current_model == NAME
+
+
+def test_api_ensure_refuses_when_an_owned_basalt_engine_with_a_config_error_cannot_stop(
+    tmp_path: Path,
+    basalt_engine,
+    monkeypatch: pytest.MonkeyPatch,
+    injection_reset: None,
+) -> None:
+    """owned + config_error, failed stop: typed refusal, never a silent pass."""
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    basalt_engine(events, owned=True, up=True, stop_works=False)
+    _add_config_error(monkeypatch)
+    init(mgr)
+
+    resp = _post("/ensure", NAME)
+
+    assert resp.status_code == 409, resp.text
+    body = resp.json()
+    assert body["error"] == BASALT_STOP_FAILED_CODE
+    assert body["engine"] == "basalt"
+    assert body["ownership"] == "owned"
+    assert body["action"]
+    assert _llama_actions(events) == []
+    assert mgr.current_model is None
+
+
+def test_api_ensure_refuses_a_foreign_basalt_engine_whose_config_reads_as_unreadable(
+    tmp_path: Path,
+    basalt_engine,
+    monkeypatch: pytest.MonkeyPatch,
+    injection_reset: None,
+) -> None:
+    """A serving foreign engine stays foreign even with config_error set.
+
+    The pre-review probe classified any snapshot with ``config_error`` as
+    absent before consulting ``up``; a port that answers despite an unreadable
+    config must refuse, not wave the llama load through.
+    """
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    engine = basalt_engine(events, owned=False, up=True)
+    _add_config_error(monkeypatch)
+    init(mgr)
+
+    resp = _post("/ensure", NAME)
+
+    assert resp.status_code == 409, resp.text
+    body = resp.json()
+    assert body["error"] == BASALT_REFUSAL_CODE
+    assert body["engine"] == "basalt"
+    assert body["ownership"] == "foreign"
+    assert body["action"]
+    assert engine.signals == []
+    assert engine.up is True
+    assert _llama_actions(events) == []
+    assert mgr.current_model is None
+
+
+def test_api_ensure_refuses_unreadable_ownership_despite_a_config_error(
+    tmp_path: Path,
+    basalt_engine,
+    monkeypatch: pytest.MonkeyPatch,
+    injection_reset: None,
+) -> None:
+    """Something serving + unreadable ownership is the fail-safe refusal."""
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    engine = basalt_engine(events, owned="no-record", up=True)
+    _add_config_error(monkeypatch)
+    init(mgr)
+
+    resp = _post("/ensure", NAME)
+
+    assert resp.status_code == 409, resp.text
+    body = resp.json()
+    assert body["error"] == BASALT_REFUSAL_CODE
+    assert body["engine"] == "basalt"
+    assert body["ownership"] == "unknown"
+    assert body["action"]
+    assert engine.signals == []
+    assert engine.up is True
+    assert _llama_actions(events) == []
+    assert mgr.current_model is None
+
+
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda: basalt_mod.BasaltLifecycleError(
+            "basalt config vanished", code=basalt_mod.CODE_NOT_CONFIGURED
+        ),
+        lambda: FileNotFoundError("basalt binary vanished"),
+    ],
+    ids=["not-configured", "missing-file"],
+)
+def test_api_ensure_refuses_when_the_owned_basalt_release_cannot_resolve_its_install(
+    exc_factory,
+    tmp_path: Path,
+    basalt_engine,
+    monkeypatch: pytest.MonkeyPatch,
+    injection_reset: None,
+) -> None:
+    """Once the engine is known-owned, CODE_NOT_CONFIGURED is a failed stop."""
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    engine = basalt_engine(events, owned=True, up=True)
+
+    @contextlib.asynccontextmanager
+    async def _broken_release(wait_budget: float | None = None):
+        async def _release() -> dict:
+            raise exc_factory()
+
+        yield _release
+
+    monkeypatch.setattr(basalt_mod, "admit_release", _broken_release)
+    init(mgr)
+
+    resp = _post("/ensure", NAME)
+
+    assert resp.status_code == 409, resp.text
+    body = resp.json()
+    assert body["error"] == BASALT_STOP_FAILED_CODE
+    assert body["error"] != "model_load_failed"
+    assert body["engine"] == "basalt"
+    assert body["ownership"] == "owned"
+    assert body["action"]
+    assert engine.up is True
+    assert _llama_actions(events) == []
+    assert llama.stop_calls == 0
+    assert mgr.current_model is None
+
+
+def test_api_ensure_loads_normally_for_a_not_up_basalt_snapshot_with_a_config_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    injection_reset: None,
+) -> None:
+    """A not-up snapshot with config_error is still absent: not configured loads normally."""
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+
+    async def _unconfigured_snapshot():
+        return {
+            "up": False,
+            "ready": False,
+            "owned": False,
+            "model": None,
+            "pid": None,
+            "config_error": "basalt config vanished (simulated)",
+        }
+
+    monkeypatch.setattr(basalt_mod, "status_basalt", _unconfigured_snapshot)
+    init(mgr)
+
+    resp = _post("/ensure", NAME)
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["fresh_load"] is True
+    assert mgr.current_model == NAME
+    assert "start" in events

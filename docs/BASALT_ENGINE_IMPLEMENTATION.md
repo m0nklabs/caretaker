@@ -119,7 +119,11 @@ on this host on 2026-12-25 14:38Z: the owned Basalt engine held 13,840 MiB on th
 
 A host with no Basalt configuration (no `basalt_config.json`, an unreadable
 config, or a missing installation) is treated as absent: the llama load proceeds
-normally.
+normally. That classification is evidence-based: when the status snapshot reports
+the engine up or owned, that wins over an unreadable config — a serving foreign
+engine refuses as foreign, and an owned release that cannot resolve its config
+or binary fails as `basalt_engine_stop_failed` rather than letting llama load
+next to it (caretaker#97 review 5055670164).
 
 ## Configuration
 

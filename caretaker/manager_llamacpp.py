@@ -729,7 +729,9 @@ async def _probe_basalt_engine(surface, model_name: str) -> _BasaltProbe:
     Ownership decides, readiness only corroborates, exactly like the Strata
     probe: an owned tree that is not ready still holds its memory (mid-load or
     wedged), so it is released either way; ownership that cannot be read while
-    something serves is ``unknown`` and refuses.
+    something serves is ``unknown`` and refuses. Evidence on the device outranks
+    the configuration state: an owned or serving engine is never reclassified as
+    absent because its config became unreadable (caretaker#97 review 5055670164).
     """
     try:
         snapshot = await surface.status_basalt()
@@ -770,26 +772,29 @@ async def _probe_basalt_engine(surface, model_name: str) -> _BasaltProbe:
         # Positively ours: release it whether or not it reports ready. Readiness
         # is not a footprint witness — a tree that is still loading or wedged
         # holds its VRAM while answering "not ready" (caretaker#97's collision
-        # is an engine on the device, not one serving requests).
+        # is an engine on the device, not one serving requests). Ownership is
+        # decided before the configuration state on purpose: a config that
+        # vanished or rotated while the tree runs must not hide it.
         return _BasaltProbe(BASALT_OWNED, serving, reported_model, reported_pid)
-    if snapshot.get("config_error"):
-        # Not configured is not a device conflict: there is no basalt engine on
-        # this host to clear. Checked after ownership so an owned tree whose
-        # config vanished is still released rather than left on the GPU.
-        return _BasaltProbe(BASALT_ABSENT)
     if not isinstance(up, bool):
         return _BasaltProbe(BASALT_UNKNOWN)
-    if owned is False:
+    if up:
+        # Something answers on the engine port. That is never "absent", even
+        # when the config cannot be read (a config rotating away while a tree
+        # serves): a foreign engine is refused as foreign, and an unreadable
+        # ownership record with something serving is the fail-safe refusal.
         return _BasaltProbe(
-            BASALT_FOREIGN if up else BASALT_ABSENT,
+            BASALT_FOREIGN if owned is False else BASALT_UNKNOWN,
             serving,
             reported_model,
             reported_pid,
         )
-    # Ownership unreadable: only something serving makes that the fail-safe
-    # case; nothing observed means nothing to sign for and the load proceeds.
+    # Nothing is proven on the device. A host with no Basalt configuration lands
+    # here too (up False, owned False, config_error set), so "not configured" is
+    # absent without needing its own branch — and nothing to sign for is not a
+    # conflict.
     return _BasaltProbe(
-        BASALT_UNKNOWN if up else BASALT_ABSENT,
+        BASALT_ABSENT,
         serving,
         reported_model,
         reported_pid,
@@ -2965,12 +2970,14 @@ class Caretaker:
         except LifecycleBusyError:
             raise
         except surface.BasaltLifecycleError as exc:
-            if exc.code == surface.CODE_NOT_CONFIGURED:
-                # Not configured is not a failed stop: there is nothing to clear.
-                return
+            # This method is only entered once the probe said the engine is OURS
+            # and on the device (caretaker#97 review 5055670164). A release that
+            # cannot resolve its configuration or its binary is therefore a
+            # failed stop, never the probe's "not configured" no-op: returning
+            # would let llama load next to the still-running tree.
             raise _basalt_stop_refusal(model_name, f"{exc.code}: {exc}") from exc
-        except FileNotFoundError:
-            return
+        except FileNotFoundError as exc:
+            raise _basalt_stop_refusal(model_name, repr(exc)) from exc
         except Exception as exc:
             # Any other failure means the engine may still be holding the GPU:
             # "we tried" is not "it is gone", so the load refuses.
