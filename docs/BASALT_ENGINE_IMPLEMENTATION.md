@@ -119,7 +119,10 @@ on this host on 2026-12-25 14:38Z: the owned Basalt engine held 13,840 MiB on th
   already takes them) — before either owned engine is stopped; a busy admission
   on either answers `409 lifecycle_busy` with both engines still serving, and
   the reserved release callables run under those held admissions (nothing
-  re-acquires a non-reentrant lock) (caretaker#97 review 5055766397);
+  re-acquires a non-reentrant lock); a release failure (for example the Strata
+  release raising while the Basalt admission is reserved) still unwinds the
+  other admission through the exit stack, so the untouched peer stays serving
+  and its lock is free again (caretaker#97 review 5055766397, 5055866541);
 - the pre-lock decision can be stale by the time the admission is granted (a
   concurrent `/ensure` may have stopped the engine), so each reserved release
   re-probes its own surface under the held admission first: an engine that is

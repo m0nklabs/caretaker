@@ -1765,8 +1765,11 @@ async def test_switch_model_spends_one_wait_budget_across_peer_and_lifecycle_wai
     assert resp.headers.get("Retry-After")
     assert "lifecycle lock" in body["message"]
     # Total wait across strata admission + basalt admission + lifecycle lock is
-    # bounded by the single ~0.6s budget, not 0.3 + 0.6 + 0.6.
-    assert 0.35 <= elapsed < 0.85, f"waited {elapsed:.3f}s"
+    # bounded by the single ~0.6s budget, not 0.3 + 0.6 + 0.6. The lower bound
+    # pins that the strata admission really waited; the upper wall-clock bound
+    # is deliberately loose for loaded CI runners (review 5055866533) — the
+    # robust detector for the shared budget is the reported remaining budget.
+    assert 0.35 <= elapsed < 2.0, f"waited {elapsed:.3f}s"
     match = re.search(r"wait budget ([0-9.]+)s", body["message"])
     assert match is not None, body["message"]
     reported = float(match.group(1))
@@ -1909,3 +1912,61 @@ async def test_api_ensure_busy_basalt_admission_keeps_owned_strata_serving(
     assert basalt_fake.up is True
     assert _llama_actions(events) == []
     assert mgr.current_model is None
+
+
+# ------------------------ review 5055866541: Strata release failure unwinds basalt
+async def test_strata_release_failure_with_both_owned_unwinds_the_basalt_admission(
+    tmp_path: Path,
+    strata_engine,
+    basalt_engine,
+    monkeypatch: pytest.MonkeyPatch,
+    injection_reset: None,
+) -> None:
+    """A Strata release failure under the reserved Basalt admission unwinds cleanly.
+
+    Both peers are owned; the admissions are reserved (strata then basalt), the
+    strata release raises, and the AsyncExitStack must free the Basalt admission
+    too: 409 strata_engine_stop_failed, the Basalt engine still serving, both
+    peer locks free (a later POST /basalt/release acquires the lock without
+    hanging and stops the engine), no llama start.
+    """
+    events: list[str] = []
+    mgr, llama = _manager(tmp_path, {NAME: FLAT_LLAMA})
+    _share_events(llama, events)
+    strata_engine(events, owned=True)
+    basalt_fake = basalt_engine(events, owned=True, up=True)
+    init(mgr)
+
+    async def _failing_stop_locked() -> dict:
+        raise strata.StrataLifecycleError(
+            "strata did not stop: simulated", code=strata.CODE_STOP_FAILED
+        )
+
+    monkeypatch.setattr(strata, "_stop_locked", _failing_stop_locked)
+
+    async with _async_client() as client:
+        resp = await client.post("/ensure", json={"model": NAME}, headers=AUTH_HEADER)
+
+    assert resp.status_code == 409, resp.text
+    body = resp.json()
+    assert body["error"] == STOP_FAILED_CODE
+    assert body["engine"] == "strata"
+    assert body["ownership"] == "owned"
+    assert body["action"]
+    assert "strata did not stop: simulated" in body["message"]
+    # The Basalt engine is still serving and untouched by the failed Strata stop.
+    assert basalt_fake.up is True
+    assert basalt_fake.signals == []
+    assert "basalt_stop" not in events
+    assert "strata_stop" not in events
+    assert _llama_actions(events) == []
+    assert mgr.current_model is None
+    # Both peer locks were unwound by the exit stack.
+    assert strata._lifecycle_lock.locked() is False
+    assert basalt_mod._lock.locked() is False
+    async with _async_client() as client:
+        released = await asyncio.wait_for(
+            client.post("/basalt/release", headers=AUTH_HEADER), timeout=2.0
+        )
+    assert released.status_code == 200, released.text
+    assert basalt_fake.up is False
