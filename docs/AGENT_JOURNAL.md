@@ -83,3 +83,7 @@
 
 - **Finding (5056465503, not a defect):** confirmed in code that zero/negative remaining still takes a genuinely free, unwaited lock: `_hold_lifecycle` → `AdmissionBudget(wait_budget).acquire`; the `remaining <= 0` branch (manager_llamacpp.py ~469) probes with `ensure_future(lock.acquire())` + one `await asyncio.sleep(0)` and returns when the probe completed, abandoning the probe only when the lock is held/queued and raising `_busy(..., 0.0)` then; `basalt.admit_release` and `strata.admit_release` both go through `AdmissionBudget.hold` → the same `acquire`. Existing unit pins `test_a_zero_budget_refuses_a_held_lock_and_still_serves_a_free_one` and `test_an_expired_budget_still_takes_a_free_lock` cover it at the budget level.
 - Added API/switch-level pins: a wedged owned Basalt tree (SIGTERM ignored, dies on SIGKILL after a 0.35 s stop timeout > 0.15 s wait budget) → the free llama lifecycle lock is still taken with 0 remaining, 200, llama starts; the same slow stop with a held llama lifecycle lock → 409 `lifecycle_busy` with "wait budget 0s", no llama start.
+
+### 2026-12-25 — issue #97 review round 9 (PR #98, inline 5056511202) — DSH (deepseek-v4.1-flash-1214)
+
+- **Finding (5056511202):** widened the shared-budget test's remaining-budget upper bound from `< 0.45` to `< 0.55` (a fresh-budget regression still reports ~0.6 s), leaving the lower bound and the elapsed bounds unchanged; headroom for a loaded runner delaying the request before the Strata admission. Targeted test passed 3× normally and 3× under 4-way CPU contention; ruff clean.

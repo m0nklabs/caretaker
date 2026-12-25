@@ -1774,7 +1774,10 @@ async def test_switch_model_spends_one_wait_budget_across_peer_and_lifecycle_wai
     match = re.search(r"wait budget ([0-9.]+)s", body["message"])
     assert match is not None, body["message"]
     reported = float(match.group(1))
-    assert 0.05 < reported < 0.45, (
+    # A fresh-budget regression reports ~0.6s; the upper bound leaves headroom
+    # for a loaded runner delaying the request before the Strata admission,
+    # which shrinks that wait and raises the reported remainder (review 5056511202).
+    assert 0.05 < reported < 0.55, (
         f"the 409 must report the remaining budget, not the original 0.6s: {reported}"
     )
 
