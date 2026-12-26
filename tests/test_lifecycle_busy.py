@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import time
 from collections.abc import AsyncIterator, Iterator
@@ -182,7 +183,7 @@ def strata_surface(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:
 
 
 @pytest.fixture
-def basalt_surface(monkeypatch: pytest.MonkeyPatch) -> None:
+def basalt_surface(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """A basalt surface that would start here, minus the engine itself.
 
     The installation and the port probes are answered for the test: the subject
@@ -198,6 +199,26 @@ def basalt_surface(monkeypatch: pytest.MonkeyPatch) -> None:
     # only the idle clock is reset here.
     monkeypatch.setattr(basalt_mod, "_last_use", None)
     monkeypatch.setattr(basalt_mod, "base_url", lambda: "http://127.0.0.1:11470")
+    # Alias validation reads the config before any probe; declare the aliases these
+    # tests request so the surface remains hermetic.
+    config = tmp_path / "basalt_config.json"
+    config.write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "models": [
+                    {"alias": "qwen4-35b-a3b", "model": "qwen4-35b-a3b.basalt"},
+                    {
+                        "alias": "qwen4-35b-a3b-abliterated",
+                        "model": "qwen4-35b-a3b-abliterated.basalt",
+                    },
+                ],
+                "server": {"host": "127.0.0.1", "port": 11470},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CARETAKER_BASALT_CONFIG", str(config))
 
     async def _not_serving() -> bool:
         return False

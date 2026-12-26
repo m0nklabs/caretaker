@@ -76,6 +76,7 @@ dying tree.
 | `basalt_foreign_engine` | the port answers but this caretaker has no handle on that tree | leave it alone; its model cannot be proven and it is not ours to kill |
 | `basalt_start_conflict` | a warm Strata engine (needs both cards), or an owned tree that is not ready yet | release the other engine first, or wait |
 | `basalt_not_configured` | binary, config, model file or port setting is unusable | fix the configuration |
+| `basalt_unknown_model` | the requested alias is not in the Basalt config's `models[].alias` entries | fix the alias, or add it to the config |
 | `basalt_not_ready` | the start, or a model switch's confirmation, exceeded `CARETAKER_BASALT_READY_TIMEOUT` (default 240 s) | read the returned tail or model; a failed start is stopped, not left behind |
 | `basalt_model_load_failed` | the running engine refused or failed `POST /v1/load` for the requested model | read the engine detail in the message; no success is reported |
 | `lifecycle_busy` | another lifecycle operation currently holds a lock this request needs — basalt's module lock, the Strata lock during the eviction, or the llama lifecycle lock (409 with `Retry-After`) | retry after the in-flight operation; it was not cancelled, and its wait was bounded by `CARETAKER_LIFECYCLE_WAIT_SECONDS` (caretaker#65) |
@@ -195,7 +196,12 @@ lifecycle lock a start takes is charged to the one admission budget, caretaker#6
 
 `POST /basalt/ensure` accepts an optional `{"model": "<alias>"}`. A `<alias>@basalt`
 suffix is normalised before comparing with the engine's aliases or calling its
-`POST /v1/load`. When the engine serves a different model the switch is made through
+`POST /v1/load`. The alias is validated against the config's `models[].alias`
+entries before the destructive preparation — Strata eviction, llama unload, orphan
+cleanup or spawn — so a misspelled model answers `basalt_unknown_model` while the
+host keeps its previously serving engine; a plain ensure without a model skips
+that check, and a missing/unreadable config keeps its `basalt_not_configured`
+refusal. When the engine serves a different model the switch is made through
 that engine endpoint — the router unloads (or parks) the old model before loading the
 requested one — and ensure waits for the requested alias to be the loaded one, bounded
 by `CARETAKER_BASALT_READY_TIMEOUT`. The same model, or no model, makes no load call.
