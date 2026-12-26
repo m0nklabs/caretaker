@@ -85,6 +85,13 @@ _NOT_READY_STATUSES = frozenset(
     {"loading", "starting", "initializing", "placing", "unloaded"}
 )
 
+#: Verdict from :func:`_refuse_impossible_start` for an owned, reachable router whose
+#: every ``/v1/models`` entry is positively ``unloaded``: the router holds its VRAM
+#: with no model loaded and is recoverable by one ``POST /v1/load`` on the same tree
+#: (caretaker#94 item 3). Callers branch on this value explicitly; ``True`` keeps
+#: meaning "already serving".
+_RECOVERABLE_OWNED_ROUTER = "recoverable_owned_router"
+
 TAIL_LINES = 200
 
 
@@ -415,6 +422,22 @@ def _status_verdict(payload: Any) -> bool | None:
         if normalised in _NOT_READY_STATUSES:
             saw_not_ready = True
     return False if saw_not_ready else None
+
+
+def _all_models_unloaded(payload: Any) -> bool:
+    """True when the router answers and *every* listed entry is positively ``unloaded``.
+
+    Deliberately narrower than ``_status_verdict(payload) is False``: a router that
+    says one entry is ``loading`` (or ``starting``, ``placing``, …) is allocating and
+    must keep the ``basalt_start_conflict`` refusal (E7). Only a complete listing in
+    which every entry positively reads ``unloaded`` is a warm router resting with no
+    model loaded — the one recoverable non-serving state (caretaker#94 item 3). An
+    empty, missing, non-dict or status-less entry is not that positive observation.
+    """
+    entries = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(entries, list) or not entries:
+        return False
+    return all(_status_value(entry) == "unloaded" for entry in entries)
 
 
 def _loaded_model_from_payload(payload: Any) -> str | None:
@@ -1531,7 +1554,58 @@ def _orphan_cleanup_due() -> bool:
     return _owns_engine and _process is not None and _process.returncode is not None
 
 
-async def _refuse_impossible_start(deadline: float | None = None) -> bool:
+async def _owned_router_verdict(deadline: float | None = None) -> bool | str | None:
+    """Classify an owned, running basalt tree from one readiness/recovery look.
+
+    ``None`` means this caretaker has no live owned tree (nothing to classify here).
+    ``True`` means the tree is positively serving its model. The
+    :data:`_RECOVERABLE_OWNED_ROUTER` sentinel means the router is reachable and every
+    ``/v1/models`` entry positively reports ``unloaded``: it owns its VRAM with no
+    model loaded, so the next ensure loads one through ``POST /v1/load`` on the same
+    tree instead of refusing (caretaker#94 item 3). Every other state — unreachable,
+    loading/starting/placing, an unreadable payload, or a readiness probe that ran out
+    of deadline — raises ``basalt_start_conflict``: starting a second tree while ours
+    may still be allocating is what E7 forbids.
+
+    The serving probe stays the existing ``_serving()`` call (the preflight/probe
+    seams tests and the spent-allowance path rely on); only when it says not-serving is
+    the raw listing read once more for the all-unloaded observation, both bounded by
+    the ensure deadline.
+    """
+    if not (_owns_engine and _process is not None and _process.returncode is None):
+        return None
+    serving = False
+    try:
+        serving = await _bounded_probe(_serving(), deadline, "readiness probe")
+    except BasaltLifecycleError:
+        # Inconclusive: the deadline is gone, so treat it as not serving.
+        serving = False
+    if serving:
+        return True
+    recoverable = False
+    try:
+        payload = await _bounded_probe(
+            _models_payload(), deadline, "recovery probe"
+        )
+        recoverable = _all_models_unloaded(payload)
+    except BasaltLifecycleError:
+        recoverable = False
+    if recoverable:
+        return _RECOVERABLE_OWNED_ROUTER
+    # We hold a tree that is not ready (still loading, or wedged). Starting a
+    # second one is the one thing E7 says must never happen: that tree is at its
+    # peak.
+    raise BasaltLifecycleError(
+        "this caretaker already owns a basalt tree that is not ready yet; "
+        "wait for it or release it — starting a second engine now would compete "
+        "with one that is still allocating",
+        code=CODE_START_CONFLICT,
+    )
+
+
+async def _refuse_impossible_start(
+    deadline: float | None = None,
+) -> bool | str:
     """Refuse a start that cannot work, touching no other engine.
 
     Runs under ``_lock`` and before any admission: a launch spec that cannot work, a
@@ -1553,34 +1627,22 @@ async def _refuse_impossible_start(deadline: float | None = None) -> bool:
     refusing a tree that is in fact serving its model as ``basalt_start_conflict`` is
     wrong (caretaker#65 review 15). The probe is bounded by the wake deadline, so a
     hanging ``/v1/models`` on our own tree can delay a busy answer up to that deadline
-    — the trade-off the reviewer named.
+    — the trade-off the reviewer named. The same classification returns the recoverable
+    sentinel for an owned router whose every entry is positively ``unloaded`` instead of
+    refusing it (caretaker#94 item 3); only that positively observed state is
+    recoverable, any loading/starting/unreachable/unreadable tree still raises.
 
     Returns ``True`` when an owned tree turned out to be serving after all: the caller
     must then answer idempotently and must NOT take the llama reservation or stop
-    Strata (caretaker#65 review 17). ``False`` means "nothing here proves the engine is
-    already serving".
+    Strata (caretaker#65 review 17). Returns :data:`_RECOVERABLE_OWNED_ROUTER` when the
+    owned tree is a reachable router with every model positively ``unloaded``: the
+    caller must then load a model on that same tree (``POST /v1/load``) and likewise
+    must NOT reserve llama, stop Strata or spawn a second tree (caretaker#94 item 3).
+    ``False`` means "nothing here proves the engine is already serving or recoverable".
     """
-    if _owns_engine and _process is not None and _process.returncode is None:
-        serving = False
-        try:
-            serving = await _bounded_probe(
-                _serving(), deadline, "readiness probe"
-            )
-        except BasaltLifecycleError:
-            # Inconclusive: the deadline is gone, so treat it as not serving and let the
-            # owned-tree refusal speak.
-            serving = False
-        if not serving:
-            # We hold a tree that is not ready (still loading, or wedged). Starting a
-            # second one is the one thing E7 says must never happen: that tree is at its
-            # peak.
-            raise BasaltLifecycleError(
-                "this caretaker already owns a basalt tree that is not ready yet; "
-                "wait for it or release it — starting a second engine now would compete "
-                "with one that is still allocating",
-                code=CODE_START_CONFLICT,
-            )
-        return True
+    verdict = await _owned_router_verdict(deadline)
+    if verdict is not None:
+        return verdict
     if not _orphan_cleanup_due() and await _bounded_probe(
         _port_answers(), deadline, "port probe"
     ):
@@ -1700,9 +1762,12 @@ async def _evicted_for_start(
         # Persistent refusals before any admission and before the stop: an impossible
         # start must not evict Strata, and `busy` must not hide it. ``True`` means our
         # own tree serves after all — the spent-allowance path can only learn that here —
-        # so the reservations and the stop are skipped entirely and the body answers it
-        # idempotently (caretaker#65 review 17).
-        if await _refuse_impossible_start(deadline):
+        # and the recoverable sentinel means our own reachable router rests with every
+        # model `unloaded`; in both cases the reservations and the stop are skipped
+        # entirely and the body answers idempotently or loads a model on that tree
+        # (caretaker#65 review 17, caretaker#94 item 3).
+        verdict = await _refuse_impossible_start(deadline)
+        if verdict is True or verdict == _RECOVERABLE_OWNED_ROUTER:
             await _close_strata()
             yield None
             return
@@ -1772,6 +1837,16 @@ async def ensure_basalt(
     A requested alias that is not one of the config's ``models[].alias`` entries is
     refused with ``basalt_unknown_model`` before any probe, eviction, llama unload or
     spawn, so a misspelled model cannot cost the host its previously serving engine.
+
+    An owned tree that is alive and reachable while ``/v1/models`` reports every entry
+    positively ``unloaded`` (the state a failed warm ``POST /v1/load`` leaves behind)
+    is loaded on that same router through its own ``POST /v1/load`` instead of being
+    refused as ``basalt_start_conflict``: no second spawn, no llama unload and no
+    Strata eviction (caretaker#94 item 3). With ``model`` given that alias is loaded;
+    with no ``model`` only a config declaring exactly one alias is loaded, and several
+    (or zero) aliases keep the typed start conflict because there is no unambiguous
+    choice. Any other owned-tree state (unreachable, loading/starting, unreadable
+    payload) keeps the ``basalt_start_conflict`` refusal.
     """
     global _owns_engine, _last_use, _ready, _process, _capture_task
     global _pgid, _anchor_seen, _launch_version, _launch_version_known
@@ -1835,10 +1910,15 @@ async def ensure_basalt(
         # still before anything destructive, so a state change cannot unload llama or
         # spawn for a start that is impossible right now (caretaker#65 review 10). The
         # port refusal stays deferred when our own orphan is due, exactly as in the
-        # preflight. ``True`` means the engine answers after all — nobody may unload
-        # llama or start a second tree for that.
-        if await _refuse_impossible_start(deadline):
+        # preflight. ``True`` means the owned engine serves after all; the recoverable
+        # sentinel means it is a reachable router with every model `unloaded` — in
+        # both cases nobody may unload llama, stop Strata or start a second tree
+        # (caretaker#94 item 3 routes the latter into a `/v1/load` on that router).
+        verdict = await _refuse_impossible_start(deadline)
+        if verdict is True:
             return await _serve_idempotently(target, deadline, budget_seconds)
+        if verdict == _RECOVERABLE_OWNED_ROUTER:
+            return await _recover_owned_router(target, deadline, budget_seconds)
         async with contextlib.AsyncExitStack() as exits:
             unload = reserved_unload
             orphan = _orphan_cleanup_due()
@@ -1856,7 +1936,17 @@ async def ensure_basalt(
             if _owns_engine and _process is not None:
                 # The post-cleanup guard: the orphan case above must leave no owned tree
                 # behind, and one that is still running refuses the start (E7). The other
-                # persistent refusals ran under `_lock` before any admission.
+                # persistent refusals ran under `_lock` before any admission. Classify
+                # the tree the same way as the refusal above so an owned router that
+                # still turned out to serve, or to rest with every model `unloaded`, is
+                # answered or recovered instead of refused (caretaker#94 item 3).
+                verdict = await _owned_router_verdict(deadline)
+                if verdict is True:
+                    return await _serve_idempotently(target, deadline, budget_seconds)
+                if verdict == _RECOVERABLE_OWNED_ROUTER:
+                    return await _recover_owned_router(
+                        target, deadline, budget_seconds
+                    )
                 raise BasaltLifecycleError(
                     "this caretaker already owns a basalt tree that is not ready yet; "
                     "wait for it or release it — starting a second engine now would compete "
@@ -1867,8 +1957,16 @@ async def ensure_basalt(
             # The preflight could not call the port foreign while our own orphan was still
             # resident; with the cleanup done, the persistent refusals get their normal
             # order and answer it now.
-            if orphan and await _refuse_impossible_start(deadline):
-                return await _serve_idempotently(target, deadline, budget_seconds)
+            if orphan:
+                verdict = await _refuse_impossible_start(deadline)
+                if verdict is True:
+                    return await _serve_idempotently(
+                        target, deadline, budget_seconds
+                    )
+                if verdict == _RECOVERABLE_OWNED_ROUTER:
+                    return await _recover_owned_router(
+                        target, deadline, budget_seconds
+                    )
 
             await _refuse_if_strata_warm(deadline)
             if unload is None:
@@ -2004,6 +2102,71 @@ async def _serve_idempotently(
     return {"ok": True, **_snapshot(up=True, model=loaded)}
 
 
+async def _recover_owned_router(
+    target: str | None, deadline: float, budget_seconds: float
+) -> dict[str, Any]:
+    """Load a model on an owned router whose every listing entry is ``unloaded``.
+
+    The tree is already running and holds its VRAM, so the recovery is one
+    ``POST /v1/load`` on that same router: no spawn, no llama unload and no Strata
+    eviction (caretaker#94 item 3). The requested alias is loaded through
+    :func:`_switch_model`, which waits for the router to report it loaded, and the
+    final readiness probe is the same confirmation :func:`_select_model` uses after a
+    switch. A failed or timed-out load raises the existing typed codes and leaves the
+    router owned and alive for the next ensure to retry.
+
+    With no requested alias only a config that declares exactly one alias is
+    unambiguous enough to load that alias; zero or several configured aliases keep the
+    ``basalt_start_conflict`` refusal rather than inventing a model choice.
+    """
+    global _last_use, _ready
+    model = target
+    if model is None:
+        aliases = _configured_aliases()
+        if len(aliases) != 1:
+            configured = ", ".join(sorted(aliases)) if aliases else "no aliases"
+            raise BasaltLifecycleError(
+                "this caretaker owns a basalt router that is up with no model "
+                "loaded; request a model to load or release the router — "
+                f"refusing to choose among configured aliases ({configured})",
+                code=CODE_START_CONFLICT,
+            )
+        model = next(iter(aliases))
+    _last_use = time.monotonic()
+    await _switch_model(model, deadline=deadline)
+    loaded = await _confirm_switched_model(model, deadline, budget_seconds)
+    _last_use = time.monotonic()
+    _ready = True
+    logger.info("basalt: loaded %s on the owned router (%s)", loaded, base_url())
+    return {"ok": True, **_snapshot(up=True, model=loaded)}
+
+
+async def _confirm_switched_model(
+    target: str, deadline: float, budget_seconds: float
+) -> str:
+    """Confirm the requested alias is the loaded, ready one before the deadline."""
+    final_loaded, final_ready = await _bounded_model_probe(deadline)
+    if time.monotonic() >= deadline:
+        raise BasaltLifecycleError(
+            f"basalt reported a loaded model only after the {budget_seconds:g}s "
+            "budget expired",
+            code=CODE_NOT_READY,
+        )
+    if not final_ready:
+        raise BasaltLifecycleError(
+            f"basalt is no longer serving within the {budget_seconds:g}s budget: "
+            "the final model probe reported an unloaded or unreachable engine",
+            code=CODE_NOT_READY,
+        )
+    if final_loaded is not None and final_loaded != target:
+        raise BasaltLifecycleError(
+            f"basalt did not report model {target!r} after the switch "
+            f"(engine reports {final_loaded!r})",
+            code=CODE_NOT_READY,
+        )
+    return final_loaded if final_loaded is not None else target
+
+
 async def _select_model(
     target: str | None, deadline: float, budget_seconds: float
 ) -> str | None:
@@ -2030,26 +2193,7 @@ async def _select_model(
     if target is None or loaded == target:
         return loaded if loaded is not None else target
     await _switch_model(target, deadline=deadline)
-    final_loaded, final_ready = await _bounded_model_probe(deadline)
-    if time.monotonic() >= deadline:
-        raise BasaltLifecycleError(
-            f"basalt reported a loaded model only after the {budget_seconds:g}s "
-            "budget expired",
-            code=CODE_NOT_READY,
-        )
-    if not final_ready:
-        raise BasaltLifecycleError(
-            f"basalt is no longer serving within the {budget_seconds:g}s budget: "
-            "the final model probe reported an unloaded or unreachable engine",
-            code=CODE_NOT_READY,
-        )
-    if final_loaded is not None and final_loaded != target:
-        raise BasaltLifecycleError(
-            f"basalt did not report model {target!r} after the switch "
-            f"(engine reports {final_loaded!r})",
-            code=CODE_NOT_READY,
-        )
-    return final_loaded if final_loaded is not None else target
+    return await _confirm_switched_model(target, deadline, budget_seconds)
 
 
 async def _wait_until_ready(timeout: float | None = None) -> bool:

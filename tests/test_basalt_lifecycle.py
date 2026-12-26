@@ -356,7 +356,11 @@ async def test_second_start_while_the_first_tree_is_not_ready_is_refused(monkeyp
     async def no_serving():
         return False
 
+    async def loading():
+        return _payload("loading")
+
     monkeypatch.setattr(basalt_mod, "_serving", no_serving)
+    monkeypatch.setattr(basalt_mod, "_models_payload", loading)
     _patch_manager_admission(monkeypatch)
     basalt_mod._process = _FakeProcess()
     basalt_mod._owns_engine = True
@@ -4133,3 +4137,312 @@ def test_the_ensure_route_refuses_an_unknown_alias_with_a_typed_503(monkeypatch)
     assert body["error"] == "basalt_unknown_model"
     assert "no-such-alias" in body["message"]
     assert "qwen4-35b-a3b" in body["message"]
+
+
+# ── issue #94 item 3: recover an owned router whose every model is unloaded ──
+#
+# A failed warm ``POST /v1/load`` can leave an owned router alive with every
+# ``/v1/models`` entry ``unloaded``. The next ensure must load a model on that
+# same router through its own ``POST /v1/load`` — no second spawn, no llama
+# unload and no Strata eviction — instead of refusing ``basalt_start_conflict``.
+# Only that positively observed state is recoverable.
+
+
+def _forbid_recovery_destruction(monkeypatch) -> None:
+    """Fail the test if a recovery touches llama, Strata or a second spawn."""
+    from caretaker import strata as strata_mod
+
+    class _NoManager:
+        def __getattr__(self, name):
+            raise AssertionError(
+                f"recovery must not touch the llama manager ({name})"
+            )
+
+    async def no_spawn(*args, **kwargs):
+        raise AssertionError("recovery must not spawn a second basalt tree")
+
+    async def no_strata_stop():
+        raise AssertionError("recovery must not evict or release Strata")
+
+    monkeypatch.setattr(basalt_mod, "_manager", lambda: _NoManager())
+    monkeypatch.setattr(basalt_mod.asyncio, "create_subprocess_exec", no_spawn)
+    monkeypatch.setattr(basalt_mod, "_lock", asyncio.Lock())
+    monkeypatch.setattr(strata_mod, "_stop_locked", no_strata_stop)
+    monkeypatch.setattr(strata_mod, "_lifecycle_lock", asyncio.Lock())
+
+
+async def test_an_owned_unloaded_router_loads_the_requested_alias_and_reports_ready(
+    monkeypatch,
+):
+    """The issue's recoverable state: warm router, all entries unloaded, ensure(alias)."""
+    from caretaker import strata as strata_mod
+
+    state = await _owned_serving_engine(
+        monkeypatch,
+        [
+            ("qwen4-35b-a3b", "unloaded"),
+            ("qwen4-35b-a3b-abliterated", "unloaded"),
+        ],
+    )
+    process = basalt_mod._process
+    _forbid_recovery_destruction(monkeypatch)
+
+    # A warm Strata engine must survive a recovery on our own router: there is
+    # nothing to evict because the router already holds its VRAM.
+    async def warm_strata():
+        return {"up": True}
+
+    monkeypatch.setattr(strata_mod, "status_strata", warm_strata)
+    monkeypatch.setattr(basalt_mod, "_validate_launch", lambda: None)
+
+    result = await basalt_mod.ensure_basalt("qwen4-35b-a3b-abliterated")
+
+    assert result["ok"] is True
+    assert result["ready"] is True
+    assert result["model"] == "qwen4-35b-a3b-abliterated"
+    assert [model for model, _ in state["loads"]] == ["qwen4-35b-a3b-abliterated"]
+    assert state["loads"][0][1] > 0
+    assert {
+        entry["id"]: entry["status"]["value"] for entry in state["payload"]["data"]
+    } == {
+        "qwen4-35b-a3b": "unloaded",
+        "qwen4-35b-a3b-abliterated": "loaded",
+    }
+    assert basalt_mod._owns_engine is True
+    assert basalt_mod._process is process
+
+    snapshot = await basalt_mod.status_basalt()
+    assert snapshot["up"] is True
+    assert snapshot["ready"] is True
+    assert snapshot["owned"] is True
+    assert snapshot["model"] == "qwen4-35b-a3b-abliterated"
+
+
+async def test_a_failed_warm_load_leaves_the_router_owned_and_the_next_ensure_recovers(
+    monkeypatch,
+):
+    """The issue's exact scenario: failed /v1/load leaves all entries unloaded."""
+    state = await _owned_serving_engine(
+        monkeypatch,
+        [
+            ("qwen4-35b-a3b", "loaded"),
+            ("qwen4-35b-a3b-abliterated", "unloaded"),
+        ],
+    )
+    process = basalt_mod._process
+    attempted: list[str] = []
+
+    async def flaky_load(model, timeout):
+        attempted.append(model)
+        state["loads"].append((model, timeout))
+        if len(attempted) == 1:
+            # The router unloaded the old model before its attempt failed, so the
+            # tree is still alive and owned but no model is loaded any more.
+            for entry in state["payload"]["data"]:
+                entry["status"] = {"value": "unloaded"}
+            raise basalt_mod.BasaltLifecycleError(
+                f"basalt could not load model {model!r}: engine answered HTTP "
+                "500 (load failed)",
+                code=basalt_mod.CODE_MODEL_LOAD_FAILED,
+            )
+        for entry in state["payload"]["data"]:
+            entry["status"] = {
+                "value": "loaded" if entry["id"] == model else "unloaded"
+            }
+
+    monkeypatch.setattr(basalt_mod, "_engine_load", flaky_load)
+    _forbid_recovery_destruction(monkeypatch)
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        await basalt_mod.ensure_basalt("qwen4-35b-a3b-abliterated")
+
+    assert excinfo.value.code == basalt_mod.CODE_MODEL_LOAD_FAILED
+    assert basalt_mod._owns_engine is True
+    assert basalt_mod._process is process
+    assert all(
+        entry["status"]["value"] == "unloaded"
+        for entry in state["payload"]["data"]
+    )
+    failed_snapshot = await basalt_mod.status_basalt()
+    assert failed_snapshot["owned"] is True
+    assert failed_snapshot["up"] is True
+    assert failed_snapshot["ready"] is False
+    assert failed_snapshot["model"] is None
+
+    result = await basalt_mod.ensure_basalt("qwen4-35b-a3b-abliterated")
+
+    assert result["ok"] is True
+    assert result["ready"] is True
+    assert result["model"] == "qwen4-35b-a3b-abliterated"
+    assert attempted == ["qwen4-35b-a3b-abliterated", "qwen4-35b-a3b-abliterated"]
+    assert basalt_mod._owns_engine is True
+    assert basalt_mod._process is process
+    recovered = await basalt_mod.status_basalt()
+    assert recovered["up"] is True
+    assert recovered["ready"] is True
+    assert recovered["owned"] is True
+    assert recovered["model"] == "qwen4-35b-a3b-abliterated"
+
+
+@pytest.mark.parametrize(
+    "models",
+    [
+        [("qwen4-35b-a3b", "loading")],
+        [("qwen4-35b-a3b", "starting")],
+        [("qwen4-35b-a3b", "unloaded"), ("qwen4-35b-a3b-abliterated", "loading")],
+    ],
+    ids=["loading", "starting", "unloaded-and-loading"],
+)
+async def test_an_owned_router_that_is_loading_or_starting_is_still_refused(
+    monkeypatch, models
+):
+    """E7: only `every entry unloaded` is recoverable; allocating is not."""
+    state = await _owned_serving_engine(monkeypatch, models)
+    process = basalt_mod._process
+    _forbid_recovery_destruction(monkeypatch)
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        await basalt_mod.ensure_basalt("qwen4-35b-a3b")
+
+    assert excinfo.value.code == basalt_mod.CODE_START_CONFLICT
+    assert state["loads"] == []
+    assert basalt_mod._owns_engine is True
+    assert basalt_mod._process is process
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        None,
+        {"object": "list", "data": []},
+        {"object": "list", "data": [{"id": "qwen4-35b-a3b", "object": "model"}]},
+        _multi_payload(
+            [("qwen4-35b-a3b", "unloaded"), ("qwen4-35b-a3b-abliterated", "unreadable")]
+        ),
+    ],
+    ids=["unreachable", "empty-listing", "statusless-entry", "unreadable-entry"],
+)
+async def test_an_unreachable_or_unreadable_owned_router_is_still_refused(
+    monkeypatch, payload
+):
+    """Without the positive all-unloaded observation, the start conflict stands."""
+    state = await _owned_serving_engine(
+        monkeypatch, [("qwen4-35b-a3b", "unloaded")]
+    )
+    state["payload"] = payload
+    process = basalt_mod._process
+    _forbid_recovery_destruction(monkeypatch)
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        await basalt_mod.ensure_basalt("qwen4-35b-a3b")
+
+    assert excinfo.value.code == basalt_mod.CODE_START_CONFLICT
+    assert state["loads"] == []
+    assert basalt_mod._owns_engine is True
+    assert basalt_mod._process is process
+
+
+async def test_a_plain_ensure_on_a_recoverable_router_refuses_ambiguous_aliases(
+    monkeypatch,
+):
+    """No requested model and several configured aliases: do not invent a choice."""
+    state = await _owned_serving_engine(
+        monkeypatch,
+        [
+            ("qwen4-35b-a3b", "unloaded"),
+            ("qwen4-35b-a3b-abliterated", "unloaded"),
+        ],
+    )
+    process = basalt_mod._process
+    _forbid_recovery_destruction(monkeypatch)
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        await basalt_mod.ensure_basalt()
+
+    assert excinfo.value.code == basalt_mod.CODE_START_CONFLICT
+    assert "request a model to load" in str(excinfo.value)
+    assert "qwen4-35b-a3b" in str(excinfo.value)
+    assert state["loads"] == []
+    assert basalt_mod._owns_engine is True
+    assert basalt_mod._process is process
+
+
+async def test_a_plain_ensure_recovers_a_router_with_one_configured_alias(
+    monkeypatch, tmp_path
+):
+    """One configured alias is unambiguous: the plain ensure loads that alias."""
+    config = _write_config(tmp_path / "single_alias.json", aliases=("only-alias",))
+    monkeypatch.setenv("CARETAKER_BASALT_CONFIG", str(config))
+    state = await _owned_serving_engine(monkeypatch, [("only-alias", "unloaded")])
+    process = basalt_mod._process
+    _forbid_recovery_destruction(monkeypatch)
+
+    result = await basalt_mod.ensure_basalt()
+
+    assert result["ok"] is True
+    assert result["ready"] is True
+    assert result["model"] == "only-alias"
+    assert [model for model, _ in state["loads"]] == ["only-alias"]
+    assert basalt_mod._owns_engine is True
+    assert basalt_mod._process is process
+
+
+async def test_recovery_with_a_zero_wait_budget_does_not_become_a_conflict(
+    monkeypatch,
+):
+    """A spent admission allowance still recovers: no lock or llama wait is needed."""
+    from caretaker import strata as strata_mod
+
+    state = await _owned_serving_engine(
+        monkeypatch,
+        [
+            ("qwen4-35b-a3b", "unloaded"),
+            ("qwen4-35b-a3b-abliterated", "unloaded"),
+        ],
+    )
+    process = basalt_mod._process
+    _forbid_recovery_destruction(monkeypatch)
+
+    async def down():
+        return {"up": False}
+
+    monkeypatch.setattr(strata_mod, "status_strata", down)
+
+    result = await basalt_mod.ensure_basalt(
+        "qwen4-35b-a3b-abliterated", wait_budget=0
+    )
+
+    assert result["ok"] is True
+    assert result["ready"] is True
+    assert result["model"] == "qwen4-35b-a3b-abliterated"
+    assert [model for model, _ in state["loads"]] == ["qwen4-35b-a3b-abliterated"]
+    assert basalt_mod._owns_engine is True
+    assert basalt_mod._process is process
+
+
+async def test_recovery_with_an_exhausted_wake_deadline_refuses_not_ready_untouched(
+    monkeypatch,
+):
+    """An expired ensure deadline refuses honestly before any eviction or load."""
+    from caretaker import strata as strata_mod
+
+    state = await _owned_serving_engine(
+        monkeypatch, [("qwen4-35b-a3b", "unloaded")]
+    )
+    process = basalt_mod._process
+    _forbid_recovery_destruction(monkeypatch)
+
+    async def warm_strata():
+        return {"up": True}
+
+    monkeypatch.setattr(strata_mod, "status_strata", warm_strata)
+    monkeypatch.setattr(basalt_mod, "_validate_launch", lambda: None)
+    monkeypatch.setattr(basalt_mod, "ready_timeout", lambda: 0.0)
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        await basalt_mod.ensure_basalt("qwen4-35b-a3b")
+
+    assert excinfo.value.code == basalt_mod.CODE_NOT_READY
+    assert state["loads"] == []
+    assert basalt_mod._owns_engine is True
+    assert basalt_mod._process is process
