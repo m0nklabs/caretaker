@@ -62,6 +62,7 @@ CODE_STOP_FAILED = "basalt_stop_failed"
 CODE_FOREIGN_ENGINE = "basalt_foreign_engine"
 CODE_NOT_READY = "basalt_not_ready"
 CODE_MODEL_LOAD_FAILED = "basalt_model_load_failed"
+CODE_UNKNOWN_MODEL = "basalt_unknown_model"
 
 #: Supervisor output anchors. ``ready`` means "the HTTP server is up", which is
 #: *not* readiness; ``kv`` is printed after the weights are resident and the KV
@@ -235,6 +236,26 @@ def _config_document() -> dict[str, Any]:
             f"basalt config {path} must hold an object", code=CODE_NOT_CONFIGURED
         )
     return document
+
+
+def _configured_aliases() -> set[str]:
+    """The model aliases the Basalt config declares, for a refusal before any eviction.
+
+    ``models`` is a list of entries; a malformed entry is skipped rather than
+    failing the whole check. Only an unreadable or invalid config raises, through
+    ``_config_document()``, as ``basalt_not_configured``.
+    """
+    models = _config_document().get("models")
+    if not isinstance(models, list):
+        return set()
+    aliases: set[str] = set()
+    for entry in models:
+        if not isinstance(entry, dict):
+            continue
+        alias = entry.get("alias")
+        if isinstance(alias, str) and alias.strip():
+            aliases.add(alias.strip())
+    return aliases
 
 
 def base_url() -> str:
@@ -1747,6 +1768,10 @@ async def ensure_basalt(
     model to be the loaded one, bounded by the ensure's shared deadline
     (``CARETAKER_BASALT_READY_TIMEOUT`` from entry). The same model (or no model) is a
     no-op.
+
+    A requested alias that is not one of the config's ``models[].alias`` entries is
+    refused with ``basalt_unknown_model`` before any probe, eviction, llama unload or
+    spawn, so a misspelled model cannot cost the host its previously serving engine.
     """
     global _owns_engine, _last_use, _ready, _process, _capture_task
     global _pgid, _anchor_seen, _launch_version, _launch_version_known
@@ -1757,6 +1782,18 @@ async def ensure_basalt(
     budget_seconds = ready_timeout()
     deadline = time.monotonic() + budget_seconds
     target = _normalise_model(model)
+    if target is not None:
+        aliases = _configured_aliases()
+        if target not in aliases:
+            detail = (
+                "configured aliases: " + ", ".join(sorted(aliases))
+                if aliases
+                else "no aliases are configured"
+            )
+            raise BasaltLifecycleError(
+                f"basalt model {target!r} is not configured; {detail}",
+                code=CODE_UNKNOWN_MODEL,
+            )
     budget = AdmissionBudget(wait_budget, operation="ensure_basalt")
     # Both admissions come first (strata's lock, then this module's — the only order
     # that cannot deadlock), because the strata eviction is destructive.

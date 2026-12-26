@@ -594,6 +594,8 @@ async def basalt_ensure_route(request: Request) -> JSONResponse:
     ``POST /v1/load`` to switch (the router unloads the old model first) and waits
     for the requested model to be the loaded one within the readiness budget; an
     ``@basalt`` suffix is normalised. The same model, or no model, is idempotent.
+    An alias the Basalt config does not declare is refused with ``503
+    basalt_unknown_model`` before any probe, eviction or unload.
 
     A cold start still unloads llama-server first (exclusive), so its wait on every
     lifecycle lock it needs — Strata's, this module's and llama's — is bounded by

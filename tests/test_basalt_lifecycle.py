@@ -56,7 +56,7 @@ class _FakeProcess:
 
 
 @pytest.fixture(autouse=True)
-def _fresh_state(monkeypatch):
+def _fresh_state(monkeypatch, tmp_path):
     """Reset the module between tests; nothing here may leak across them."""
     basalt_mod._process = None
     basalt_mod._pgid = None
@@ -75,12 +75,44 @@ def _fresh_state(monkeypatch):
     # config is covered separately, so the fixtures here fix it instead of shipping a
     # config file that would hide a derivation bug behind test data.
     monkeypatch.setattr(basalt_mod, "base_url", lambda: "http://127.0.0.1:11470")
+    # Alias validation reads the config before any probe, so the hermetic default
+    # declares the aliases the existing ensure tests request. Tests that exercise
+    # config discovery or a missing config set CARETAKER_BASALT_CONFIG themselves.
+    config = _write_config(tmp_path / "basalt_config.json")
+    monkeypatch.setenv("CARETAKER_BASALT_CONFIG", str(config))
     yield
     basalt_mod._process = None
     basalt_mod._pgid = None
     basalt_mod._anchor_seen = False
     basalt_mod._owns_engine = False
     basalt_mod._tail.clear()
+
+
+_CONFIG_ALIASES = (
+    "qwen4-35b-a3b",
+    "qwen4-35b-a3b-abliterated",
+    "nemochonk-nano-95b-a7b-heretic",
+)
+
+
+def _write_config(
+    path: Path, *, aliases: tuple[str, ...] = _CONFIG_ALIASES, models: list | None = None
+) -> Path:
+    """Write a Basalt config declaring ``aliases``; return its path."""
+    entries = [{"alias": alias, "model": f"{alias}.basalt"} for alias in aliases]
+    if models:
+        entries.extend(models)
+    path.write_text(
+        json.dumps(
+            {
+                "version": 2,
+                "models": entries,
+                "server": {"host": "127.0.0.1", "port": 11470},
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
 
 
 def _payload(status: str | None) -> dict:
@@ -724,7 +756,12 @@ async def test_an_invalid_timeout_is_refused_before_anything_is_spawned(tmp_path
     model.write_text("", encoding="utf-8")
     config = tmp_path / "basalt_config.json"
     config.write_text(
-        json.dumps({"models": [{"model": str(model)}], "server": {"host": "127.0.0.1", "port": 11470}}),
+        json.dumps(
+            {
+                "models": [{"alias": "qwen4-35b-a3b", "model": str(model)}],
+                "server": {"host": "127.0.0.1", "port": 11470},
+            }
+        ),
         encoding="utf-8",
     )
     site_packages = tmp_path / "python3.14" / "site-packages"
@@ -3836,3 +3873,263 @@ async def test_a_cold_slow_health_probe_is_bounded_and_drains_the_tree(monkeypat
     assert basalt_mod._owns_engine is False
     assert basalt_mod._process is None
     assert state.get("loads", []) == []
+
+
+# ── issue #94 item 2: validate the alias before the destructive preparation ──
+#
+# An ensure for an alias the config does not declare used to evict a warm Strata
+# engine, unload llama-server and start a tree, only to discover the typo through
+# /v1/load and stop the new tree — leaving the host without its previous engine.
+
+
+async def test_an_unknown_alias_is_refused_before_any_probe_eviction_or_unload(
+    monkeypatch,
+):
+    """A misspelled alias costs no warm Strata engine and no llama process."""
+    touched: list[str] = []
+    from caretaker import strata as strata_mod
+
+    async def status_strata():
+        touched.append("strata_probe")
+        return {"up": True}
+
+    @contextlib.asynccontextmanager
+    async def admit_release(wait_budget=None):
+        touched.append("strata_admit")
+
+        async def _release() -> dict:
+            touched.append("strata_release")
+            return {"ok": True}
+
+        yield _release
+
+    monkeypatch.setattr(strata_mod, "status_strata", status_strata)
+    monkeypatch.setattr(strata_mod, "admit_release", admit_release)
+
+    class _Manager:
+        def admit_unload(self, *, wait_budget=None):
+            class _Admission:
+                async def __aenter__(self):
+                    touched.append("llama_admit")
+
+                    async def _unload() -> None:
+                        touched.append("llama_unload")
+
+                    return _unload
+
+                async def __aexit__(self, *_exc: object) -> None:
+                    return None
+
+            return _Admission()
+
+        async def unload(self, *, wait_budget=None) -> None:
+            touched.append("llama_unload")
+
+    monkeypatch.setattr(basalt_mod, "_manager", lambda: _Manager())
+
+    async def probe():
+        touched.append("serving_probe")
+        return False
+
+    async def spawn(*args, **kwargs):
+        touched.append("spawn")
+        raise AssertionError("an unknown alias must never spawn a tree")
+
+    async def engine_load(*args, **kwargs):
+        touched.append("engine_load")
+
+    async def models_payload():
+        touched.append("models_payload")
+
+    monkeypatch.setattr(basalt_mod, "_serving", probe)
+    monkeypatch.setattr(basalt_mod, "_port_answers", probe)
+    monkeypatch.setattr(basalt_mod, "_models_payload", models_payload)
+    monkeypatch.setattr(basalt_mod, "_engine_load", engine_load)
+    monkeypatch.setattr(
+        basalt_mod, "_validate_launch", lambda: touched.append("validate_launch")
+    )
+    monkeypatch.setattr(basalt_mod.asyncio, "create_subprocess_exec", spawn)
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        await basalt_mod.ensure_basalt("no-such-alias")
+
+    assert excinfo.value.code == basalt_mod.CODE_UNKNOWN_MODEL
+    assert excinfo.value.code == "basalt_unknown_model"
+    assert "no-such-alias" in str(excinfo.value)
+    assert "qwen4-35b-a3b" in str(excinfo.value)
+    assert touched == [], f"nothing may be touched: {touched}"
+    assert basalt_mod._lock.locked() is False
+    assert basalt_mod._owns_engine is False
+    assert basalt_mod._process is None
+
+
+async def test_an_unknown_alias_leaves_an_owned_serving_engine_untouched(monkeypatch):
+    """The served model stays loaded: no /v1/load, no stop, no restart."""
+    state = await _owned_serving_engine(
+        monkeypatch,
+        [
+            ("qwen4-35b-a3b", "loaded"),
+            ("qwen4-35b-a3b-abliterated", "unloaded"),
+        ],
+    )
+    monkeypatch.setattr(basalt_mod, "ready_timeout", lambda: 0.05)
+    process = basalt_mod._process
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        await basalt_mod.ensure_basalt("no-such-alias")
+
+    assert excinfo.value.code == basalt_mod.CODE_UNKNOWN_MODEL
+    assert state["loads"] == []
+    assert {
+        entry["id"]: entry["status"]["value"] for entry in state["payload"]["data"]
+    } == {
+        "qwen4-35b-a3b": "loaded",
+        "qwen4-35b-a3b-abliterated": "unloaded",
+    }
+    assert basalt_mod._owns_engine is True
+    assert basalt_mod._process is process
+
+
+async def test_a_known_alias_and_its_basalt_suffix_still_ensure_and_switch(monkeypatch):
+    """The validated path keeps the pre-existing idempotent and switch behaviour."""
+    state = await _owned_serving_engine(
+        monkeypatch,
+        [
+            ("qwen4-35b-a3b", "loaded"),
+            ("qwen4-35b-a3b-abliterated", "unloaded"),
+        ],
+    )
+
+    same = await basalt_mod.ensure_basalt("qwen4-35b-a3b@basalt")
+    assert same["ok"] is True
+    assert same["model"] == "qwen4-35b-a3b"
+    assert state["loads"] == []
+
+    switched = await basalt_mod.ensure_basalt("qwen4-35b-a3b-abliterated@basalt")
+    assert switched["ok"] is True
+    assert switched["model"] == "qwen4-35b-a3b-abliterated"
+    assert [model for model, _ in state["loads"]] == ["qwen4-35b-a3b-abliterated"]
+
+
+async def test_an_alias_from_the_config_document_is_accepted(tmp_path, monkeypatch):
+    """The config is the source: adding an alias entry makes it requestable."""
+    config = _write_config(
+        tmp_path / "custom_config.json",
+        aliases=("qwen4-35b-a3b",),
+        models=[{"alias": "fresh-alias", "model": "fresh-alias.basalt"}],
+    )
+    monkeypatch.setenv("CARETAKER_BASALT_CONFIG", str(config))
+    state = await _owned_serving_engine(
+        monkeypatch,
+        [
+            ("qwen4-35b-a3b", "loaded"),
+            ("fresh-alias", "unloaded"),
+        ],
+    )
+
+    result = await basalt_mod.ensure_basalt("fresh-alias")
+
+    assert result["ok"] is True
+    assert result["model"] == "fresh-alias"
+    assert [model for model, _ in state["loads"]] == ["fresh-alias"]
+
+
+async def test_an_alias_absent_from_the_config_document_is_refused(
+    tmp_path, monkeypatch
+):
+    """An alias the config does not declare is refused, even one used elsewhere."""
+    config = _write_config(
+        tmp_path / "custom_config.json", aliases=("qwen4-35b-a3b",)
+    )
+    monkeypatch.setenv("CARETAKER_BASALT_CONFIG", str(config))
+    state = await _owned_serving_engine(
+        monkeypatch,
+        [
+            ("qwen4-35b-a3b", "loaded"),
+            ("qwen4-35b-a3b-abliterated", "unloaded"),
+        ],
+    )
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        await basalt_mod.ensure_basalt("qwen4-35b-a3b-abliterated")
+
+    assert excinfo.value.code == basalt_mod.CODE_UNKNOWN_MODEL
+    assert "configured aliases: qwen4-35b-a3b" in str(excinfo.value)
+    assert state["loads"] == []
+    assert basalt_mod._configured_aliases() == {"qwen4-35b-a3b"}
+
+
+async def test_a_model_on_an_unconfigured_host_stays_basalt_not_configured(
+    monkeypatch,
+):
+    """A missing config keeps its existing typed refusal, before any probe."""
+    monkeypatch.setenv("CARETAKER_BASALT_CONFIG", "/nonexistent/basalt_config.json")
+    touched: list[str] = []
+
+    async def probe():
+        touched.append("probe")
+        return False
+
+    monkeypatch.setattr(basalt_mod, "_serving", probe)
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        await basalt_mod.ensure_basalt("qwen4-35b-a3b")
+
+    assert excinfo.value.code == basalt_mod.CODE_NOT_CONFIGURED
+    assert excinfo.value.code == "basalt_not_configured"
+    assert touched == []
+
+
+def test_configured_aliases_reads_only_non_empty_string_aliases(tmp_path, monkeypatch):
+    config = tmp_path / "basalt_config.json"
+    config.write_text(
+        json.dumps(
+            {
+                "models": [
+                    {"alias": "good-alias", "model": "a.basalt"},
+                    {"alias": "  padded  ", "model": "b.basalt"},
+                    "not-a-dict",
+                    {"model": "no-alias"},
+                    {"alias": ""},
+                    {"alias": "   "},
+                    {"alias": 7},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CARETAKER_BASALT_CONFIG", str(config))
+
+    assert basalt_mod._configured_aliases() == {"good-alias", "padded"}
+
+    malformed = tmp_path / "malformed_config.json"
+    malformed.write_text(
+        json.dumps({"models": {"alias": "not-a-list"}}), encoding="utf-8"
+    )
+    monkeypatch.setenv("CARETAKER_BASALT_CONFIG", str(malformed))
+    assert basalt_mod._configured_aliases() == set()
+
+
+def test_configured_aliases_raises_not_configured_for_a_missing_config(monkeypatch):
+    monkeypatch.setenv("CARETAKER_BASALT_CONFIG", "/nonexistent/basalt_config.json")
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        basalt_mod._configured_aliases()
+
+    assert excinfo.value.code == basalt_mod.CODE_NOT_CONFIGURED
+
+
+def test_the_ensure_route_refuses_an_unknown_alias_with_a_typed_503(monkeypatch):
+    monkeypatch.setenv("CARETAKER_KEY", "test-secret")
+
+    response = TestClient(server.app).post(
+        "/basalt/ensure",
+        headers={"Authorization": "Bearer test-secret"},
+        json={"model": "no-such-alias"},
+    )
+
+    assert response.status_code == 503
+    body = response.json()
+    assert body["error"] == "basalt_unknown_model"
+    assert "no-such-alias" in body["message"]
+    assert "qwen4-35b-a3b" in body["message"]
