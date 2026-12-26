@@ -74,7 +74,7 @@ dying tree.
 | code | when | what the caller should do |
 |---|---|---|
 | `basalt_foreign_engine` | the port answers but this caretaker has no handle on that tree | leave it alone; its model cannot be proven and it is not ours to kill |
-| `basalt_start_conflict` | a warm Strata engine (needs both cards), or an owned tree that is not ready yet | release the other engine first, or wait |
+| `basalt_start_conflict` | a warm Strata engine (needs both cards), or an owned tree that is not ready yet — except an owned, reachable router whose every listed model is positively `unloaded`, which the next ensure loads in place through `/v1/load` (caretaker#94 item 3) | release the other engine first, or wait; request a configured model to recover an empty router |
 | `basalt_not_configured` | binary, config, model file or port setting is unusable | fix the configuration |
 | `basalt_unknown_model` | the requested alias is not in the Basalt config's `models[].alias` entries | fix the alias, or add it to the config |
 | `basalt_not_ready` | the start, or a model switch's confirmation, exceeded `CARETAKER_BASALT_READY_TIMEOUT` (default 240 s) | read the returned tail or model; a failed start is stopped, not left behind |
@@ -89,7 +89,7 @@ caretaker is now explicit:
 
 | request | what happens to the other engine |
 |---|---|
-| `POST /basalt/ensure` | unloads `llama-server` first; a warm Strata engine is refused with `basalt_start_conflict` (Strata needs both cards) |
+| `POST /basalt/ensure` | a cold start unloads `llama-server` first; a warm Strata engine is refused with `basalt_start_conflict` (Strata needs both cards); recovery on an owned router with no loaded model loads through `/v1/load` without unloading llama or evicting Strata (caretaker#94 item 3) |
 | `POST /strata/ensure` | unloads `llama-server` and evicts a warm Basalt engine first (caretaker#54, #75) |
 | `POST /ensure` (llama) | for an owned, launchable llama entry: decides both peer refusals read-only first, then stops an owned Strata engine and since caretaker#97 an owned **Basalt** engine before the load; refuses a foreign or unreadable engine without touching the other |
 
@@ -186,7 +186,7 @@ everything else beside it — `<root>/bin/basalt`, `<root>/basalt_config.json`,
 | route | purpose |
 |---|---|
 | `GET /basalt/status` | readiness, ownership, pid, the model actually loaded, idle timer, last output lines |
-| `POST /basalt/ensure` | start if not serving, or switch a serving engine to `{"model": …}`; idempotent for the same model or no model |
+| `POST /basalt/ensure` | start if not serving, switch a serving engine to `{"model": …}`, or load a model on an owned router whose every entry is `unloaded`; idempotent for the same model or no model |
 | `POST /basalt/release` | stop the owned tree, verify the port is closed |
 
 All three require the caretaker key. Lifecycle refusals are `503` with a flat
@@ -205,6 +205,20 @@ refusal. When the engine serves a different model the switch is made through
 that engine endpoint — the router unloads (or parks) the old model before loading the
 requested one — and ensure waits for the requested alias to be the loaded one, bounded
 by `CARETAKER_BASALT_READY_TIMEOUT`. The same model, or no model, makes no load call.
+An owned tree that is alive and reachable while **every** `/v1/models` entry positively
+reads `unloaded` — the state a failed warm `POST /v1/load` can leave behind — is not
+refused as `basalt_start_conflict`: ensure loads a model on that same router through its
+own `POST /v1/load` and waits for the requested alias to be the loaded one within the
+same deadline. With a model requested that alias is loaded; with no model, only a config
+declaring exactly one alias is loaded (zero or several aliases keep
+`basalt_start_conflict`, because choosing among them would be a guess). Recovery reuses
+the owned tree — no second spawn, no `llama-server` unload and no Strata eviction —
+because the router already holds its VRAM. A failed or timed-out recovery load answers
+the existing typed `basalt_model_load_failed` / `basalt_not_ready` and leaves the router
+owned so the next ensure can retry. Every other owned-tree state — unreachable,
+`loading`/`starting`/`placing`, or an unreadable listing — still refuses
+`basalt_start_conflict` (E7: never start a second tree while ours may still be
+allocating).
 `GET /basalt/status` reports under `model` the alias the live `/v1/models` payload (or
 `/health`) reports loaded, not the last requested name.
 
