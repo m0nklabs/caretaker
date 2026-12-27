@@ -1621,6 +1621,14 @@ async def _refuse_impossible_start(
     behind its llama admission, and the post-cleanup guard in the caller refuses only if
     it survives.
 
+    The orphan state is reconciled here, under the module lock, before it is classified
+    (caretaker#93 item 1): a launcher that exited with its group already gone is no
+    longer "orphan cleanup due", so the occupied-port probe runs and a foreign engine
+    refuses *before* the caller reserves llama or stops a warm Strata engine. A launcher
+    whose group still survives is left alone by the reconcile, keeps
+    ``_orphan_cleanup_due()`` true, and the port refusal stays deferred for the cleanup
+    path below.
+
     An owned tree that is *running* is probed before it is refused: the preflight that
     would normally have told us whether it serves is inconclusive when the allowance is
     spent (``CARETAKER_LIFECYCLE_WAIT_SECONDS=0`` and the documented "never queue"), and
@@ -1640,6 +1648,7 @@ async def _refuse_impossible_start(
     must NOT reserve llama, stop Strata or spawn a second tree (caretaker#94 item 3).
     ``False`` means "nothing here proves the engine is already serving or recoverable".
     """
+    _reconcile_exited_tree()
     verdict = await _owned_router_verdict(deadline)
     if verdict is not None:
         return verdict

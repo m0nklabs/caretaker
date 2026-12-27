@@ -222,6 +222,14 @@ allocating).
 `GET /basalt/status` reports under `model` the alias the live `/v1/models` payload (or
 `/health`) reports loaded, not the last requested name.
 
+Before any destructive preparation the preflight reconciles the orphan state under
+the basalt lifecycle lock: a launcher that exited with its process group already gone
+is dropped, so an occupied port is classified as `basalt_foreign_engine` before the
+llama unload is reserved or a warm Strata engine is stopped (caretaker#93 item 1).
+Only a launcher whose group still survives keeps the orphan cleanup due; its port
+refusal stays deferred until the cleanup has stopped the tree, and the preflight asks
+the port again afterwards.
+
 All ensures are serialised by the basalt lifecycle lock. Admission is fail-fast: a
 concurrent ensure that cannot take a lifecycle lock within its budget answers
 `409 lifecycle_busy`
@@ -257,7 +265,9 @@ when `/health` names no model), while an unloaded or unreachable final payload a
   no caller is left to release it.
 - A crashed launcher whose group is gone is dropped on the next ensure instead of
   blocking it; a crashed launcher whose group survives is stopped first, never
-  forgotten.
+  forgotten. The orphan state is reconciled under the lifecycle lock before the
+  preflight classifies it, so a foreign engine on the port refuses before any Strata
+  eviction or llama reservation (caretaker#93 item 1).
 - Basalt serves the models its own config declares; `/basalt/ensure` selects one of
   them through the engine's own `POST /v1/load`, which swaps the router in place. The
   old model is unloaded (or parked) by the engine before the requested one is served,

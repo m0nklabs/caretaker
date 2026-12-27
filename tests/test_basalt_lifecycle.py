@@ -1671,6 +1671,169 @@ async def test_an_invalid_launch_spec_does_not_evict_strata(monkeypatch):
     assert "strata_release" not in order
 
 
+# ── issue #93 item 1: reconcile the orphan state before the preflight decides ──
+#
+# A launcher that exited with its process group already gone used to stay
+# ``_orphan_cleanup_due()`` until the ensure body reconciled. The in-lock preflight in
+# ``_evicted_for_start`` therefore skipped the occupied-port probe, reserved the llama
+# unload and stopped a warm Strata engine; only afterwards did the body reconcile, see
+# a foreign engine on the port and raise ``basalt_foreign_engine`` — with Strata already
+# gone. Reconciling under ``_lock`` before classifying the orphan makes the port refusal
+# win before any destructive step, while a launcher whose group still survives keeps the
+# existing cleanup-then-recheck path unchanged.
+
+
+async def test_a_gone_orphan_with_a_foreign_port_refuses_before_evicting_strata(
+    monkeypatch,
+):
+    """The issue's ordering defect: the foreign refusal must precede every stop."""
+    order: list[str] = []
+    _patch_a_start(monkeypatch, order)
+    _strata(monkeypatch, order, up=True)
+
+    async def foreign_answers() -> bool:
+        return True  # a foreign engine occupies the port
+
+    async def not_our_serving_tree() -> bool:
+        return False
+
+    async def unload(*args, **kwargs) -> None:
+        order.append("llama_unload")
+
+    async def stop_tree(reason: str) -> bool:
+        order.append("orphan_stop")
+        return True
+
+    monkeypatch.setattr(basalt_mod, "_port_answers", foreign_answers)
+    monkeypatch.setattr(basalt_mod, "_serving", not_our_serving_tree)
+    monkeypatch.setattr(basalt_mod, "_port_serves", not_our_serving_tree)
+    monkeypatch.setattr(basalt_mod, "_unload_llama", unload)
+    monkeypatch.setattr(basalt_mod, "_stop_tree", stop_tree)
+    # The launcher exited and its whole group is gone: the orphan is an empty handle.
+    monkeypatch.setattr(basalt_mod, "_group_alive", lambda: False)
+    dead = _FakeProcess(exits=True)
+    dead.returncode = 1
+    basalt_mod._process = dead
+    basalt_mod._pgid = 4242
+    basalt_mod._owns_engine = True
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        await basalt_mod.ensure_basalt("qwen4-35b-a3b")
+
+    assert excinfo.value.code == basalt_mod.CODE_FOREIGN_ENGINE
+    assert "strata_release" not in order, "a refused start must leave the warm Strata serving"
+    assert "llama_admit" not in order, "a refused start must not reserve the llama unload"
+    assert "llama_unload" not in order
+    assert "orphan_stop" not in order
+    assert "start" not in order
+    assert order == []
+    assert basalt_mod._process is None, "the gone orphan handle must be reconciled away"
+    assert basalt_mod._owns_engine is False
+    assert basalt_mod._lock.locked() is False
+
+
+async def test_a_living_orphan_group_is_still_cleaned_before_the_start(monkeypatch):
+    """The reconcile is a no-op while the group survives: stop, re-check, then start."""
+    order: list[str] = []
+    _patch_a_start(monkeypatch, order)
+    _strata(monkeypatch, order, up=False)
+    port_free = {"value": False}
+
+    async def surviving_descendant_answers() -> bool:
+        # Our own descendant still answers the port until the orphan cleanup stops it.
+        return not port_free["value"]
+
+    async def unload(*args, **kwargs) -> None:
+        order.append("llama_unload")
+
+    async def stop_tree(reason: str) -> bool:
+        order.append(f"orphan_stop:{reason}")
+        # What the real ``_stop_tree`` does to the module state and the port.
+        port_free["value"] = True
+        basalt_mod._owns_engine = False
+        basalt_mod._process = None
+        basalt_mod._pgid = None
+        return True
+
+    monkeypatch.setattr(basalt_mod, "_port_answers", surviving_descendant_answers)
+    monkeypatch.setattr(basalt_mod, "_unload_llama", unload)
+    monkeypatch.setattr(basalt_mod, "_stop_tree", stop_tree)
+    # The launcher exited but its group survives, so the orphan cleanup is due.
+    monkeypatch.setattr(basalt_mod, "_group_alive", lambda: True)
+    dead = _FakeProcess(exits=True)
+    dead.returncode = 1
+    basalt_mod._process = dead
+    basalt_mod._pgid = 4242
+    basalt_mod._owns_engine = True
+
+    result = await basalt_mod.ensure_basalt("qwen4-35b-a3b")
+
+    assert result["ok"] is True
+    stop = "orphan_stop:launcher exited while its engine survived"
+    assert order == ["llama_admit", stop, "llama_unload", "start"], order
+    assert order.index("llama_admit") < order.index(stop) < order.index("start")
+
+
+async def test_a_normal_cold_start_without_an_orphan_still_spawns(monkeypatch):
+    """No orphan and no occupied port: the reconcile is inert and the cold start runs."""
+    order: list[str] = []
+    _patch_a_start(monkeypatch, order)
+    _strata(monkeypatch, order, up=False)
+
+    result = await basalt_mod.ensure_basalt("qwen4-35b-a3b")
+
+    assert result["ok"] is True
+    assert order == ["llama_admit", "start"], order
+    assert basalt_mod._process is not None, "the cold start must have spawned a tree"
+    assert basalt_mod._owns_engine is True
+
+
+async def test_the_preflight_reconciles_a_gone_orphan_before_classifying_the_port(
+    monkeypatch,
+):
+    """Direct pin: a stale exited handle is dropped before the occupied-port check."""
+
+    async def answers() -> bool:
+        return True
+
+    monkeypatch.setattr(basalt_mod, "_port_answers", answers)
+    monkeypatch.setattr(basalt_mod, "_validate_launch", lambda: None)
+    monkeypatch.setattr(basalt_mod, "_group_alive", lambda: False)
+    dead = _FakeProcess(exits=True)
+    dead.returncode = 1
+    basalt_mod._process = dead
+    basalt_mod._pgid = 4242
+    basalt_mod._owns_engine = True
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        await basalt_mod._refuse_impossible_start()
+
+    assert excinfo.value.code == basalt_mod.CODE_FOREIGN_ENGINE
+    assert basalt_mod._process is None
+    assert basalt_mod._owns_engine is False
+
+
+async def test_the_preflight_keeps_a_living_orphans_port_refusal_deferred(monkeypatch):
+    """Direct pin: a surviving group keeps the port check deferred for its cleanup."""
+
+    async def answers() -> bool:
+        return True
+
+    monkeypatch.setattr(basalt_mod, "_port_answers", answers)
+    monkeypatch.setattr(basalt_mod, "_validate_launch", lambda: None)
+    monkeypatch.setattr(basalt_mod, "_group_alive", lambda: True)
+    dead = _FakeProcess(exits=True)
+    dead.returncode = 1
+    basalt_mod._process = dead
+    basalt_mod._pgid = 4242
+    basalt_mod._owns_engine = True
+
+    assert await basalt_mod._refuse_impossible_start() is False
+    assert basalt_mod._owns_engine is True
+    assert basalt_mod._process is dead
+    assert basalt_mod._pgid == 4242
+
+
 # ── which build serves (caretaker #80) ───────────────────────────────
 #
 # ``/basalt/status`` named the binary but not its build, so a benchmark row could
