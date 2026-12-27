@@ -4883,3 +4883,104 @@ def test_serving_evidence_reads_the_kv_anchor_or_a_retained_line():
 
     basalt_mod._tail.clear()
     assert basalt_mod._serving_evidence() is False
+
+
+async def test_an_owned_unloaded_router_without_an_anchor_still_recovers(
+    monkeypatch,
+):
+    """Recovery is for a not-serving router: a missing KV anchor must not block it.
+
+    An owned, launcher-alive router resting with every model ``unloaded`` may never
+    have latched an anchor (an initial warm load that failed, with a cold-start stop
+    that also failed, leaves the handle owned). #94 item 3 exists to recover exactly
+    that state through ``/v1/load``.
+    """
+    state = await _owned_serving_engine(
+        monkeypatch,
+        [
+            ("qwen4-35b-a3b", "unloaded"),
+            ("qwen4-35b-a3b-abliterated", "unloaded"),
+        ],
+    )
+    process = basalt_mod._process
+    basalt_mod._anchor_seen = False
+    basalt_mod._tail.clear()
+    _forbid_recovery_destruction(monkeypatch)
+
+    result = await basalt_mod.ensure_basalt("qwen4-35b-a3b-abliterated")
+
+    assert result["ok"] is True
+    assert result["ready"] is True
+    assert result["owned"] is True
+    assert result["pid"] == process.pid
+    assert result["model"] == "qwen4-35b-a3b-abliterated"
+    assert [model for model, _ in state["loads"]] == ["qwen4-35b-a3b-abliterated"]
+    assert basalt_mod._owns_engine is True
+    assert basalt_mod._process is process
+    assert basalt_mod._anchor_seen is False
+
+
+async def test_a_live_serving_path_still_requires_the_kv_anchor(monkeypatch):
+    """The serving-path anchor gate stays: a live tree without evidence is refused."""
+    state = await _owned_serving_engine(monkeypatch, [("qwen4-35b-a3b", "loaded")])
+    process = basalt_mod._process
+    basalt_mod._anchor_seen = False
+    basalt_mod._tail.clear()
+
+    async def serving_without_evidence():
+        # A serving answer with no KV evidence is not the full serving predicate.
+        return True
+
+    monkeypatch.setattr(basalt_mod, "_serving", serving_without_evidence)
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        await basalt_mod.ensure_basalt("qwen4-35b-a3b")
+
+    assert excinfo.value.code == basalt_mod.CODE_START_CONFLICT
+    assert "KV anchor" in str(excinfo.value)
+    assert state["loads"] == []
+    assert basalt_mod._owns_engine is True
+    assert basalt_mod._process is process
+
+
+async def test_a_tree_that_exits_during_final_confirmation_is_not_ready_not_foreign(
+    monkeypatch,
+):
+    """A dead tree with no confirmed model id is ``basalt_not_ready``, not foreign."""
+    state = await _owned_serving_engine(
+        monkeypatch,
+        [
+            ("qwen4-35b-a3b", "loaded"),
+            ("qwen4-35b-a3b-abliterated", "unloaded"),
+        ],
+    )
+    monkeypatch.setattr(basalt_mod, "_group_alive", lambda: False)
+    calls = {"n": 0}
+
+    async def models_payload():
+        calls["n"] += 1
+        if calls["n"] == 5:
+            # The final confirmation listing is ready without a model id, so the probe
+            # falls back to /health. Meanwhile the owned tree exits and is reconciled.
+            basalt_mod._process.returncode = 1
+            basalt_mod._reconcile_exited_tree()
+            return {
+                "object": "list",
+                "data": [{"object": "model", "status": {"value": "loaded"}}],
+            }
+        return state["payload"]
+
+    async def health_without_model():
+        return {"status": "ok", "loaded": False}
+
+    monkeypatch.setattr(basalt_mod, "_models_payload", models_payload)
+    monkeypatch.setattr(basalt_mod, "_health_payload", health_without_model)
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        await basalt_mod.ensure_basalt("qwen4-35b-a3b-abliterated")
+
+    assert excinfo.value.code == basalt_mod.CODE_NOT_READY
+    assert "exited before the switch was confirmed" in str(excinfo.value)
+    assert [model for model, _ in state["loads"]] == ["qwen4-35b-a3b-abliterated"]
+    assert basalt_mod._owns_engine is False
+    assert basalt_mod._process is None

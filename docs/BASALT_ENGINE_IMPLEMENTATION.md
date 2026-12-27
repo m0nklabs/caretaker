@@ -237,10 +237,17 @@ live owned tree means `_owns_engine` with a launcher handle that has not exited;
 launcher that exited with its group gone is reconciled away first, while a surviving
 group keeps the E7 `basalt_start_conflict`. When ownership was lost and a replacement
 engine answered on the port, the ensure refuses `basalt_foreign_engine` instead of
-sending it `POST /v1/load` or returning `ok: true` with `owned: false`. Before a switch
-or a serving confirmation, the KV half of the serving predicate (the latched anchor or
-a retained KV/weights line) must still hold; its absence on our own live tree refuses
-`basalt_start_conflict`. The healthy paths add no probe: the revalidation is a
+sending it `POST /v1/load` or returning `ok: true` with `owned: false`. A probe that
+produced no answer reconciles the exited handle and answers `basalt_not_ready` when
+the owned tree is gone; the same not-ready result covers a ready confirmation listing
+without a model id that dies during the confirmation, never a foreign-engine claim.
+On the serving path, before a switch or a serving confirmation, the KV half of the
+serving predicate (the latched anchor or a retained KV/weights line) must still hold;
+its absence on our own live tree refuses `basalt_start_conflict`. Recovery of an owned
+all-unloaded router does not demand that anchor — it is by definition not serving and
+may never have latched one (an initial warm load that failed, with a cold-start stop
+that also failed) — so it still recovers through `/v1/load`, while the serving path
+keeps its anchor gate. The healthy paths add no probe: the revalidation is a
 synchronous state check after each awaited readiness, model, load or confirmation
 probe.
 
