@@ -1650,7 +1650,10 @@ async def _refuse_impossible_start(
     """
     # Every caller holds the module lock: this reconciles module state below and must
     # not race a concurrent ensure or status path (caretaker#93 item 1, review round 2).
-    assert _lock.locked(), "_refuse_impossible_start() must run under the basalt lock"
+    # A plain runtime check, not an assert: ``python -O`` must not strip the lock guard
+    # (review round 3).
+    if not _lock.locked():
+        raise RuntimeError("_refuse_impossible_start() must run under the basalt lock")
     _reconcile_exited_tree()
     verdict = await _owned_router_verdict(deadline)
     if verdict is not None:

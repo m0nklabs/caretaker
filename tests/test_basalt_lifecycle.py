@@ -1843,9 +1843,12 @@ async def test_the_preflight_requires_the_basalt_lifecycle_lock():
     """Direct pin: the state mutation must never run without the module lock held."""
     assert basalt_mod._lock.locked() is False
 
-    with pytest.raises(AssertionError, match="basalt lock"):
+    with pytest.raises(RuntimeError, match="basalt lock") as excinfo:
         await basalt_mod._refuse_impossible_start()
 
+    # A programming invariant, not a typed lifecycle refusal: it must not surface as
+    # a 503 ``basalt_*`` answer.
+    assert type(excinfo.value) is RuntimeError
     assert basalt_mod._lock.locked() is False
 
 
