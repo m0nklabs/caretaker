@@ -1648,6 +1648,9 @@ async def _refuse_impossible_start(
     must NOT reserve llama, stop Strata or spawn a second tree (caretaker#94 item 3).
     ``False`` means "nothing here proves the engine is already serving or recoverable".
     """
+    # Every caller holds the module lock: this reconciles module state below and must
+    # not race a concurrent ensure or status path (caretaker#93 item 1, review round 2).
+    assert _lock.locked(), "_refuse_impossible_start() must run under the basalt lock"
     _reconcile_exited_tree()
     verdict = await _owned_router_verdict(deadline)
     if verdict is not None:

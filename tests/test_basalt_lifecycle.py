@@ -1805,12 +1805,14 @@ async def test_the_preflight_reconciles_a_gone_orphan_before_classifying_the_por
     basalt_mod._pgid = 4242
     basalt_mod._owns_engine = True
 
-    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
-        await basalt_mod._refuse_impossible_start()
+    async with basalt_mod._lock:
+        with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+            await basalt_mod._refuse_impossible_start()
 
     assert excinfo.value.code == basalt_mod.CODE_FOREIGN_ENGINE
     assert basalt_mod._process is None
     assert basalt_mod._owns_engine is False
+    assert basalt_mod._lock.locked() is False
 
 
 async def test_the_preflight_keeps_a_living_orphans_port_refusal_deferred(monkeypatch):
@@ -1828,10 +1830,23 @@ async def test_the_preflight_keeps_a_living_orphans_port_refusal_deferred(monkey
     basalt_mod._pgid = 4242
     basalt_mod._owns_engine = True
 
-    assert await basalt_mod._refuse_impossible_start() is False
+    async with basalt_mod._lock:
+        assert await basalt_mod._refuse_impossible_start() is False
+
     assert basalt_mod._owns_engine is True
     assert basalt_mod._process is dead
     assert basalt_mod._pgid == 4242
+    assert basalt_mod._lock.locked() is False
+
+
+async def test_the_preflight_requires_the_basalt_lifecycle_lock():
+    """Direct pin: the state mutation must never run without the module lock held."""
+    assert basalt_mod._lock.locked() is False
+
+    with pytest.raises(AssertionError, match="basalt lock"):
+        await basalt_mod._refuse_impossible_start()
+
+    assert basalt_mod._lock.locked() is False
 
 
 # ── which build serves (caretaker #80) ───────────────────────────────
