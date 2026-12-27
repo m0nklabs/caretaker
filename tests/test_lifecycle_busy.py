@@ -1265,6 +1265,14 @@ async def test_a_finished_ensure_under_the_lock_skips_the_eviction(
 
     monkeypatch.setattr(basalt_mod, "_serving", _serving)
     monkeypatch.setattr(basalt_mod, "_owns_engine", True)
+    # An owned serving tree has a live launcher handle and latched KV evidence; the
+    # ensure revalidates both after its awaited probes (caretaker#94 item 1).
+    class _LiveLauncher:
+        pid = 4242
+        returncode = None
+
+    monkeypatch.setattr(basalt_mod, "_process", _LiveLauncher())
+    monkeypatch.setattr(basalt_mod, "_anchor_seen", True)
 
     async def _up() -> dict:
         return {"up": True}
