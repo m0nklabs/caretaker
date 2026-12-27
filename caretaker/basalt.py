@@ -654,6 +654,10 @@ async def _switch_model(model: str, *, deadline: float) -> None:
     the engine's own status so ensure never returns before the requested model is
     the loaded one, and the whole wait is bounded by the caller's deadline.
     """
+    # The caller's model probe awaited: revalidate the tree before the engine load so
+    # a replacement engine that took the port during that probe is never asked to load
+    # (caretaker#94 item 1).
+    _reassert_owned_tree("model switch", require_anchor=True)
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise BasaltLifecycleError(
@@ -662,6 +666,8 @@ async def _switch_model(model: str, *, deadline: float) -> None:
             code=CODE_NOT_READY,
         )
     await _engine_load(model, remaining)
+    # The load call awaited too: its answer is only ours while the tree still is.
+    _reassert_owned_tree("model switch")
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -680,8 +686,11 @@ async def _switch_model(model: str, *, deadline: float) -> None:
                 f"{ready_timeout():g}s budget",
                 code=CODE_NOT_READY,
             ) from exc
+        if loaded is not None:
+            _reassert_owned_tree("model switch confirmation")
         if loaded == model:
             if time.monotonic() < deadline:
+                _reassert_owned_tree("model switch confirmation", require_anchor=True)
                 return
             raise BasaltLifecycleError(
                 f"basalt confirmed model {model!r} only after the "
@@ -706,6 +715,11 @@ def _is_serving(payload: Any) -> bool:
     """
     if payload is None or _status_verdict(payload) is not True:
         return False
+    return _serving_evidence()
+
+
+def _serving_evidence() -> bool:
+    """The KV half of :func:`_is_serving`: an anchored or retained KV/weights line."""
     return _anchor_seen or _tail_has(SERVING_ANCHOR) or _tail_has(SERVING_ANCHOR_WEIGHTS)
 
 
@@ -1503,6 +1517,55 @@ def _reconcile_exited_tree() -> None:
     _tail.clear()
 
 
+def _reassert_owned_tree(what: str, *, require_anchor: bool = False) -> None:
+    """Revalidate the tree this ensure acted on after an awaited probe (caretaker#94 item 1).
+
+    A probe awaits, and ``status_basalt()`` reconciles an exited owned tree without
+    taking ``_lock``. The launcher can therefore exit — and a concurrent status read
+    can drop its ownership and KV anchor — while a replacement engine answers on the
+    port. A loaded listing from that replacement must never be switched or reported as
+    this ensure's own success.
+
+    Every ensure path that is about to switch a model or report a ready snapshot calls
+    this after the awaited probe and before that decision. A live owned tree is
+    ``_owns_engine`` with a launcher handle whose ``returncode`` is still ``None``; the
+    reconcile rule runs first, so a launcher that exited with its group gone is dropped
+    as the tree being gone. A launcher that exited while its group still survives is
+    our own orphan, not a foreign engine, and keeps the E7 refusal
+    (``basalt_start_conflict``). A tree that is no longer owned or live, while a probe
+    has just observed an answer, is refused as ``basalt_foreign_engine``: it is never
+    switched and its answer is never adopted.
+
+    ``require_anchor`` additionally demands the KV half of :func:`_is_serving` (the
+    latched anchor or a retained KV/weights line), for callers about to confirm or
+    report serving. Its absence on our own live tree is a start conflict, matching how
+    :func:`_owned_router_verdict` classifies an owned tree that is not the confirmed
+    serving one.
+    """
+    _reconcile_exited_tree()
+    if _owns_engine and _process is not None:
+        if _process.returncode is not None:
+            raise BasaltLifecycleError(
+                f"basalt {what}: the owned tree's launcher exited while its group "
+                f"survived; refusing to treat it as the confirmed serving engine on "
+                f"{base_url()}",
+                code=CODE_START_CONFLICT,
+            )
+        if require_anchor and not _serving_evidence():
+            raise BasaltLifecycleError(
+                f"basalt {what}: the owned tree is running but its KV anchor is "
+                f"gone; refusing to report it as serving on {base_url()}",
+                code=CODE_START_CONFLICT,
+            )
+        return
+    raise BasaltLifecycleError(
+        f"basalt {what}: the tree this caretaker started is gone while a basalt "
+        f"engine answered on {base_url()}; refusing to switch or adopt a foreign "
+        "engine",
+        code=CODE_FOREIGN_ENGINE,
+    )
+
+
 @contextlib.asynccontextmanager
 async def _llama_unload_held(
     budget: AdmissionBudget,
@@ -1571,6 +1634,11 @@ async def _owned_router_verdict(deadline: float | None = None) -> bool | str | N
     seams tests and the spent-allowance path rely on); only when it says not-serving is
     the raw listing read once more for the all-unloaded observation, both bounded by
     the ensure deadline.
+
+    Each awaited probe is revalidated before its answer is trusted (caretaker#94 item
+    1): an answer while the original tree is gone/orphan refuses instead of being
+    classified, and a probe with no answer re-reads the state and returns ``None`` when
+    no live owned tree remains so the caller's port check or orphan cleanup decides.
     """
     if not (_owns_engine and _process is not None and _process.returncode is None):
         return None
@@ -1581,15 +1649,30 @@ async def _owned_router_verdict(deadline: float | None = None) -> bool | str | N
         # Inconclusive: the deadline is gone, so treat it as not serving.
         serving = False
     if serving:
+        # The probe awaited: the tree can have exited and a concurrent status read can
+        # have dropped its ownership and anchor while a replacement answered. Confirm
+        # the original tree still owns the serving predicate before claiming it does.
+        _reassert_owned_tree("readiness probe", require_anchor=True)
         return True
     recoverable = False
     try:
         payload = await _bounded_probe(
             _models_payload(), deadline, "recovery probe"
         )
-        recoverable = _all_models_unloaded(payload)
     except BasaltLifecycleError:
-        recoverable = False
+        payload = None
+    if payload is not None:
+        # An engine answered this listing probe; it must still be our owned tree.
+        _reassert_owned_tree("recovery probe")
+    else:
+        # Nothing answered: re-read the state without claiming an answer. A tree that
+        # exited and was reconciled away leaves no owned tree to classify (the caller
+        # then runs its normal port check), and a living orphan group is handled by
+        # the caller's orphan cleanup path.
+        _reconcile_exited_tree()
+        if not (_owns_engine and _process is not None and _process.returncode is None):
+            return None
+    recoverable = _all_models_unloaded(payload)
     if recoverable:
         return _RECOVERABLE_OWNED_ROUTER
     # We hold a tree that is not ready (still loading, or wedged). Starting a
@@ -2071,6 +2154,10 @@ async def ensure_basalt(
                         code=CODE_STOP_FAILED,
                     ) from stop_exc
                 raise
+            # ``_select_model`` awaited probes; the newly started tree must still be
+            # the live owned serving engine before the ready snapshot is reported
+            # (caretaker#94 item 1).
+            _reassert_owned_tree("cold-start model selection", require_anchor=True)
             _last_use = time.monotonic()
             _ready = True
             logger.info("basalt: ready on %s (%s)", base_url(), loaded or "unknown model")
@@ -2110,8 +2197,13 @@ async def _serve_idempotently(
     would otherwise release the freshly ensured model as soon as this returns.
     """
     global _last_use, _ready
+    # An awaited serving probe has already run: revalidate ownership and the full
+    # serving predicate before this path switches or reports the engine as ours
+    # (caretaker#94 item 1).
+    _reassert_owned_tree("idempotent serve", require_anchor=True)
     _last_use = time.monotonic()
     loaded = await _select_model(target, deadline, budget_seconds)
+    _reassert_owned_tree("idempotent serve", require_anchor=True)
     _last_use = time.monotonic()
     _ready = True
     return {"ok": True, **_snapshot(up=True, model=loaded)}
@@ -2147,9 +2239,15 @@ async def _recover_owned_router(
                 code=CODE_START_CONFLICT,
             )
         model = next(iter(aliases))
+    # The all-unloaded verdict came from awaited probes: revalidate the tree before
+    # sending ``/v1/load``, so a replacement engine is never switched (caretaker#94
+    # item 1).
+    _reassert_owned_tree("owned router recovery", require_anchor=True)
     _last_use = time.monotonic()
     await _switch_model(model, deadline=deadline)
+    _reassert_owned_tree("owned router recovery")
     loaded = await _confirm_switched_model(model, deadline, budget_seconds)
+    _reassert_owned_tree("owned router recovery", require_anchor=True)
     _last_use = time.monotonic()
     _ready = True
     logger.info("basalt: loaded %s on the owned router (%s)", loaded, base_url())
@@ -2179,6 +2277,9 @@ async def _confirm_switched_model(
             f"(engine reports {final_loaded!r})",
             code=CODE_NOT_READY,
         )
+    # The final probe awaited and reports success: the answer must still come from the
+    # tree this ensure started (caretaker#94 item 1).
+    _reassert_owned_tree("post-switch confirmation", require_anchor=True)
     return final_loaded if final_loaded is not None else target
 
 
@@ -2205,6 +2306,11 @@ async def _select_model(
             "the final model probe reported an unloaded or unreachable engine",
             code=CODE_NOT_READY,
         )
+    # The probe awaited and reports a ready model: the owned tree can have exited and
+    # a concurrent status read can have dropped its ownership while a replacement
+    # answered. Revalidate ownership and the full serving predicate before deciding to
+    # switch that engine or report its model as ours (caretaker#94 item 1).
+    _reassert_owned_tree("model probe", require_anchor=True)
     if target is None or loaded == target:
         return loaded if loaded is not None else target
     await _switch_model(target, deadline=deadline)

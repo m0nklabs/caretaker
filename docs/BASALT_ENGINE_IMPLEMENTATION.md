@@ -230,6 +230,20 @@ Only a launcher whose group still survives keeps the orphan cleanup due; its por
 refusal stays deferred until the cleanup has stopped the tree, and the preflight asks
 the port again afterwards.
 
+Every ensure path that switches a model or reports a ready snapshot revalidates the
+original tree after an awaited probe (caretaker#94 item 1): the basalt lock does not
+serialise `status_basalt()`, which reconciles an exited tree without taking it. A
+live owned tree means `_owns_engine` with a launcher handle that has not exited; a
+launcher that exited with its group gone is reconciled away first, while a surviving
+group keeps the E7 `basalt_start_conflict`. When ownership was lost and a replacement
+engine answered on the port, the ensure refuses `basalt_foreign_engine` instead of
+sending it `POST /v1/load` or returning `ok: true` with `owned: false`. Before a switch
+or a serving confirmation, the KV half of the serving predicate (the latched anchor or
+a retained KV/weights line) must still hold; its absence on our own live tree refuses
+`basalt_start_conflict`. The healthy paths add no probe: the revalidation is a
+synchronous state check after each awaited readiness, model, load or confirmation
+probe.
+
 All ensures are serialised by the basalt lifecycle lock. Admission is fail-fast: a
 concurrent ensure that cannot take a lifecycle lock within its budget answers
 `409 lifecycle_busy`

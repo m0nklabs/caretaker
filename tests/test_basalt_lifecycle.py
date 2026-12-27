@@ -1526,6 +1526,9 @@ def _patch_a_start(monkeypatch, order):
         return False
 
     async def ready(*a, **kw):
+        # A real readiness wait only returns after the KV/weights anchor latched, and
+        # the ensure revalidation checks that anchor half of the serving predicate.
+        basalt_mod._anchor_seen = True
         return True
 
     async def loaded_model():
@@ -1648,6 +1651,9 @@ async def test_a_serving_basalt_does_not_evict_strata(monkeypatch):
     monkeypatch.setattr(basalt_mod, "_port_answers", serves)
     monkeypatch.setattr(basalt_mod, "_current_loaded_model", loaded_model)
     monkeypatch.setattr(basalt_mod, "_owns_engine", True, raising=False)
+    # An owned serving tree has a live launcher handle and latched KV evidence.
+    basalt_mod._process = _FakeProcess()
+    basalt_mod._anchor_seen = True
 
     await basalt_mod.ensure_basalt("qwen4-35b-a3b")
 
@@ -2595,6 +2601,7 @@ def _patch_cold_start(monkeypatch, state: dict) -> None:
         return _FakeProcess(exits=True)
 
     async def ready_now(*args, **kwargs):
+        basalt_mod._anchor_seen = True
         return True
 
     async def no_op(*args, **kwargs):
@@ -2731,6 +2738,7 @@ async def test_a_cold_start_also_loads_the_requested_model(monkeypatch):
         return _FakeProcess()
 
     async def ready_now(*args, **kwargs):
+        basalt_mod._anchor_seen = True
         return True
 
     async def no_op(*args, **kwargs):
@@ -4627,3 +4635,251 @@ async def test_recovery_with_an_exhausted_wake_deadline_refuses_not_ready_untouc
     assert state["loads"] == []
     assert basalt_mod._owns_engine is True
     assert basalt_mod._process is process
+
+
+# ── issue #94 item 1: revalidate ownership and serving after awaited probes ──
+#
+# A probe awaits, and a concurrent /basalt/status reconciles an exited tree without
+# taking the module lock. When the owned tree exits mid-probe and a replacement
+# answers with a loaded listing, the ensure must neither switch that foreign engine
+# nor report it as its own ready/owned success.
+
+
+async def test_a_tree_that_exits_during_the_model_probe_is_not_switched(monkeypatch):
+    """A replacement engine's loaded listing must not receive POST /v1/load."""
+    state = await _owned_serving_engine(
+        monkeypatch,
+        [
+            ("qwen4-35b-a3b", "loaded"),
+            ("qwen4-35b-a3b-abliterated", "unloaded"),
+        ],
+    )
+    monkeypatch.setattr(basalt_mod, "_group_alive", lambda: False)
+    calls = {"n": 0}
+
+    async def models_payload():
+        calls["n"] += 1
+        if calls["n"] == 3:
+            # Call 1 is the eviction preflight and call 2 the body's serving probe;
+            # call 3 is the model probe. While it awaits, the owned tree exits and a
+            # concurrent status read drops its ownership and KV anchor, and a
+            # replacement engine answers with its own loaded listing.
+            basalt_mod._process.returncode = 1
+            basalt_mod._reconcile_exited_tree()
+            return _multi_payload(
+                [
+                    ("qwen4-35b-a3b", "loaded"),
+                    ("qwen4-35b-a3b-abliterated", "unloaded"),
+                ]
+            )
+        return state["payload"]
+
+    monkeypatch.setattr(basalt_mod, "_models_payload", models_payload)
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        await basalt_mod.ensure_basalt("qwen4-35b-a3b-abliterated")
+
+    assert excinfo.value.code == basalt_mod.CODE_FOREIGN_ENGINE
+    assert state["loads"] == [], "a foreign engine must never be switched"
+    assert basalt_mod._owns_engine is False
+    assert basalt_mod._process is None
+    assert basalt_mod._lock.locked() is False
+
+
+async def test_a_tree_that_exits_during_the_model_probe_never_reports_success(
+    monkeypatch,
+):
+    """A replacement loaded listing must not become ok/ready with owned=False."""
+    state = await _owned_serving_engine(
+        monkeypatch,
+        [
+            ("qwen4-35b-a3b", "loaded"),
+            ("qwen4-35b-a3b-abliterated", "unloaded"),
+        ],
+    )
+    monkeypatch.setattr(basalt_mod, "_group_alive", lambda: False)
+    calls = {"n": 0}
+
+    async def models_payload():
+        calls["n"] += 1
+        if calls["n"] == 3:
+            basalt_mod._process.returncode = 1
+            basalt_mod._reconcile_exited_tree()
+            return _multi_payload(
+                [
+                    ("qwen4-35b-a3b", "loaded"),
+                    ("qwen4-35b-a3b-abliterated", "unloaded"),
+                ]
+            )
+        return state["payload"]
+
+    monkeypatch.setattr(basalt_mod, "_models_payload", models_payload)
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        await basalt_mod.ensure_basalt()
+
+    assert excinfo.value.code == basalt_mod.CODE_FOREIGN_ENGINE
+    assert state["loads"] == []
+    assert basalt_mod._owns_engine is False
+    assert basalt_mod._process is None
+    assert basalt_mod._ready is False
+
+
+async def test_a_router_that_exits_during_the_recovery_probe_is_not_loaded(
+    monkeypatch,
+):
+    """The all-unloaded verdict must not send /v1/load to a replacement engine."""
+    state = await _owned_serving_engine(
+        monkeypatch,
+        [
+            ("qwen4-35b-a3b", "unloaded"),
+            ("qwen4-35b-a3b-abliterated", "unloaded"),
+        ],
+    )
+    monkeypatch.setattr(basalt_mod, "_group_alive", lambda: False)
+    calls = {"n": 0}
+
+    async def models_payload():
+        calls["n"] += 1
+        if calls["n"] == 4:
+            # Calls 1-3 are the eviction preflight, the body's serving probe and the
+            # owned-router readiness probe. Call 4 is the recovery listing probe: the
+            # owned tree exits while it awaits, a concurrent status reconcile drops its
+            # ownership/anchor, and a replacement router answers all-unloaded.
+            basalt_mod._process.returncode = 1
+            basalt_mod._reconcile_exited_tree()
+            return _multi_payload(
+                [
+                    ("qwen4-35b-a3b", "unloaded"),
+                    ("qwen4-35b-a3b-abliterated", "unloaded"),
+                ]
+            )
+        return state["payload"]
+
+    monkeypatch.setattr(basalt_mod, "_models_payload", models_payload)
+    _forbid_recovery_destruction(monkeypatch)
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        await basalt_mod.ensure_basalt("qwen4-35b-a3b-abliterated")
+
+    assert excinfo.value.code == basalt_mod.CODE_FOREIGN_ENGINE
+    assert state["loads"] == [], "a replacement router must never be loaded"
+    assert basalt_mod._owns_engine is False
+    assert basalt_mod._process is None
+
+
+async def test_a_serving_owned_tree_is_still_answered_with_its_pid_and_ownership(
+    monkeypatch,
+):
+    """Happy-path pin: an owned, live, serving tree keeps its idempotent 200."""
+    state = await _owned_serving_engine(monkeypatch, [("qwen4-35b-a3b", "loaded")])
+    process = basalt_mod._process
+
+    result = await basalt_mod.ensure_basalt("qwen4-35b-a3b")
+
+    assert result["ok"] is True
+    assert result["ready"] is True
+    assert result["owned"] is True
+    assert result["pid"] == process.pid
+    assert result["model"] == "qwen4-35b-a3b"
+    assert state["loads"] == []
+
+
+async def test_a_live_owned_serving_tree_still_switches_and_reports_owned(
+    monkeypatch,
+):
+    """Happy-path pin: a genuine switch still calls /v1/load and reports ownership."""
+    state = await _owned_serving_engine(
+        monkeypatch,
+        [
+            ("qwen4-35b-a3b", "loaded"),
+            ("qwen4-35b-a3b-abliterated", "unloaded"),
+        ],
+    )
+    process = basalt_mod._process
+
+    result = await basalt_mod.ensure_basalt("qwen4-35b-a3b-abliterated")
+
+    assert result["ok"] is True
+    assert result["ready"] is True
+    assert result["owned"] is True
+    assert result["pid"] == process.pid
+    assert result["model"] == "qwen4-35b-a3b-abliterated"
+    assert [model for model, _ in state["loads"]] == ["qwen4-35b-a3b-abliterated"]
+
+
+async def test_reassert_owned_tree_accepts_a_live_owned_anchored_tree():
+    basalt_mod._owns_engine = True
+    basalt_mod._process = _FakeProcess()
+    basalt_mod._anchor_seen = True
+
+    basalt_mod._reassert_owned_tree("unit", require_anchor=True)
+
+    assert basalt_mod._owns_engine is True
+
+
+async def test_reassert_owned_tree_refuses_a_gone_tree_as_foreign(monkeypatch):
+    """Launcher exited and group gone: reconcile drops it and the probe is foreign."""
+    monkeypatch.setattr(basalt_mod, "_group_alive", lambda: False)
+    dead = _FakeProcess(exits=True)
+    dead.returncode = 1
+    basalt_mod._process = dead
+    basalt_mod._pgid = 4242
+    basalt_mod._owns_engine = True
+    basalt_mod._anchor_seen = True
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        basalt_mod._reassert_owned_tree("unit")
+
+    assert excinfo.value.code == basalt_mod.CODE_FOREIGN_ENGINE
+    assert basalt_mod._process is None
+    assert basalt_mod._owns_engine is False
+    assert basalt_mod._anchor_seen is False
+
+
+async def test_reassert_owned_tree_refuses_a_surviving_orphan_as_start_conflict(
+    monkeypatch,
+):
+    """Our own group still survives: it is not a stranger, but not a live tree either."""
+    monkeypatch.setattr(basalt_mod, "_group_alive", lambda: True)
+    dead = _FakeProcess(exits=True)
+    dead.returncode = 1
+    basalt_mod._process = dead
+    basalt_mod._pgid = 4242
+    basalt_mod._owns_engine = True
+    basalt_mod._anchor_seen = True
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        basalt_mod._reassert_owned_tree("unit")
+
+    assert excinfo.value.code == basalt_mod.CODE_START_CONFLICT
+    assert basalt_mod._process is dead
+    assert basalt_mod._owns_engine is True
+
+
+async def test_reassert_owned_tree_requires_the_kv_anchor_only_when_serving():
+    basalt_mod._owns_engine = True
+    basalt_mod._process = _FakeProcess()
+    basalt_mod._anchor_seen = False
+    basalt_mod._tail.clear()
+
+    # Ownership alone is enough before a switch of an alive owned tree.
+    basalt_mod._reassert_owned_tree("unit")
+
+    with pytest.raises(basalt_mod.BasaltLifecycleError) as excinfo:
+        basalt_mod._reassert_owned_tree("unit", require_anchor=True)
+
+    assert excinfo.value.code == basalt_mod.CODE_START_CONFLICT
+    assert "KV anchor" in str(excinfo.value)
+
+
+def test_serving_evidence_reads_the_kv_anchor_or_a_retained_line():
+    basalt_mod._anchor_seen = True
+    assert basalt_mod._serving_evidence() is True
+
+    basalt_mod._anchor_seen = False
+    basalt_mod._tail.append("[server] kv       0.1GiB cuda1 slots=1x262144")
+    assert basalt_mod._serving_evidence() is True
+
+    basalt_mod._tail.clear()
+    assert basalt_mod._serving_evidence() is False
