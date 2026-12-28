@@ -415,6 +415,29 @@ ai-kvm-2 (Linux, GPU #1)              14700K (Windows, GPU #2)
   Ordinary tests must mock production I/O, not depend on live services or turn
   blocked connections into simulated outages. Test-owned loopback listeners need
   explicit scoped permission in the test I/O guard.
+- **Comfy wake proxy is request-aware (caretaker#104):** `_prepare_upstream()`
+  prefetches the first request head (bounded by `CARETAKER_COMFY_HEAD_TIMEOUT`,
+  default 5 s, finite and <= 3600 s else default+warning, and
+  `_REQUEST_HEAD_MAX`) and classifies the head before any wake/gate decision.
+  Passive GET polls (`/queue`, `/system_stats`, `/object_info`,
+  `/history[/{id}]`, `/prompt`, a real websocket handshake on `/ws`
+  (`Upgrade: websocket` plus the `Connection: upgrade` token), plus `/api`
+  forms; query, trailing slash and absolute-form normalised) never call
+  `start_comfy()` and never run `_vram_gate`, `/free`, evict or a connection
+  slot: Comfy down answers synthetic 503 `comfy_not_running`, Comfy up forwards
+  without a slot. A plain HTTP probe head gets exactly one hop-by-hop
+  `Connection: close` (existing `Connection` replaced; only a real websocket
+  handshake on `/ws` or `/api/ws` is untouched — arbitrary or incomplete
+  `Upgrade` headers still get the rewrite) and the connection is single-request,
+  so a later submission on the probe-primed socket is closed/retried on a fresh
+  wake/slot/gate connection; non-probe requests replay byte-identically. A
+  plain or malformed handshake `GET /ws` is non-probe. Every other request
+  keeps the wake/pre-gate/slot/gate path. The prefetched bytes replay first
+  through `_pipe(initial=...)` exactly once so `_WorkSniffer` and the idle hold
+  still see them. A client sending nothing within the bound is closed quietly,
+  while an oversized probe head (> `_REQUEST_HEAD_MAX`) answers 503
+  `request_head_too_large` (both never wake ComfyUI). Regression coverage:
+  `tests/test_comfy_lifecycle.py`.
 - **Coverage policy:** keep `--cov=caretaker --cov-report=term-missing` with
   `--cov-fail-under=80` in both Python CI matrix jobs. No Codecov upload,
   external coverage status or XML report is required. Measure the `caretaker/`
