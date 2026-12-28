@@ -49,12 +49,26 @@ Two mechanisms live here:
    only concurrency permit stayed consumed with no connection behind it).
 
 2. **Wake proxy** — Comfy clients point at ``CARETAKER_COMFY_PROXY_PORT``
-   (the public Comfy port); Comfy itself moves to the internal port. On an
-   incoming connection the proxy runs ``CARETAKER_COMFY_START_COMMAND``
-   (e.g. ``schtasks /Run /tn ComfyUIServer``), waits until the internal
-   ``/queue`` answers (up to ``CARETAKER_COMFY_WAKE_TIMEOUT``, default 90 s —
-   Comfy's python startup is slow), then pumps bytes both ways transparently
-   (HTTP and the ``/ws`` websocket flow through the raw TCP pipe).
+   (the public Comfy port); Comfy itself moves to the internal port. Before
+   deciding anything the proxy reads the first request head from the client,
+   bounded by ``CARETAKER_COMFY_HEAD_TIMEOUT`` (default 5 s) and
+   ``_REQUEST_HEAD_MAX``. A passive read-only probe — ``GET /queue``,
+   ``/system_stats``, ``/object_info``, ``/history``, ``/history/{id}``,
+   ``/prompt`` or ``/ws``, plus their ``/api/...`` forms — never wakes ComfyUI
+   and never runs the VRAM gate, its ``/free`` nudge, engine eviction or a
+   connection slot: when Comfy is down the probe is answered with a synthetic
+   503 ``comfy_not_running``, when Comfy is up it is forwarded byte-identically
+   without a slot (caretaker#104). Any other request — a job submission, the
+   Comfy UI (``GET /``), ``POST /interrupt``, ``POST /free``, ... — keeps the
+   wake path: the proxy runs ``CARETAKER_COMFY_START_COMMAND`` (e.g.
+   ``schtasks /Run /tn ComfyUIServer``), waits until the internal ``/queue``
+   answers (up to ``CARETAKER_COMFY_WAKE_TIMEOUT``, default 90 s — Comfy's
+   python startup is slow), then pumps bytes both ways transparently (HTTP and
+   the ``/ws`` websocket flow through the raw TCP pipe). The prefetched head is
+   replayed into the pump first, byte-identically and exactly once, so
+   ``_WorkSniffer`` and the idle hold still see the request. A client that
+   sends no request head within the bound is closed quietly without waking
+   ComfyUI.
 
 Config (env, mirrors the TTS/STT module idiom):
 
@@ -74,6 +88,12 @@ Config (env, mirrors the TTS/STT module idiom):
                                     0.0.0.0 makes GPU-wake reachable LAN-wide
                                     without credentials, mirroring Comfy's own
                                     unauthenticated surface)
+- ``CARETAKER_COMFY_HEAD_TIMEOUT``   seconds the proxy waits for the first
+                                    request head before deciding (default 5;
+                                    floats accepted; non-positive values collapse
+                                    to a minimal 0.05 s bound). A client that
+                                    sends nothing within the bound is closed
+                                    without waking ComfyUI (caretaker#104).
 - ``CARETAKER_COMFY_INTERNAL_URL``  the real Comfy URL behind the proxy
 - ``CARETAKER_COMFY_WAKE_TIMEOUT``  max seconds to wait for a cold start
 - ``CARETAKER_COMFY_CLOSE_GRACE``   seconds a *complete* request's answer may
@@ -384,11 +404,35 @@ def mark_used() -> None:
 # The documented submission surfaces: Comfy's own ``POST /prompt`` and the
 # prefixed form a fronting proxy or client may use. Only these count as work.
 _SUBMISSION_PATHS: tuple[str, ...] = ("/prompt", "/api/prompt")
+# Passive read-only surfaces (caretaker#104): a GET to one of these never wakes
+# ComfyUI and never enters the slot gate, VRAM gate or eviction path. Each entry
+# is also accepted with an ``/api`` prefix, and ``/history/{id}`` is matched as a
+# prefix. ``GET /`` (the Comfy UI) is deliberately not here: it must wake.
+_PASSIVE_PROBE_PATHS: tuple[str, ...] = (
+    "/queue",
+    "/system_stats",
+    "/object_info",
+    "/history",
+    "/prompt",
+    "/ws",
+)
 # How many bytes of a single request head are buffered before the framer gives
 # up. 8 KiB covers a real client head with cookies and an authorization header
 # (the common server default is 8-16 KiB); beyond it the queue snapshot stays
 # the authority instead of buffering without bound.
 _REQUEST_HEAD_MAX = 8192
+# The head wait is a deadline, never zero: a minimal bound still lets a request
+# already in flight be read while keeping a silent connection from pinning the
+# idle hold or delaying the close.
+_MIN_HEAD_TIMEOUT_S = 0.05
+_DEFAULT_HEAD_TIMEOUT_S = 5.0
+
+
+def _request_path(target: str) -> str:
+    """Path of an HTTP request target, normalising absolute-form and queries."""
+    if "://" in target:  # absolute-form request target
+        target = urlparse(target).path or "/"
+    return target.split("?", 1)[0].split("#", 1)[0]
 
 
 def _is_submission(request_line: str) -> bool:
@@ -400,11 +444,89 @@ def _is_submission(request_line: str) -> bool:
     parts = request_line.split()
     if len(parts) < 2 or parts[0].upper() != "POST":
         return False
-    target = parts[1]
-    if "://" in target:  # absolute-form request target
-        target = urlparse(target).path or "/"
-    path = target.split("?", 1)[0].split("#", 1)[0]
+    path = _request_path(parts[1])
     return (path.rstrip("/") or "/") in _SUBMISSION_PATHS
+
+
+def _is_passive_probe(request_line: str) -> bool:
+    """True when a client's first request line is a passive read-only poll.
+
+    Only ``GET`` qualifies, and only on the documented read-only surfaces
+    (``/queue``, ``/system_stats``, ``/object_info``, ``/history``,
+    ``/history/{id}``, ``/prompt``, ``/ws``) — with or without the ``/api``
+    prefix. The target is normalised like ``_is_submission``: absolute-form is
+    reduced to its path, and a query string, fragment or trailing slash is
+    ignored."""
+    parts = request_line.split()
+    if len(parts) < 2 or parts[0].upper() != "GET":
+        return False
+    path = _request_path(parts[1]).rstrip("/") or "/"
+    if path.startswith("/api/"):
+        path = path[4:] or "/"
+    return path in _PASSIVE_PROBE_PATHS or path.startswith("/history/")
+
+
+def _classify_request_head(buffer: bytes) -> str:
+    """Classify prefetched request bytes: ``probe``, ``non_probe`` or ``need_more``.
+
+    As soon as the first request line is complete the classification is final.
+    Before that, bytes that cannot begin a ``GET`` request line already prove
+    this is not a probe — so a non-HTTP byte stream or a POST wakes immediately
+    without waiting for a head terminator it never sends."""
+    if not buffer:
+        return "need_more"
+    line_end = buffer.find(b"\r\n")
+    if line_end != -1:
+        line = buffer[:line_end].decode("latin-1")
+        return "probe" if _is_passive_probe(line) else "non_probe"
+    prefix = bytes(buffer[:4]).upper()
+    if len(prefix) < 4:
+        return "need_more" if b"GET ".startswith(prefix) else "non_probe"
+    return "need_more" if prefix == b"GET " else "non_probe"
+
+
+async def _prefetch_request_head(reader: asyncio.StreamReader) -> tuple[bytes, str]:
+    """Read the first request head with a bounded wait and byte cap.
+
+    Returns ``(prefetched, kind)`` with kind ``probe`` | ``non_probe`` |
+    ``none``. The bytes are kept exactly as read so the pump can replay them
+    first; the wait is bounded by ``CARETAKER_COMFY_HEAD_TIMEOUT`` as a total
+    deadline (a trickling client cannot stretch it forever) and the buffer by
+    ``_REQUEST_HEAD_MAX``. ``none`` means no complete request line arrived
+    (nothing sent, EOF, or an incomplete head within the bound): the caller
+    closes quietly and never wakes ComfyUI."""
+    timeout_s = _head_timeout_seconds()
+    deadline = time.monotonic() + timeout_s
+    buffer = bytearray()
+    while len(buffer) < _REQUEST_HEAD_MAX:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        size = min(65536, _REQUEST_HEAD_MAX - len(buffer))
+        try:
+            chunk = await asyncio.wait_for(reader.read(size), timeout=remaining)
+        except TimeoutError:
+            break
+        except (ConnectionError, OSError):
+            break
+        if not chunk:
+            break  # EOF: classify what already arrived
+        buffer.extend(chunk)
+        kind = _classify_request_head(bytes(buffer))
+        # A proven non-probe (a non-GET stream, a POST, garbage) wakes
+        # immediately; a probe is read through the complete head so the decision
+        # is taken on the whole head, still bounded by the deadline/cap above
+        # (and classified from the line if time runs out).
+        if kind != "need_more" and (kind == "non_probe" or b"\r\n\r\n" in buffer):
+            return bytes(buffer), kind
+    kind = _classify_request_head(bytes(buffer))
+    if kind == "need_more":
+        # An oversized non-HTTP first line is not a probe; anything shorter
+        # that never completed a request line is not a request at all.
+        if buffer and len(buffer) >= _REQUEST_HEAD_MAX:
+            return bytes(buffer), "non_probe"
+        return bytes(buffer), "none"
+    return bytes(buffer), kind
 
 
 class _WorkSniffer:
@@ -951,6 +1073,10 @@ class _ProxySession:
         self.upstream_writer: asyncio.StreamWriter | None = None
         self.sniff = _WorkSniffer(mark_used)
         self.hold = _IdleHold()
+        # First request head prefetched before the wake/gate decision
+        # (caretaker#104); the pump replays it into the upstream direction
+        # exactly once, ahead of every later read.
+        self.prefetched: bytes = b""
         self._sem: asyncio.Semaphore | None = None
         self._released = False
         self._closed = False
@@ -1101,6 +1227,7 @@ async def _pipe(
     *,
     sniff: _WorkSniffer | None = None,
     hold: _IdleHold | None = None,
+    initial: bytes = b"",
 ) -> None:
     """Pump bytes one direction; give up after connection silence.
 
@@ -1129,10 +1256,39 @@ async def _pipe(
     completes — a stalled client, or a ``Content-Length`` that lies — keeps it
     open until the silence budget closes the connection, which is bounded by
     design: the alternative is either cutting live uploads or letting an idle
-    socket pin the release forever."""
+    socket pin the release forever.
+
+    ``initial`` is the request head the proxy prefetched before its wake/gate
+    decision: it is forwarded first — through the same sniffer/hold path and
+    exactly once — before the reader loop continues with the live socket."""
     conn_idle = _conn_idle_seconds()
     eof = False
+
+    async def _forward(chunk: bytes) -> None:
+        if sniff is not None:
+            sniff.feed(chunk)
+            if hold is not None:
+                # Follow the message, not the connection: the hold stays
+                # open until the request is complete (a fragmented head and
+                # a streaming body both count) and closes between requests,
+                # so a keep-alive poller can never pin the release.
+                if sniff.in_message:
+                    hold.open()
+                else:
+                    hold.close()
+        writer.write(chunk)
+        if conn_idle > 0:
+            await asyncio.wait_for(writer.drain(), timeout=conn_idle)
+        else:
+            await writer.drain()
+
     try:
+        if initial:
+            # The request head the proxy read before deciding wake/gate/slot is
+            # replayed first — through the same sniffer/hold path and exactly
+            # once, so classification and byte order match an unpaused stream
+            # (caretaker#104).
+            await _forward(initial)
         while True:
             if conn_idle > 0:
                 chunk = await asyncio.wait_for(reader.read(65536), timeout=conn_idle)
@@ -1141,22 +1297,7 @@ async def _pipe(
             if not chunk:
                 eof = True
                 break
-            if sniff is not None:
-                sniff.feed(chunk)
-                if hold is not None:
-                    # Follow the message, not the connection: the hold stays
-                    # open until the request is complete (a fragmented head and
-                    # a streaming body both count) and closes between requests,
-                    # so a keep-alive poller can never pin the release.
-                    if sniff.in_message:
-                        hold.open()
-                    else:
-                        hold.close()
-            writer.write(chunk)
-            if conn_idle > 0:
-                await asyncio.wait_for(writer.drain(), timeout=conn_idle)
-            else:
-                await writer.drain()
+            await _forward(chunk)
     except TimeoutError:
         logger.info(
             "Comfy proxy: connection made no progress for %ss — releasing", conn_idle
@@ -1206,6 +1347,29 @@ def _conn_idle_seconds() -> int:
     reader, a write that is not accepted, and the final flush of a request the
     client already finished sending (0 = no limit)."""
     return _env_int("CARETAKER_COMFY_CONN_IDLE_TIMEOUT", 300)
+
+
+def _head_timeout_seconds() -> float:
+    """How long the proxy waits for the first request head before deciding.
+
+    ``CARETAKER_COMFY_HEAD_TIMEOUT`` (default 5 s; floats accepted so sub-second
+    bounds are testable). A client that sends no request within the bound is
+    closed quietly without waking ComfyUI (caretaker#104). Unparsable values
+    fall back to the default; non-positive values collapse to the minimal
+    deadline rather than making every legitimate request race the clock."""
+    raw = _env("CARETAKER_COMFY_HEAD_TIMEOUT", str(int(_DEFAULT_HEAD_TIMEOUT_S))).strip()
+    try:
+        value = float(raw)
+    except ValueError:
+        logger.warning(
+            "⚠️ CARETAKER_COMFY_HEAD_TIMEOUT=%r is not a number — using %s",
+            raw,
+            _DEFAULT_HEAD_TIMEOUT_S,
+        )
+        return _DEFAULT_HEAD_TIMEOUT_S
+    if value < _MIN_HEAD_TIMEOUT_S:
+        return _MIN_HEAD_TIMEOUT_S
+    return value
 
 
 def _close_grace() -> int:
@@ -1389,6 +1553,14 @@ async def _synthetic_503(
         with contextlib.suppress(Exception):
             writer.close()
             await writer.wait_closed()
+
+
+def _comfy_not_running_body() -> dict[str, Any]:
+    """Synthetic 503 body for a passive probe while ComfyUI is down."""
+    return {
+        "error": "comfy_not_running",
+        "message": "ComfyUI is not running; a passive read-only poll does not wake it",
+    }
 
 
 async def _evict_and_record(
@@ -1800,12 +1972,19 @@ async def _handle_client(
     client_reader: asyncio.StreamReader,
     client_writer: asyncio.StreamWriter,
 ) -> None:
-    """Wake Comfy on an incoming connection, then pump bytes both ways.
+    """Prefetch the first request head, decide wake/gate, then pump bytes both ways.
 
     A connection is not activity: this handler never touches the idle clock
     (that is what let a polling client keep Comfy alive forever). What the
     connection *carries* is recognised as it passes — ``_WorkSniffer`` — and a
     fully received job submission is what resets the clock.
+
+    The first request head is read before any decision (caretaker#104): a
+    passive read-only probe never starts ComfyUI and never runs the VRAM gate,
+    its nudge or an engine eviction, and never waits on a connection slot; any
+    other request (job submission, Comfy UI, ``/interrupt``, ``/free``, ...)
+    keeps the wake/slot/gate path. The prefetched bytes are replayed first by
+    the pump, through the sniffer and idle hold like any other bytes.
 
     What the connection *holds* is an ``_ProxySession``: its idle hold (a
     deferral, never work), its slot and its two sockets. The session is closed in
@@ -1822,6 +2001,11 @@ async def _handle_client(
 
 async def _pump(session: _ProxySession) -> None:
     """Pump both directions until either ends, then fold the session.
+
+    The request head prefetched before the wake/gate decision is handed to the
+    client → upstream pipe as its first chunk (and consumed from the session so
+    it can never be replayed twice); the rest of the conversation streams after
+    it unchanged.
 
     The session lives exactly as long as the conversation does: whichever side
     finishes ends it, so a client that disconnects is closed instead of waiting
@@ -1840,12 +2024,14 @@ async def _pump(session: _ProxySession) -> None:
     is the *slot*, never the pipe: the bytes the client already sent still have to
     reach Comfy, and a peer that truly stopped reading is ended by the
     connection-silence budget instead (caretaker#62, review round 1)."""
+    initial, session.prefetched = session.prefetched, b""
     to_upstream = asyncio.create_task(
         _pipe(
             session.client_reader,
             session.upstream_writer,
             sniff=session.sniff,
             hold=session.hold,
+            initial=initial,
         )
     )
     to_client = asyncio.create_task(
@@ -1893,19 +2079,58 @@ async def _pump(session: _ProxySession) -> None:
 
 
 async def _prepare_upstream(session: _ProxySession) -> bool:
-    """Wake/gate/slot/connect. True when the connection may be pumped.
+    """Prefetch the request head, then wake/gate/slot/connect for work.
 
     False when it was already answered (503 or closed) — or when the client left
     while we were waking Comfy or queued for a slot. The session folds the slot
     and the hold on every path, so there is no early return that can leak them.
 
-    Nothing here marks work: the client's request has not been read yet, so what
-    it carries stays unknown until the pump classifies it."""
+    The first request head is read here, bounded by
+    ``CARETAKER_COMFY_HEAD_TIMEOUT`` and ``_REQUEST_HEAD_MAX`` (caretaker#104),
+    and stored on the session for the pump to replay first. A passive read-only
+    probe (``_is_passive_probe``) never starts ComfyUI, never runs the evict
+    pre-gate, the VRAM gate, its ``/free`` nudge or a connection slot: Comfy
+    down answers a synthetic 503 ``comfy_not_running``; Comfy up is forwarded
+    byte-identically without a slot. Any other request keeps the wake path
+    (including the ``evict`` pre-start gate pass), slot and post-start gate. A
+    client that sends no complete request line within the bound is closed
+    quietly without waking ComfyUI.
+
+    Nothing here marks work: the prefetched head is only classified for the
+    wake/gate decision; ``_WorkSniffer`` in the pump still decides what counts
+    as work once the complete request has arrived."""
     client_reader = session.client_reader
     client_writer = session.client_writer
+    head, kind = await _prefetch_request_head(client_reader)
+    session.prefetched = head
+    if kind == "none":
+        # No complete request line within the bound (nothing sent, EOF, or a
+        # truncated head): never wake ComfyUI for it, close quietly.
+        return False
     if session.client_gone():
         return False
     internal_host, internal_port = upstream_target()
+    if kind == "probe":
+        # Passive read-only poll: no wake, no evict pre-gate, no VRAM gate, no
+        # connection slot. Answer 503 when Comfy is down; forward untouched
+        # when it is up (caretaker#104).
+        if await _queue_snapshot() is None:
+            await _synthetic_503(client_reader, client_writer, _comfy_not_running_body())
+            return False
+        if session.client_gone():
+            return False
+        try:
+            upstream_reader, upstream_writer = await asyncio.open_connection(
+                internal_host, int(internal_port)
+            )
+        except Exception as exc:  # noqa: BLE001 — race with Comfy going down
+            logger.warning(
+                "Comfy wake proxy: upstream connect failed for passive probe: %r", exc
+            )
+            await _synthetic_503(client_reader, client_writer, _comfy_not_running_body())
+            return False
+        session.attach_upstream(upstream_reader, upstream_writer)
+        return True
     comfy_up = await _queue_snapshot() is not None
     if not comfy_up:
         # Under ``evict`` the GPU must be free BEFORE Comfy claims it. The

@@ -437,10 +437,18 @@ async def test_proxy_wake_failure_closes_connection(monkeypatch, proxy_listener)
     writer.write(b"GET / HTTP/1.0\r\n\r\n")
     await writer.drain()
     # Contract: a failed wake drops the connection WITHOUT response data —
-    # the client sees EOF or a reset, never a fake success.
-    with pytest.raises((ConnectionResetError, ConnectionAbortedError)):
-        await reader.read(100)
-    assert reader.at_eof() or reader.exception() is not None
+    # the client sees EOF or a reset, never a fake success. The request head is
+    # prefetched before the wake decision now, so the close is usually a clean
+    # FIN instead of an RST from unread inbound bytes.
+    got_reset = False
+    try:
+        data = await asyncio.wait_for(reader.read(100), timeout=3)
+    except (ConnectionResetError, ConnectionAbortedError):
+        got_reset = True
+        data = b""
+    assert data == b""
+    if not got_reset:
+        assert reader.at_eof() or reader.exception() is not None
 
 
 # --- status surface ---
@@ -694,6 +702,10 @@ async def test_slot_timeout_closes_with_503(monkeypatch, proxy_listener, allow_t
     await asyncio.sleep(0.3)  # A owns the only slot, upstream never answers
 
     b_reader, b_writer = await asyncio.open_connection("127.0.0.1", port)
+    # A non-probe request: a silent client is closed without waking or queueing
+    # now (caretaker#104), and this pin is about the slot wait timeout.
+    b_writer.write(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+    await b_writer.drain()
     body = await asyncio.wait_for(b_reader.read(4096), timeout=6)
     assert b"503 Service Unavailable" in body
     assert b"comfy_slot_timeout" in body
@@ -784,6 +796,8 @@ async def test_vram_gate_fail_policy_rejects_without_free(monkeypatch, proxy_lis
     port = await proxy_listener()
 
     reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    writer.write(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+    await writer.drain()
     body = await asyncio.wait_for(reader.read(4096), timeout=5)
     assert b"comfy_vram_unavailable" in body
     assert b'"free_mb": 100' in body
@@ -1694,6 +1708,21 @@ class _EofReader:
         return b""
 
 
+class _HeadReader:
+    """StreamReader double yielding one non-probe request head, then EOF.
+
+    No ``_eof``/``at_eof``: the client has not closed its side, it merely sent
+    the request before ``_prepare_upstream`` was called directly in a test.
+    """
+
+    def __init__(self, data: bytes = b"GET / HTTP/1.1\r\nHost: proxy\r\n\r\n") -> None:
+        self._data = data
+
+    async def read(self, _size: int = -1) -> bytes:
+        data, self._data = self._data, b""
+        return data
+
+
 def _comfy_down(monkeypatch) -> None:
     """Comfy never answers: the pre-start pass keeps its pre-start shape."""
 
@@ -1824,7 +1853,7 @@ async def test_evict_prewake_release_failure_reports_and_never_starts(monkeypatc
     monkeypatch.setattr(comfy_mod, "start_comfy", fake_start)
 
     writer = _FakeWriter()
-    session = comfy_mod._ProxySession(_EofReader(), writer)
+    session = comfy_mod._ProxySession(_HeadReader(), writer)
     assert await comfy_mod._prepare_upstream(session) is False
 
     body = writer.body()
@@ -1872,7 +1901,7 @@ async def test_wait_policy_never_releases_strata(monkeypatch):
     monkeypatch.setattr(comfy_mod, "start_comfy", fake_start)
 
     writer = _FakeWriter()
-    session = comfy_mod._ProxySession(_EofReader(), writer)
+    session = comfy_mod._ProxySession(_HeadReader(), writer)
     assert await comfy_mod._prepare_upstream(session) is False
 
     assert b"503 Service Unavailable" in writer.body()
@@ -2259,6 +2288,17 @@ async def _poll_queue(port, *, path="/queue"):
         writer.close()
 
 
+async def _ui_request(port, *, path="/"):
+    """One non-probe request (the Comfy UI) through the public port."""
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        writer.write(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".encode())
+        await writer.drain()
+        return await _read_response(reader)
+    finally:
+        writer.close()
+
+
 async def _submit_prompt(port, *, path="/prompt"):
     """One job submission through the public (proxied) port."""
     reader, writer = await asyncio.open_connection("127.0.0.1", port)
@@ -2412,8 +2452,10 @@ async def test_a_request_inside_the_wake_pipeline_defers_the_stop(
     port = await proxy_listener()
 
     # The first client takes the single slot and keeps it (it is being served).
+    # A non-probe request: passive polls skip the slot/gate path entirely
+    # (caretaker#104), and this pin is about a queued *request*.
     holder_reader, holder_writer = await asyncio.open_connection("127.0.0.1", port)
-    holder_writer.write(b"GET /queue HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+    holder_writer.write(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
     await holder_writer.drain()
     assert (await _read_response(holder_reader))[0] == 200
     assert comfy_mod._slot_active == 1
@@ -2421,7 +2463,7 @@ async def test_a_request_inside_the_wake_pipeline_defers_the_stop(
     # The second client is accepted and waits for the slot: its request has not
     # reached Comfy yet, so the idle release must not cut it off.
     waiter_reader, waiter_writer = await asyncio.open_connection("127.0.0.1", port)
-    waiter_writer.write(b"GET /queue HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+    waiter_writer.write(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
     await waiter_writer.drain()
     await _wait_until(lambda: comfy_mod._slot_waiting == 1)
     await _wait_until(lambda: comfy_mod._idle_holds == 1)
@@ -2445,7 +2487,9 @@ async def test_idle_stop_is_followed_by_a_wake_on_the_next_connection(
     monkeypatch, proxy_listener, allow_test_listener
 ):
     """The wake path survives the new clock: an idle-stopped Comfy is started
-    again by the next client connection, immediately after the stop."""
+    again by the next non-probe request, immediately after the stop — while a
+    passive poll to the stopped backend answers 503 without waking it
+    (caretaker#104)."""
     _env(monkeypatch, CARETAKER_COMFY_IDLE_SECONDS="5")
     state = {"running": [], "pending": [], "up": True}
     upstream, up_port, _handle = await _fake_comfy_upstream(allow_test_listener, state)
@@ -2479,9 +2523,16 @@ async def test_idle_stop_is_followed_by_a_wake_on_the_next_connection(
 
     shell.on_start = restart_upstream
 
+    # A passive poll neither wakes ComfyUI nor runs anything else: 503.
     status, body = await _poll_queue(port)
-    assert status == 200  # the client was served after the wake
-    assert json.loads(body)["queue_running"] == []
+    assert status == 503
+    assert json.loads(body)["error"] == "comfy_not_running"
+    assert shell.calls == [("stop", "echo stop")]
+
+    # The Comfy UI request is not passive: it wakes the backend and gets served.
+    status, body = await _ui_request(port)
+    assert status == 200
+    assert json.loads(body)["prompt_id"] == "p1"
     assert shell.calls == [("stop", "echo stop"), ("start", "echo start")]
     upstream.close()
 
@@ -2579,18 +2630,25 @@ async def test_handoff_to_the_pump_keeps_deferring_until_the_request_is_read(
     comfy_mod._last_activity_monotonic = time.monotonic() - 999
     stale = comfy_mod._last_activity_monotonic
 
-    # Connected, upstream piped, and nothing classified yet.
+    # Connected, upstream piped, and nothing classified yet: the client has
+    # started a non-probe request head but not completed it. (A silent client
+    # no longer even reaches the slot/pump path — caretaker#104 closes it after
+    # CARETAKER_COMFY_HEAD_TIMEOUT without waking.)
     reader, writer = await asyncio.open_connection("127.0.0.1", port)
     try:
+        writer.write(b"POST /pro")
+        await writer.drain()
         await _wait_until(lambda: comfy_mod._slot_active == 1)
         assert comfy_mod._idle_holds == 1
         assert await comfy_mod._idle_watcher_tick() == "deferred"
         assert comfy_mod._last_activity_monotonic == stale
         assert shell.calls == []
 
-        # The submission (on this socket) arrives, is classified, resets the
-        # clock and drops the guard.
-        assert (await _keepalive_request(reader, writer, "POST", "/prompt", b"{}"))[0] == 200
+        # The rest of the submission (on this socket) arrives, is classified,
+        # resets the clock and drops the guard.
+        writer.write(b"mpt HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}")
+        await writer.drain()
+        assert (await _read_response(reader))[0] == 200
         assert comfy_mod._last_activity_monotonic > stale
         await _wait_until(lambda: comfy_mod._idle_holds == 0)
     finally:
@@ -3038,9 +3096,10 @@ async def test_client_that_gives_up_without_a_slot_is_closed_at_once(
     monkeypatch.setattr(comfy_mod, "_shell", shell)
     port = await proxy_listener()
 
-    # The pooled client: one successful poll, then it stays connected and idle.
+    # The pooled client: one successful non-probe request (a passive poll skips
+    # the slot path since caretaker#104), then it stays connected and idle.
     pooled_reader, pooled_writer = await asyncio.open_connection("127.0.0.1", port)
-    pooled_writer.write(b"GET /queue HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+    pooled_writer.write(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
     await pooled_writer.drain()
     assert (await _read_response(pooled_reader))[0] == 200
     assert comfy_mod._slot_active == 1
@@ -3048,7 +3107,7 @@ async def test_client_that_gives_up_without_a_slot_is_closed_at_once(
 
     # The impatient client: queued for the slot, then gone.
     waiter_reader, waiter_writer = await asyncio.open_connection("127.0.0.1", port)
-    waiter_writer.write(b"GET /queue HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+    waiter_writer.write(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
     await waiter_writer.drain()
     await _wait_until(lambda: comfy_mod._slot_waiting == 1)
     assert comfy_mod._idle_holds == 1
@@ -3396,7 +3455,9 @@ async def test_a_slot_behind_a_blocked_pipe_is_bounded_by_the_silence_budget(
                 writer.write(b"y" * 65536)
                 await writer.drain()
     writer.write_eof()  # ignored by the socket: its buffer is full
-    assert comfy_mod._slot_active == 1  # the permit is really held right now
+    # The head is prefetched before the slot decision (caretaker#104); give the
+    # proxy task its event-loop turn to read it and acquire the permit.
+    await _wait_until(lambda: comfy_mod._slot_active == 1, timeout=2)
 
     await _wait_until(lambda: comfy_mod._slot_active == 0, timeout=6)
     await _wait_until(lambda: not comfy_mod._live_sessions, timeout=6)
@@ -3498,7 +3559,9 @@ async def test_shutdown_returns_while_a_proxied_connection_is_held(
 
     reader, writer = await asyncio.open_connection("127.0.0.1", port)
     try:
-        writer.write(b"GET /queue HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        # A non-probe request: it takes the slot the connection holds (passive
+        # polls skip the slot path since caretaker#104).
+        writer.write(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
         await writer.drain()
         assert (await _read_response(reader))[0] == 200
         assert comfy_mod._slot_active == 1  # the connection holds the only slot
@@ -3857,3 +3920,455 @@ async def test_a_permit_granted_to_an_already_closed_session_is_returned(
     ok, granted = await comfy_mod._acquire_slot(1)
     assert ok
     comfy_mod._release_slot(granted)
+
+
+# --- caretaker#104: passive polls neither wake ComfyUI nor evict engines ---
+#
+# The wake/gate decision used to happen before any client byte was read, so
+# oelala's ``GET /queue`` every 2 s started an idle-stopped ComfyUI and a poll
+# connection ran the evict pre-gate and released the loaded LLM engine. The
+# first request head is now prefetched (bounded) and classified on the request
+# line: passive read-only probes answer 503 when Comfy is down and forward
+# untouched (no slot, no VRAM gate, no eviction) when it is up; every other
+# request keeps the wake/gate/slot path. The prefetched bytes are replayed first
+# into the pump byte-identically.
+
+
+@pytest.mark.parametrize(
+    "request_line",
+    [
+        "GET /queue HTTP/1.1",
+        "GET /queue/ HTTP/1.1",
+        "GET /queue?sid=1 HTTP/1.1",
+        "GET /system_stats HTTP/1.1",
+        "GET /object_info HTTP/1.1",
+        "GET /history HTTP/1.1",
+        "GET /history/abc-123 HTTP/1.1",
+        "GET /history/abc-123/?x=1 HTTP/1.1",
+        "GET /prompt HTTP/1.1",
+        "GET /ws HTTP/1.1",
+        "GET /api/queue HTTP/1.1",
+        "GET /api/system_stats/ HTTP/1.1",
+        "GET /api/object_info?node=KSampler HTTP/1.1",
+        "GET /api/history/xyz HTTP/1.1",
+        "GET /api/prompt HTTP/1.1",
+        "GET /api/ws HTTP/1.1",
+        "GET http://127.0.0.1:8188/queue HTTP/1.1",
+        "GET http://127.0.0.1:8188/api/history/abc?x=1 HTTP/1.1",
+        "get /queue HTTP/1.1",
+    ],
+)
+def test_passive_probe_classification(request_line):
+    assert comfy_mod._is_passive_probe(request_line) is True
+
+
+@pytest.mark.parametrize(
+    "request_line",
+    [
+        "GET / HTTP/1.1",
+        "GET /index.html HTTP/1.1",
+        "GET /queue/extra HTTP/1.1",
+        "GET /api/ HTTP/1.1",
+        "GET /object_infofoo HTTP/1.1",
+        "POST /prompt HTTP/1.1",
+        "POST /api/prompt HTTP/1.1",
+        "POST /interrupt HTTP/1.1",
+        "POST /free HTTP/1.1",
+        "POST /queue HTTP/1.1",
+        "HEAD /queue HTTP/1.1",
+        "PUT /history HTTP/1.1",
+        "",
+        "GARBAGE",
+    ],
+)
+def test_non_probe_classification(request_line):
+    assert comfy_mod._is_passive_probe(request_line) is False
+
+
+def test_head_timeout_knob_is_configurable_and_validated(monkeypatch):
+    _env(monkeypatch)
+    monkeypatch.delenv("CARETAKER_COMFY_HEAD_TIMEOUT", raising=False)
+    assert comfy_mod._head_timeout_seconds() == 5.0
+    monkeypatch.setenv("CARETAKER_COMFY_HEAD_TIMEOUT", "0.25")
+    assert comfy_mod._head_timeout_seconds() == 0.25  # a non-default value is honoured
+    monkeypatch.setenv("CARETAKER_COMFY_HEAD_TIMEOUT", "0")
+    assert comfy_mod._head_timeout_seconds() == comfy_mod._MIN_HEAD_TIMEOUT_S
+    monkeypatch.setenv("CARETAKER_COMFY_HEAD_TIMEOUT", "soon")
+    assert comfy_mod._head_timeout_seconds() == 5.0
+
+
+@pytest.mark.asyncio
+async def test_probe_down_answers_503_without_waking_gating_or_slot(
+    monkeypatch, proxy_listener
+):
+    """Comfy down + passive poll: synthetic 503, never start, gate, evict or slot."""
+    _env(
+        monkeypatch,
+        CARETAKER_COMFY_VRAM_MIN_FREE_MB="1000",
+        CARETAKER_COMFY_VRAM_POLICY="evict",
+    )
+
+    async def snap():
+        return None  # comfy down
+
+    monkeypatch.setattr(comfy_mod, "_queue_snapshot", snap)
+    calls: list[object] = []
+
+    async def fake_start():
+        calls.append("start")
+        return True
+
+    async def fake_gate(*, comfy_running=None):
+        calls.append(("gate", comfy_running))
+
+    async def fake_acquire(*_args, **_kwargs):
+        calls.append("slot")
+        return False, None
+
+    async def fake_evict():
+        calls.append("evict")
+
+    monkeypatch.setattr(comfy_mod, "start_comfy", fake_start)
+    monkeypatch.setattr(comfy_mod, "_vram_gate", fake_gate)
+    monkeypatch.setattr(comfy_mod, "_acquire_slot", fake_acquire)
+    comfy_mod.set_llama_evict_hook(fake_evict)
+    port = await proxy_listener()
+    requests = (
+        b"GET /queue HTTP/1.1\r\nHost: proxy\r\n\r\n",
+        b"GET /system_stats HTTP/1.1\r\nHost: proxy\r\n\r\n",
+        b"GET /object_info HTTP/1.1\r\nHost: proxy\r\n\r\n",
+        b"GET /history HTTP/1.1\r\nHost: proxy\r\n\r\n",
+        b"GET /history/abc HTTP/1.1\r\nHost: proxy\r\n\r\n",
+        b"GET /prompt HTTP/1.1\r\nHost: proxy\r\n\r\n",
+        b"GET /ws HTTP/1.1\r\nHost: proxy\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+        b"GET /api/queue HTTP/1.1\r\nHost: proxy\r\n\r\n",
+    )
+    try:
+        for request in requests:
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            try:
+                writer.write(request)
+                await writer.drain()
+                status, body = await _read_response(reader)
+                assert status == 503
+                assert json.loads(body)["error"] == "comfy_not_running"
+            finally:
+                writer.close()
+            assert calls == [], "a passive poll woke, gated, evicted or queued"
+    finally:
+        comfy_mod.set_llama_evict_hook(None)
+
+
+async def _recording_http_upstream(allow_test_listener):
+    """Real HTTP upstream recording each raw request (head + body) and answering 200."""
+    received: list[bytes] = []
+
+    async def handle(reader, writer):
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+            body_len = 0
+            for line in head.decode("latin-1").split("\r\n")[1:]:
+                name, _sep, value = line.partition(":")
+                if name.strip().lower() == "content-length":
+                    body_len = int(value.strip() or 0)
+            body = await reader.readexactly(body_len) if body_len else b""
+            received.append(head + body)
+            payload = b'{"ok": true}'
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                + str(len(payload)).encode()
+                + b"\r\n\r\n"
+                + payload
+            )
+            await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError, OSError):
+            pass
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    allow_test_listener(server)
+    return server, server.sockets[0].getsockname()[1], received
+
+
+@pytest.mark.asyncio
+async def test_probe_bypasses_gate_and_slot_while_submission_uses_them(
+    monkeypatch, proxy_listener, allow_test_listener
+):
+    """Comfy up: a poll forwards byte-identically with no gate/slot/start, while
+    a submission still acquires the slot and runs the post-start VRAM gate."""
+    _env(
+        monkeypatch,
+        CARETAKER_COMFY_VRAM_MIN_FREE_MB="1000",
+        CARETAKER_COMFY_VRAM_POLICY="evict",
+    )
+
+    async def snap():
+        return {"queue_running": [], "queue_pending": []}
+
+    monkeypatch.setattr(comfy_mod, "_queue_snapshot", snap)
+    gate_calls: list[object] = []
+    acquire_calls: list[int] = []
+    start_calls: list[int] = []
+
+    async def spy_gate(*, comfy_running=None):
+        gate_calls.append(comfy_running)
+
+    real_acquire = comfy_mod._acquire_slot
+
+    async def spy_acquire(*args, **kwargs):
+        acquire_calls.append(1)
+        return await real_acquire(*args, **kwargs)
+
+    async def spy_start():
+        start_calls.append(1)
+        return True
+
+    monkeypatch.setattr(comfy_mod, "_vram_gate", spy_gate)
+    monkeypatch.setattr(comfy_mod, "_acquire_slot", spy_acquire)
+    monkeypatch.setattr(comfy_mod, "start_comfy", spy_start)
+    upstream, up_port, received = await _recording_http_upstream(allow_test_listener)
+    _point_comfy_at(monkeypatch, up_port)
+    port = await proxy_listener()
+
+    probe = (
+        b"GET http://127.0.0.1:8188/queue/?sid=1 HTTP/1.1\r\n"
+        b"Host: 127.0.0.1\r\nX-Probe: caretaker\r\n\r\n"
+    )
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        writer.write(probe)
+        await writer.drain()
+        assert (await _read_response(reader))[0] == 200
+    finally:
+        writer.close()
+    assert received == [probe]  # byte-identical forward of the poll
+    assert gate_calls == []
+    assert acquire_calls == []
+    assert start_calls == []
+
+    body = b'{"prompt": {}}'
+    submit = (
+        b"POST /prompt HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: "
+        + str(len(body)).encode()
+        + b"\r\n\r\n"
+        + body
+    )
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        writer.write(submit)
+        await writer.drain()
+        assert (await _read_response(reader))[0] == 200
+    finally:
+        writer.close()
+    assert received == [probe, submit]
+    assert acquire_calls == [1]  # the submission took the slot
+    assert gate_calls == [None]  # and ran the gate once, post-start
+    assert start_calls == []
+    upstream.close()
+
+
+@pytest.mark.asyncio
+async def test_submission_down_wakes_pregates_slots_and_gates(
+    monkeypatch, proxy_listener, allow_test_listener
+):
+    """Comfy down + POST /prompt keeps the full wake path in order:
+    evict pre-gate, start, slot, post-start VRAM gate, then forward."""
+    _env(
+        monkeypatch,
+        CARETAKER_COMFY_VRAM_MIN_FREE_MB="1000",
+        CARETAKER_COMFY_VRAM_POLICY="evict",
+    )
+    events: list[tuple[str, object]] = []
+    state = {"up": False}
+
+    async def snap():
+        if not state["up"]:
+            return None
+        return {"queue_running": [], "queue_pending": []}
+
+    async def spy_gate(*, comfy_running=None):
+        events.append(("gate", comfy_running))
+
+    async def spy_start():
+        events.append(("start", None))
+        state["up"] = True
+        return True
+
+    real_acquire = comfy_mod._acquire_slot
+
+    async def spy_acquire(*args, **kwargs):
+        events.append(("slot", None))
+        return await real_acquire(*args, **kwargs)
+
+    monkeypatch.setattr(comfy_mod, "_queue_snapshot", snap)
+    monkeypatch.setattr(comfy_mod, "_vram_gate", spy_gate)
+    monkeypatch.setattr(comfy_mod, "start_comfy", spy_start)
+    monkeypatch.setattr(comfy_mod, "_acquire_slot", spy_acquire)
+    upstream, up_port, received = await _recording_http_upstream(allow_test_listener)
+    _point_comfy_at(monkeypatch, up_port)
+    port = await proxy_listener()
+
+    body = b'{"prompt": {"1": {}}}'
+    submit = (
+        b"POST /prompt HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: "
+        + str(len(body)).encode()
+        + b"\r\n\r\n"
+        + body
+    )
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        writer.write(submit)
+        await writer.drain()
+        assert (await _read_response(reader))[0] == 200
+    finally:
+        writer.close()
+    assert events == [
+        ("gate", False),  # evict pre-gate before starting Comfy
+        ("start", None),
+        ("slot", None),
+        ("gate", None),  # post-start gate inside the slot
+    ]
+    assert received == [submit]
+    upstream.close()
+
+
+@pytest.mark.asyncio
+async def test_prefetched_probe_head_and_tail_reach_upstream_in_order(
+    monkeypatch, proxy_listener, allow_test_listener
+):
+    """A probe head split across writes arrives byte-identically: the prefetched
+    part is replayed first and the rest streams after it."""
+    _env(monkeypatch)
+
+    async def snap():
+        return {"queue_running": [], "queue_pending": []}
+
+    monkeypatch.setattr(comfy_mod, "_queue_snapshot", snap)
+    upstream, up_port, received = await _recording_http_upstream(allow_test_listener)
+    _point_comfy_at(monkeypatch, up_port)
+    port = await proxy_listener()
+
+    part1 = b"GET /queue HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+    part2 = b"X-Fragment: tail\r\n\r\n"
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        writer.write(part1)
+        await writer.drain()
+        await asyncio.sleep(0.05)  # prefetch classifies the request line as a probe
+        writer.write(part2)
+        await writer.drain()
+        assert (await _read_response(reader))[0] == 200
+    finally:
+        writer.close()
+    assert received == [part1 + part2]
+    upstream.close()
+
+
+@pytest.mark.asyncio
+async def test_pipe_replays_a_prefetched_head_through_the_sniffer_exactly_once():
+    """_pipe(initial=...) forwards the prefetched head first, unchanged and once;
+    the sniffer sees it and marks the completed submission exactly once."""
+    marks: list[int] = []
+    sniff = comfy_mod._WorkSniffer(lambda: marks.append(1))
+    hold = comfy_mod._IdleHold()
+    initial = b"POST /pro"
+    rest = b"mpt HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n{}"
+
+    class _ChunksReader:
+        def __init__(self, chunks: list[bytes]) -> None:
+            self._chunks = list(chunks)
+
+        async def read(self, _size: int = -1) -> bytes:
+            return self._chunks.pop(0) if self._chunks else b""
+
+    writer = _FakeWriter()
+    assert comfy_mod._idle_holds == 1
+    await comfy_mod._pipe(
+        _ChunksReader([rest]), writer, sniff=sniff, hold=hold, initial=initial
+    )
+    assert writer.body() == initial + rest
+    assert marks == [1]
+    assert sniff.decided is True and sniff.in_message is False
+    assert comfy_mod._idle_holds == 0
+
+
+@pytest.mark.asyncio
+async def test_probe_is_served_while_the_only_slot_is_held(
+    monkeypatch, proxy_listener, allow_test_listener
+):
+    """A poll never waits on a slot: with MAX_CONCURRENT=1 occupied by a
+    non-probe keep-alive client, the poll is still served immediately."""
+    _env(monkeypatch, CARETAKER_COMFY_MAX_CONCURRENT="1")
+    upstream, up_port, _handle = await _fake_comfy_upstream(allow_test_listener)
+    _point_comfy_at(monkeypatch, up_port)
+    port = await proxy_listener()
+
+    holder_reader, holder_writer = await asyncio.open_connection("127.0.0.1", port)
+    holder_writer.write(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+    await holder_writer.drain()
+    assert (await _read_response(holder_reader))[0] == 200
+    assert comfy_mod._slot_active == 1  # the holder owns the only permit
+
+    status, body = await asyncio.wait_for(_poll_queue(port), timeout=3)
+    assert status == 200
+    assert json.loads(body)["queue_running"] == []
+    assert comfy_mod._slot_waiting == 0  # never queued
+    assert comfy_mod._slot_active == 1  # the holder still owns its permit
+    holder_writer.close()
+    upstream.close()
+
+
+@pytest.mark.asyncio
+async def test_silent_client_is_closed_without_waking_comfy(monkeypatch, proxy_listener):
+    """A client that sends nothing (or closes) within the head bound is closed
+    quietly: no Comfy probe/start/gate/slot happens."""
+    _env(
+        monkeypatch,
+        CARETAKER_COMFY_HEAD_TIMEOUT="0.2",
+        CARETAKER_COMFY_VRAM_MIN_FREE_MB="1000",
+        CARETAKER_COMFY_VRAM_POLICY="evict",
+    )
+    calls: list[object] = []
+
+    async def snap():
+        calls.append("snap")
+
+    async def fake_start():
+        calls.append("start")
+        return True
+
+    async def fake_gate(*, comfy_running=None):
+        calls.append(("gate", comfy_running))
+
+    monkeypatch.setattr(comfy_mod, "_queue_snapshot", snap)
+    monkeypatch.setattr(comfy_mod, "start_comfy", fake_start)
+    monkeypatch.setattr(comfy_mod, "_vram_gate", fake_gate)
+    port = await proxy_listener()
+
+    # Connected, sends nothing: closed at the head-timeout bound with no response.
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        started = time.monotonic()
+        data = await asyncio.wait_for(reader.read(100), timeout=3)
+        elapsed = time.monotonic() - started
+        assert data == b""
+        assert elapsed < 2.0
+    finally:
+        writer.close()
+
+    # Connected and closes within the bound: same quiet close.
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    writer.close()
+    await writer.wait_closed()
+    try:
+        try:
+            data = await asyncio.wait_for(reader.read(100), timeout=2)
+        except (ConnectionResetError, ConnectionAbortedError):
+            data = b""
+        assert data == b""
+    finally:
+        reader.feed_eof()
+
+    await _wait_until(lambda: comfy_mod._idle_holds == 0, timeout=2)
+    assert calls == [], "a silent connection probed, woke or gated ComfyUI"
