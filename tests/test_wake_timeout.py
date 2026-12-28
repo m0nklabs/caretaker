@@ -84,6 +84,7 @@ class _ScriptedProcess(FakeServerProcess):
         *,
         running: bool | None = True,
         exit_code: int | None = None,
+        signal_name: str | None = None,
         is_failed: bool = False,
         restart_counts: tuple[int, ...] = (0,),
         health_ok: bool = False,
@@ -95,6 +96,7 @@ class _ScriptedProcess(FakeServerProcess):
             running=running,
         )
         self._scripted_exit_code = exit_code
+        self._scripted_signal = signal_name
         self._restart_counts = restart_counts
         self._restart_reads = 0
 
@@ -105,6 +107,9 @@ class _ScriptedProcess(FakeServerProcess):
 
     async def service_exit_code(self) -> int | None:
         return self._scripted_exit_code
+
+    async def service_signal(self) -> str | None:
+        return self._scripted_signal
 
 
 # --------------------------------------------------------------- manager layer
@@ -135,6 +140,16 @@ class _ScriptedProcess(FakeServerProcess):
             _ScriptedProcess(running=None, exit_code=1),
             False,
             id="exited-nonzero",
+        ),
+        pytest.param(
+            _ScriptedProcess(running=None, exit_code=None, signal_name="SIGKILL"),
+            False,
+            id="unknown-liveness-signal-death",
+        ),
+        pytest.param(
+            _ScriptedProcess(running=None, exit_code=0, signal_name="SIGKILL"),
+            False,
+            id="unknown-liveness-signal-death-with-zero-exit-status",
         ),
         pytest.param(
             _ScriptedProcess(running=None, exit_code=None, is_failed=True),
@@ -203,6 +218,54 @@ async def test_wait_for_health_result_keeps_truthiness_and_reason(
     stalled = await stalled_mgr._wait_for_health("minimal")
     assert not stalled
     assert stalled.timed_out and not stalled.crashed and not stalled.healthy
+
+
+async def test_systemd_probes_can_report_signal_while_liveness_and_exit_code_are_unknown(
+    tmp_path: Path, isolated_paths: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Confirm the review's hypothetical: the systemd probes are independent calls.
+
+    A probe split — ``is-active`` answering an unmodelled state (``failed`` →
+    ``is_running() is None``), the ``is-failed`` and ``ExecMainStatus`` probes
+    unavailable (``False`` / ``None``), while ``show -p ExecMainCode -p
+    ExecMainStatus`` succeeds — lets ``SystemdServerProcess`` report SIGKILL
+    with unknown liveness and no exit code. The readiness-wait crash check must
+    treat that as a failed load, not a wake timeout.
+    """
+    from caretaker.manager_llamacpp import SystemdServerProcess
+
+    class _Result:
+        def __init__(self, stdout: bytes, stderr: bytes = b"") -> None:
+            self._stdout = stdout
+            self._stderr = stderr
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            return self._stdout, self._stderr
+
+    async def _systemctl(*args: str, **kwargs: object) -> _Result:
+        argv = list(args)
+        if "is-active" in argv:
+            return _Result(b"failed\n")
+        if "is-failed" in argv:
+            raise OSError("is-failed probe unavailable")
+        if "--property=ExecMainStatus" in argv:
+            raise OSError("ExecMainStatus probe unavailable")
+        if "-p" in argv and "ExecMainCode" in argv:
+            return _Result(b"ExecMainCode=2\nExecMainStatus=9\n")
+        if "--property=NRestarts" in argv:
+            return _Result(b"NRestarts=0\n")
+        raise AssertionError(f"unexpected systemctl call: {argv}")
+
+    monkeypatch.setattr("asyncio.create_subprocess_exec", _systemctl)
+    proc = SystemdServerProcess(service="llama-server")
+
+    assert await proc.is_running() is None
+    assert await proc.is_failed() is False
+    assert await proc.service_exit_code() is None
+    assert await proc.service_signal() == "SIGKILL"
+
+    mgr = _make_manager(tmp_path, process=proc, health_polls=1, health_interval=0.0)
+    assert await mgr._health_wait_shows_crash("minimal", 0, 3) is True
 
 
 async def test_retry_verified_start_wake_timeout_is_typed(
@@ -381,5 +444,25 @@ def test_api_ensure_crashed_start_keeps_model_load_failed(
     assert body["error"] == "model_load_failed"
     assert body["crash_details"] is not None
     assert body["crash_details"]["model"] == "minimal"
+    assert mgr.current_model is None
+    assert mgr.crash_history
+
+
+def test_api_ensure_signal_killed_start_keeps_model_load_failed(
+    tmp_path: Path, isolated_paths: None, injection_reset: Any
+) -> None:
+    """A signal-killed start with unknown liveness stays model_load_failed."""
+    proc = _ScriptedProcess(running=None, exit_code=None, signal_name="SIGKILL")
+    mgr = _make_manager(tmp_path, process=proc, health_polls=3, health_interval=0.0)
+    init(mgr)
+    with _client() as client:
+        resp = client.post("/ensure", json={"model": "minimal"}, headers=AUTH_HEADER)
+
+    assert resp.status_code == 503, resp.text
+    body = resp.json()
+    assert body["error"] == "model_load_failed"
+    assert body["error"] != "model_wake_timeout"
+    assert body["crash_details"] is not None
+    assert body["crash_details"]["signal"] == "SIGKILL"
     assert mgr.current_model is None
     assert mgr.crash_history

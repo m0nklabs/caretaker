@@ -2918,12 +2918,13 @@ class Caretaker:
     ) -> bool:
         """True when the backend shows crash/death evidence during a readiness wait.
 
-        A crash-looped service, a failed unit, a process that exited on its own
-        or a non-zero exit status are all a failed load; the absence of any
-        such evidence means a budget expiry is a wake timeout (caretaker#226).
-        ``is_running`` may be missing on duck-typed test doubles: unknown
-        liveness is never treated as proof of a crash, and a non-zero exit
-        status only counts while the process is not provably alive.
+        A crash-looped service, a failed unit, a process that exited on its own,
+        a non-zero exit status or a signal death are all a failed load; the
+        absence of any such evidence means a budget expiry is a wake timeout
+        (caretaker#226). ``is_running`` may be missing on duck-typed test
+        doubles: unknown liveness is never treated as proof of a crash, and a
+        non-zero exit status only counts while the process is not provably
+        alive.
         """
         current_restarts = await self.server_process.restart_count()
         restart_delta = current_restarts - initial_restarts
@@ -2952,6 +2953,17 @@ class Caretaker:
             if exit_code not in (None, 0):
                 logger.error(
                     f"❌ llama-server exited with code {exit_code} while loading "
+                    f"'{model_name}'"
+                )
+                return True
+            # A signal death is a crash even when the exit-code probe is
+            # unavailable (its own probe can succeed while the liveness or
+            # ExecMainStatus probe fails or races). ``_service_signal`` tolerates
+            # doubles without the method and treats an unreadable answer as None.
+            signal_name = await _service_signal(self.server_process)
+            if signal_name is not None:
+                logger.error(
+                    f"❌ llama-server was killed by {signal_name} while loading "
                     f"'{model_name}'"
                 )
                 return True

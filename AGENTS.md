@@ -441,7 +441,8 @@ ai-kvm-2 (Linux, GPU #1)              14700K (Windows, GPU #2)
 - **Readiness budget expiry is a wake timeout, not a load failure (caretaker#226):**
   `_wait_for_health()` returns `HealthWaitResult` (`healthy` / `crashed` /
   `timed_out`, truthy only when healthy). A backend that died on its own, exited
-  non-zero, entered failed state or crash-looped stays `ModelLoadError` → 503
+  non-zero, entered failed state, was killed by a signal or crash-looped stays
+  `ModelLoadError` → 503
   `model_load_failed` with `crash_details`; a process still alive (or with
   unknown liveness) and no crash evidence when the readiness budget expires
   raises `ModelWakeTimeout(ModelLoadError)` (`CODE_WAKE_TIMEOUT =
