@@ -438,6 +438,18 @@ ai-kvm-2 (Linux, GPU #1)              14700K (Windows, GPU #2)
   while an oversized probe head (> `_REQUEST_HEAD_MAX`) answers 503
   `request_head_too_large` (both never wake ComfyUI). Regression coverage:
   `tests/test_comfy_lifecycle.py`.
+- **Readiness budget expiry is a wake timeout, not a load failure (caretaker#226):**
+  `_wait_for_health()` returns `HealthWaitResult` (`healthy` / `crashed` /
+  `timed_out`, truthy only when healthy). A backend that died on its own, exited
+  non-zero, entered failed state or crash-looped stays `ModelLoadError` → 503
+  `model_load_failed` with `crash_details`; a process still alive (or with
+  unknown liveness) and no crash evidence when the readiness budget expires
+  raises `ModelWakeTimeout(ModelLoadError)` (`CODE_WAKE_TIMEOUT =
+  "model_wake_timeout"`) → 503 `{"error": "model_wake_timeout", "message": ...,
+  "crash_details": null}`, with no crash record, after stopping the stalled
+  backend. Both the primary switch and `_retry_verified_start` use the split;
+  do not retune readiness budgets to fix a misreported wake timeout. Regression
+  coverage: `tests/test_wake_timeout.py`.
 - **Coverage policy:** keep `--cov=caretaker --cov-report=term-missing` with
   `--cov-fail-under=80` in both Python CI matrix jobs. No Codecov upload,
   external coverage status or XML report is required. Measure the `caretaker/`

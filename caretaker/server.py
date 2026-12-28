@@ -19,6 +19,11 @@ catalog entry belongs to another engine (a flat ``kind: strata`` entry, or an
 ..., "serve_route": "/strata/ensure"}``: this route drives the llama engine
 only, and the other engine surface serves its own models.
 
+A llama start whose readiness wait expires without a crash is answered ``503
+{"error": "model_wake_timeout", "message": ..., "crash_details": null}`` —
+distinct from ``model_load_failed`` (with ``crash_details``) so the client can
+retry a slow wake instead of reporting a broken engine (caretaker#226).
+
 A concurrent ensure does not queue behind another lifecycle operation without a
 bound. The llama lifecycle lock serialises model switches and unloads, and a
 switch may take minutes; an ensure that would have to wait longer than its budget
@@ -55,6 +60,7 @@ from .manager_llamacpp import (
     LlamaLaunchConfigError,
     ModelLoadError,
     ModelMismatchError,
+    ModelWakeTimeout,
     StrataEngineConflictError,
     UnsupportedModelEngineError,
 )
@@ -738,6 +744,20 @@ async def ensure(request: Request) -> dict:
                 "expected": exc.expected,
                 "actual": exc.actual,
                 "model": exc.model,
+            },
+        )
+    except ModelWakeTimeout as exc:
+        # The backend started but did not become healthy before the readiness
+        # budget expired: a wake timeout, not a crash (caretaker#226). The
+        # caller may retry within its activation deadline; a real load failure
+        # keeps ``model_load_failed`` + crash details below. No crash record
+        # exists for this branch, hence ``crash_details: null``.
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={
+                "error": exc.code,
+                "message": str(exc),
+                "crash_details": None,
             },
         )
     except ModelLoadError as exc:

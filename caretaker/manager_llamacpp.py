@@ -246,6 +246,62 @@ class ModelLoadError(Exception):
         self.crash_record = crash_record
 
 
+class ModelWakeTimeout(ModelLoadError):
+    """The backend started but the readiness budget expired before it was healthy.
+
+    A :class:`ModelLoadError` subclass on purpose: every existing catch-all and
+    the watchdog's backoff keep treating it as a failed start. It is **not** a
+    crash: the process was still not healthy when the budget ran out, with no
+    evidence it died, exited non-zero or crash-looped. ``POST /ensure``
+    therefore answers its own ``model_wake_timeout`` code instead of
+    ``model_load_failed`` — the fix is to retry, not to look for a broken
+    engine (caretaker#226). It carries no :class:`CrashRecord`.
+    """
+
+    def __init__(self, message: str, crash_record: CrashRecord | None = None):
+        super().__init__(message, crash_record=crash_record)
+        # Machine-readable code the control API returns; defined with the other
+        # wire/refusal codes below so every code lives in one block.
+        self.code = CODE_WAKE_TIMEOUT
+
+
+#: How a bounded readiness wait ended (``Caretaker._wait_for_health``). Only a
+#: budget that expired with the backend still not healthy and no crash evidence
+#: is a wake timeout; a process that died on its own, exited non-zero or
+#: crash-looped is a real load failure (caretaker#226).
+HEALTH_WAIT_HEALTHY = "healthy"
+HEALTH_WAIT_CRASHED = "crashed"
+HEALTH_WAIT_TIMED_OUT = "timed_out"
+
+
+@dataclass(frozen=True)
+class HealthWaitResult:
+    """Outcome of a readiness wait; truthy only when the backend is healthy.
+
+    Truthiness keeps ``if not await _wait_for_health(...)`` its historical
+    "not healthy" meaning, while the reason lets the caller raise a typed
+    :class:`ModelWakeTimeout` for a budget expiry and a crash-recorded
+    :class:`ModelLoadError` for a dead backend.
+    """
+
+    outcome: str
+
+    @property
+    def healthy(self) -> bool:
+        return self.outcome == HEALTH_WAIT_HEALTHY
+
+    @property
+    def crashed(self) -> bool:
+        return self.outcome == HEALTH_WAIT_CRASHED
+
+    @property
+    def timed_out(self) -> bool:
+        return self.outcome == HEALTH_WAIT_TIMED_OUT
+
+    def __bool__(self) -> bool:
+        return self.healthy
+
+
 class ModelMismatchError(Exception):
     """Raised when the backend does not provably serve the requested model.
 
@@ -349,6 +405,12 @@ BASALT_UNKNOWN = "unknown"
 
 CODE_BASALT_ENGINE_RUNNING = "basalt_engine_running"
 CODE_BASALT_ENGINE_STOP_FAILED = "basalt_engine_stop_failed"
+
+#: llama readiness-budget expiry (caretaker#226): the start did not crash; the
+#: readiness wait simply ran out before the backend was healthy. Distinct from
+#: ``model_load_failed`` so the caller can retry instead of reporting a broken
+#: engine. The Strata surface's own equivalent is ``strata_wake_timeout``.
+CODE_WAKE_TIMEOUT = "model_wake_timeout"
 
 
 @dataclass(frozen=True)
@@ -2848,11 +2910,64 @@ class Caretaker:
         return bool(self._resolve_vision_mmproj(self.models.get(model_name, {})))
 
     # ------------------------------------------------------------ health/crash
-    async def _wait_for_health(self, model_name: str = "") -> bool:
-        """Poll llama-server health endpoint. True if healthy, False if crashed.
+    async def _health_wait_shows_crash(
+        self,
+        model_name: str,
+        initial_restarts: int,
+        max_crash_restarts: int,
+    ) -> bool:
+        """True when the backend shows crash/death evidence during a readiness wait.
 
-        Detects crashes by monitoring the ServerProcess restart counter; if it
-        climbs past a threshold the service is crash-looping.
+        A crash-looped service, a failed unit, a process that exited on its own
+        or a non-zero exit status are all a failed load; the absence of any
+        such evidence means a budget expiry is a wake timeout (caretaker#226).
+        ``is_running`` may be missing on duck-typed test doubles: unknown
+        liveness is never treated as proof of a crash, and a non-zero exit
+        status only counts while the process is not provably alive.
+        """
+        current_restarts = await self.server_process.restart_count()
+        restart_delta = current_restarts - initial_restarts
+        if restart_delta >= max_crash_restarts:
+            logger.error(
+                f"❌ llama-server crash-looping ({restart_delta} restarts) "
+                f"while loading '{model_name}'"
+            )
+            return True
+
+        # Also check if service entered failed state (Restart=on-failure with limit)
+        if await self.server_process.is_failed():
+            logger.error(f"❌ llama-server service failed while loading '{model_name}'")
+            return True
+
+        running_probe = getattr(self.server_process, "is_running", None)
+        running = await running_probe() if callable(running_probe) else None
+        if running is False:
+            logger.error(f"❌ llama-server process exited while loading '{model_name}'")
+            return True
+        if running is None:
+            # Liveness is unknown (the probe failed, or a double has none): a
+            # non-zero exit status is still positive evidence the process
+            # exited. A live unit has no non-zero exit status to report.
+            exit_code = await self.server_process.service_exit_code()
+            if exit_code not in (None, 0):
+                logger.error(
+                    f"❌ llama-server exited with code {exit_code} while loading "
+                    f"'{model_name}'"
+                )
+                return True
+        return False
+
+    async def _wait_for_health(self, model_name: str = "") -> HealthWaitResult:
+        """Poll llama-server health within the readiness budget.
+
+        Returns a :class:`HealthWaitResult` (truthy only when healthy):
+        ``healthy`` when /health answered 200, ``crashed`` when the backend
+        died, exited non-zero or crash-looped, or ``timed_out`` when the
+        readiness budget expired with the backend still not healthy and no
+        crash evidence. The periodic check samples crash evidence every 5
+        polls; the expiry check runs once more so a death the periodic
+        sampling missed (short budget, or right at the end) is still a crash
+        while a genuinely slow start is a wake timeout (caretaker#226).
         """
         initial_restarts = await self.server_process.restart_count()
         max_crash_restarts = 3  # If service restarts 3+ times, it's definitely broken
@@ -2860,28 +2975,73 @@ class Caretaker:
         for i in range(self.health_polls):
             if await self.server_process.health_ok(self.server_url):
                 logger.info(f"✅ Server healthy after {i}s (model: {model_name})")
-                return True
+                return HealthWaitResult(HEALTH_WAIT_HEALTHY)
 
             # Every 5 seconds, check if the service is crash-looping
-            if i > 3 and i % 5 == 0:
-                current_restarts = await self.server_process.restart_count()
-                restart_delta = current_restarts - initial_restarts
-                if restart_delta >= max_crash_restarts:
-                    logger.error(
-                        f"❌ llama-server crash-looping ({restart_delta} restarts) "
-                        f"while loading '{model_name}'"
-                    )
-                    return False
-
-                # Also check if service entered failed state (Restart=on-failure with limit)
-                if await self.server_process.is_failed():
-                    logger.error(f"❌ llama-server service failed while loading '{model_name}'")
-                    return False
+            if i > 3 and i % 5 == 0 and await self._health_wait_shows_crash(
+                model_name, initial_restarts, max_crash_restarts
+            ):
+                return HealthWaitResult(HEALTH_WAIT_CRASHED)
 
             await asyncio.sleep(self.health_interval)
 
+        if await self._health_wait_shows_crash(
+            model_name, initial_restarts, max_crash_restarts
+        ):
+            return HealthWaitResult(HEALTH_WAIT_CRASHED)
         logger.error(f"❌ Server health timeout after {self.health_polls}s for '{model_name}'")
-        return False
+        return HealthWaitResult(HEALTH_WAIT_TIMED_OUT)
+
+    async def _readiness_failure_error(
+        self,
+        model_name: str,
+        wait: HealthWaitResult,
+        *,
+        target_config: dict[str, Any],
+        desired_vision: bool,
+    ) -> ModelLoadError:
+        """Build the typed error for a readiness wait that ended unhealthy.
+
+        A crash (or any outcome that is not positively a wake timeout) is
+        recorded through :meth:`_detect_crash` and answered as
+        :class:`ModelLoadError` — the existing ``model_load_failed`` contract
+        with its crash record. A wake timeout stops the stalled backend
+        (best-effort, the same orphan protection the crash path performs) but
+        carries no crash record and is answered as :class:`ModelWakeTimeout`
+        (``model_wake_timeout``, caretaker#226).
+        """
+        if wait.crashed or not wait.timed_out:
+            crash = await self._detect_crash(
+                model_name,
+                config_snapshot=self._build_crash_config_snapshot(
+                    model_name,
+                    runtime_config=target_config,
+                    vision_enabled=desired_vision,
+                ),
+            )
+            return ModelLoadError(
+                f"Model '{model_name}' failed to load: {crash.error_message}",
+                crash_record=crash,
+            )
+
+        budget = self.health_polls * self.health_interval
+        logger.warning(
+            "⏳ Model '%s' wake timeout: not healthy within the readiness budget "
+            "(%d poll(s) at %gs = %gs) — stopping the stalled backend",
+            model_name,
+            self.health_polls,
+            self.health_interval,
+            budget,
+        )
+        try:
+            await self.server_process.stop()
+        except Exception:  # best-effort, never masks the timeout
+            logger.debug("Failed to stop service after wake timeout", exc_info=True)
+        return ModelWakeTimeout(
+            f"Model '{model_name}' did not become healthy within the readiness "
+            f"budget ({self.health_polls} poll(s) at {self.health_interval:g}s); "
+            "the backend started but the wake budget expired"
+        )
 
     async def _detect_crash(
         self, model_name: str, config_snapshot: dict[str, Any] | None = None
@@ -3072,32 +3232,30 @@ class Caretaker:
         that left the old model running after the first start.
 
         Raises :class:`ModelLoadError` (crash-recorded, active-model
-        bookkeeping cleared) when the retried backend never becomes healthy,
-        and :class:`ModelMismatchError` (bookkeeping cleared — nothing is
+        bookkeeping cleared) when the retried backend crashes, or its
+        :class:`ModelWakeTimeout` subclass when the readiness budget expires
+        with the backend still not healthy (caretaker#226); and
+        :class:`ModelMismatchError` (bookkeeping cleared — nothing is
         verified-loaded) when the second verification also fails.
         """
         await self.server_process.stop()
         await self._start_backend(
             model_name, target_config=target_config, desired_vision=desired_vision
         )
-        if not await self._wait_for_health(model_name):
+        wait = await self._wait_for_health(model_name)
+        if not wait:
             # The old model is no longer running: clear the "active model"
             # bookkeeping so a later same-model ensure/switch actually
             # restarts llama-server instead of short-circuiting as
             # "already active" (same contract as the primary load path).
             self._clear_launch_state()
-            crash = await self._detect_crash(
+            failure = await self._readiness_failure_error(
                 model_name,
-                config_snapshot=self._build_crash_config_snapshot(
-                    model_name,
-                    runtime_config=target_config,
-                    vision_enabled=desired_vision,
-                ),
+                wait,
+                target_config=target_config,
+                desired_vision=desired_vision,
             )
-            raise ModelLoadError(
-                f"Model '{model_name}' failed to load: {crash.error_message}",
-                crash_record=crash,
-            )
+            raise failure
         try:
             await self._verify_loaded_model(model_name)
         except ModelMismatchError:
@@ -3593,7 +3751,10 @@ class Caretaker:
         live one).
 
         Raises :class:`ModelLoadError` when the backend fails to become
-        healthy, and :class:`ModelMismatchError` when GET /props cannot prove
+        healthy — its :class:`ModelWakeTimeout` subclass when the readiness
+        budget simply expired with the process still not healthy, plain
+        :class:`ModelLoadError` with the crash record when it crashed
+        (caretaker#226) — and :class:`ModelMismatchError` when GET /props cannot prove
         the backend serves ``model_name`` (after the bounded retry) — the
         caller must never report success in that case (2026-09-01 incident:
         /ensure confirmed a model while llama-server still served the previous
@@ -3906,26 +4067,21 @@ class Caretaker:
             )
 
             # 6. Wait for health with crash detection
-            healthy = await self._wait_for_health(model_name)
+            wait = await self._wait_for_health(model_name)
 
-            if not healthy:
+            if not wait:
                 # The old model is no longer running: clear the "active model"
                 # bookkeeping so a later same-model ensure/switch actually
                 # restarts llama-server instead of short-circuiting as
                 # "already active".
                 self._clear_launch_state()
-                crash = await self._detect_crash(
+                failure = await self._readiness_failure_error(
                     model_name,
-                    config_snapshot=self._build_crash_config_snapshot(
-                        model_name,
-                        runtime_config=target_config,
-                        vision_enabled=desired_vision,
-                    ),
+                    wait,
+                    target_config=target_config,
+                    desired_vision=desired_vision,
                 )
-                raise ModelLoadError(
-                    f"Model '{model_name}' failed to load: {crash.error_message}",
-                    crash_record=crash,
-                )
+                raise failure
 
             self.current_model = model_name
             self.current_vision_enabled = desired_vision
