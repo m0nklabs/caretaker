@@ -22,6 +22,7 @@ import copy
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shlex
@@ -32,7 +33,7 @@ import time
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -76,6 +77,34 @@ DEFAULT_PROPS_TIMEOUT = 5.0
 DEFAULT_WATCHDOG_INTERVAL = 15.0
 DEFAULT_WATCHDOG_INITIAL_BACKOFF = 5.0
 DEFAULT_WATCHDOG_MAX_BACKOFF = 60.0
+
+# --- ComfyUI asynchronous /free drain (caretaker#103) ----------------------
+# ComfyUI's POST /free only sets prompt-queue flags; its prompt worker applies
+# them AFTER the currently running prompt finishes. An HTTP 200 therefore does
+# not mean the GPU memory was released. These bounds make both the wait for an
+# idle queue and the wait for a visible release explicit and testable.
+#: Max seconds to wait for ComfyUI's queue to drain before a llama-server start
+#: (env knob ``CARETAKER_LLAMA_GPU_WAIT_SECONDS``; ``0`` disables the wait and
+#: keeps the legacy ``/free`` + 1 s path).
+DEFAULT_LLAMA_GPU_WAIT_SECONDS = 60
+#: Upper bound for the env knob: larger values would make the "bounded" wait
+#: effectively infinite and fall back to the default instead.
+MAX_LLAMA_GPU_WAIT_SECONDS = 3600
+#: Queue counts returned when ComfyUI answered ``/queue`` unreadably (non-200,
+#: malformed body, read timeout, ...). Unknown is never "gone": the drain wait
+#: keeps polling and refuses at the deadline.
+COMFY_QUEUE_UNKNOWN = (-1, -1)
+#: Short timeout of the ``GET /queue`` probe.
+COMFY_QUEUE_PROBE_TIMEOUT_S = 5.0
+#: Poll cadence while waiting for ``queue_running``/``queue_pending`` to empty.
+COMFY_QUEUE_POLL_INTERVAL_S = 1.0
+#: Legacy settle delay after ``POST /free`` (also fallback when nvidia-smi is
+#: unavailable/unreadable).
+COMFY_FREE_SETTLE_S = 1.0
+#: Bounds for confirming ComfyUI's release is visible in free VRAM.
+GPU_VRAM_STABLE_MAX_WAIT_S = 5.0
+GPU_VRAM_STABLE_POLL_INTERVAL_S = 0.5
+GPU_VRAM_PROBE_TIMEOUT_S = 5.0
 
 
 def backend_headers() -> dict[str, str]:
@@ -1411,6 +1440,85 @@ def _read_health_polls(config_path: str | None) -> int | None:
     return _read_optional_int_knob(config_path, "health_polls", reader="ensure health wait")
 
 
+def _llama_gpu_wait_seconds() -> float:
+    """Seconds to wait for ComfyUI's asynchronous ``/free`` to take effect.
+
+    Reads ``CARETAKER_LLAMA_GPU_WAIT_SECONDS`` at call time (like the other
+    lifecycle env knobs, so tests and environment updates take effect without
+    manager state). Unset/empty → :data:`DEFAULT_LLAMA_GPU_WAIT_SECONDS`;
+    ``0`` disables the drain/stability wait and keeps the legacy ``/free`` +
+    1 s path. Invalid, non-finite (``inf``/``nan``), negative or above
+    :data:`MAX_LLAMA_GPU_WAIT_SECONDS` values fall back to the default with a
+    logged warning — never silently, and never an effectively infinite wait.
+    """
+    raw = os.environ.get("CARETAKER_LLAMA_GPU_WAIT_SECONDS", "").strip()
+    if not raw:
+        return DEFAULT_LLAMA_GPU_WAIT_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or value < 0 or value > MAX_LLAMA_GPU_WAIT_SECONDS:
+        logger.warning(
+            "invalid CARETAKER_LLAMA_GPU_WAIT_SECONDS=%r; using default %s",
+            raw,
+            DEFAULT_LLAMA_GPU_WAIT_SECONDS,
+        )
+        return DEFAULT_LLAMA_GPU_WAIT_SECONDS
+    return value
+
+
+def _parse_free_memory_mb(text: str) -> tuple[int, ...] | None:
+    """Parse ``nvidia-smi --query-gpu=memory.free`` CSV into one int per GPU."""
+    values: list[int] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            free_mb = int(stripped)
+        except ValueError:
+            return None
+        if free_mb < 0:
+            return None
+        values.append(free_mb)
+    return tuple(values) if values else None
+
+
+async def _gpu_free_memory_snapshot() -> tuple[int, ...] | None:
+    """Read free VRAM (MiB) per GPU via nvidia-smi; None on any failure."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "nvidia-smi",
+            "--query-gpu=memory.free",
+            "--format=csv,noheader,nounits",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+    except Exception:  # noqa: BLE001 — a diagnostic probe must never break a load
+        return None
+    try:
+        out, _ = await asyncio.wait_for(
+            proc.communicate(), timeout=GPU_VRAM_PROBE_TIMEOUT_S
+        )
+    except TimeoutError:
+        with suppress(Exception):
+            proc.kill()
+        with suppress(Exception):
+            await proc.wait()
+        return None
+    except BaseException:
+        # Cancellation/interrupts: never leave the probe child running.
+        with suppress(Exception):
+            proc.kill()
+        with suppress(Exception):
+            await proc.wait()
+        raise
+    if proc.returncode != 0:
+        return None
+    return _parse_free_memory_mb(out.decode(errors="replace"))
+
+
 def _is_non_empty_string(value: object) -> bool:
     """True only for a string with something other than whitespace in it."""
     return isinstance(value, str) and bool(value.strip())
@@ -2349,19 +2457,26 @@ class Caretaker:
         """Ask coexisting GPU services to release VRAM before loading a model.
 
         Instead of killing processes, this asks services politely via their APIs:
-        - ComfyUI: POST /free {"unload_models": true, "free_memory": true}
+        - ComfyUI: POST /free {"unload_models": true, "free_memory": true},
+          waiting for its asynchronous prompt-queue worker to drain and for
+          the release to become visible in free VRAM (see
+          :meth:`_request_comfyui_free`, caretaker#103)
         - Frigate: NEVER touched (cameras are sacred)
         Any unknown GPU processes are logged but left alone.
         """
         logger.info("🧹 Requesting GPU memory release from coexisting services...")
 
-        await self._request_comfyui_free()
-
-        # Log remaining GPU consumers for visibility. Kept as a brief blocking call
-# (mirrors the guardian); the event loop stall is a negligible best-effort
-# report, so ASYNC221 is waived for this one call.
         try:
-            result = subprocess.run(  # noqa: ASYNC221
+            await self._request_comfyui_free()
+        finally:
+            # Keep the consumer report on every exit, including a refusal: it
+            # names the processes actually holding the GPU at that moment.
+            self._log_gpu_processes()
+
+    def _log_gpu_processes(self) -> None:
+        """Log remaining GPU consumers for visibility (brief best-effort report)."""
+        try:
+            result = subprocess.run(
                 ["nvidia-smi", "--query-compute-apps=pid,process_name,used_gpu_memory",
                  "--format=csv,noheader,nounits"],
                 capture_output=True, text=True, timeout=10, check=False,
@@ -2376,25 +2491,236 @@ class Caretaker:
         """Read the ComfyUI URL from the caretaker's config/env, else default."""
         return config_mod.comfyui_url(self.config_path)
 
-    async def _request_comfyui_free(self) -> None:
-        """Ask ComfyUI to unload all models and free GPU memory via its API."""
-        comfyui_url = self._get_comfyui_url()
+    async def _probe_comfyui_queue(
+        self, comfyui_url: str, *, timeout: float
+    ) -> tuple[int, int] | None:
+        """Return queue lengths; None if gone, :data:`COMFY_QUEUE_UNKNOWN` if unreadable.
+
+        Only a connection failure (``ConnectError``/``ConnectTimeout``) proves
+        ComfyUI vanished, so only that returns ``None``. HTTP errors, malformed
+        JSON/shapes and read timeouts return ``COMFY_QUEUE_UNKNOWN``: the queue
+        state is unknown, never "gone", so a drain wait keeps waiting and
+        refuses at its deadline instead of starting llama-server mid-prompt.
+        """
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                resp = await client.get(f"{comfyui_url}/queue")
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            return None  # unreachable: ComfyUI is gone, its VRAM is released
+        except Exception:  # noqa: BLE001 — timeout/transport error proves nothing
+            return COMFY_QUEUE_UNKNOWN
+        if resp.status_code != 200:
+            return COMFY_QUEUE_UNKNOWN
+        try:
+            body = resp.json()
+        except Exception:  # noqa: BLE001 — malformed JSON proves nothing
+            return COMFY_QUEUE_UNKNOWN
+        if not isinstance(body, dict):
+            return COMFY_QUEUE_UNKNOWN
+        running = body.get("queue_running") or []
+        pending = body.get("queue_pending") or []
+        if not isinstance(running, list) or not isinstance(pending, list):
+            return COMFY_QUEUE_UNKNOWN
+        return len(running), len(pending)
+
+    async def _post_comfyui_free(self, comfyui_url: str) -> bool | None:
+        """POST ``/free`` (asynchronous: 200 means flags accepted, not memory freed).
+
+        Returns ``True`` on HTTP 200, ``None`` when ComfyUI is unreachable,
+        and ``False`` on any other failure.
+        """
         try:
             async with httpx.AsyncClient(timeout=15.0) as client:
                 resp = await client.post(
                     f"{comfyui_url}/free",
                     json={"unload_models": True, "free_memory": True},
                 )
-                if resp.status_code == 200:
-                    logger.info("✅ ComfyUI released GPU memory (models unloaded)")
-                    # Give CUDA a moment to actually release the memory
-                    await asyncio.sleep(1)
-                else:
-                    logger.warning(f"⚠️ ComfyUI /free returned HTTP {resp.status_code}")
-        except httpx.ConnectError:
+        except (httpx.ConnectError, httpx.ConnectTimeout):
             logger.info("ℹ️ ComfyUI not running — no memory to free")
+            return None
         except Exception as e:  # noqa: BLE001
             logger.warning(f"⚠️ Failed to request ComfyUI memory free: {e}")
+            return False
+        if resp.status_code == 200:
+            logger.info("✅ ComfyUI accepted /free (unload_models + free_memory)")
+            return True
+        logger.warning(f"⚠️ ComfyUI /free returned HTTP {resp.status_code}")
+        return False
+
+    async def _wait_for_comfyui_drain(
+        self,
+        comfyui_url: str,
+        *,
+        budget: float,
+        initial: tuple[int, int],
+    ) -> tuple[int, int] | None:
+        """Poll ``GET /queue`` until both queues are empty, bounded by ``budget``.
+
+        Returns ``(0, 0)`` when idle, ``None`` only when ComfyUI is proven
+        unreachable (``ConnectError``/``ConnectTimeout``; vanished → its VRAM
+        is released), or the last counts when the budget expires. Unreadable
+        probes (:data:`COMFY_QUEUE_UNKNOWN`) never count as idle or gone: the
+        wait keeps polling and refuses at the deadline.
+        """
+        deadline = time.monotonic() + budget
+        last = initial
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return last
+            await asyncio.sleep(min(COMFY_QUEUE_POLL_INTERVAL_S, remaining))
+            probe_timeout = min(
+                COMFY_QUEUE_PROBE_TIMEOUT_S,
+                max(deadline - time.monotonic(), 0.1),
+            )
+            counts = await self._probe_comfyui_queue(comfyui_url, timeout=probe_timeout)
+            if counts is None:
+                return None
+            if counts == (0, 0):
+                return counts
+            last = counts
+
+    async def _wait_for_gpu_memory_stable(self) -> None:
+        """Wait until free VRAM readings settle after an idle ComfyUI ``/free``.
+
+        The idle worker applies the queued flags at once, but CUDA releases the
+        model memory asynchronously and not necessarily before the first probe.
+        Two consecutive equal readings therefore count as a visible release
+        only once at least :data:`COMFY_FREE_SETTLE_S` has elapsed since the
+        post-/free probe — an early plateau of still-held memory must not be
+        mistaken for stability. Poll nvidia-smi until that holds, capped at
+        :data:`GPU_VRAM_STABLE_MAX_WAIT_S`. Best effort: a missing/failing
+        nvidia-smi falls back to the legacy settle delay instead of failing a
+        load on a diagnostic.
+        """
+        probe_started = time.monotonic()
+        previous = await _gpu_free_memory_snapshot()
+        if previous is None:
+            logger.debug("nvidia-smi free-memory probe unavailable — using settle delay")
+            await asyncio.sleep(COMFY_FREE_SETTLE_S)
+            return
+        deadline = probe_started + GPU_VRAM_STABLE_MAX_WAIT_S
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                logger.warning(
+                    "⚠️ GPU free memory did not stabilise within %gs — proceeding",
+                    GPU_VRAM_STABLE_MAX_WAIT_S,
+                )
+                return
+            await asyncio.sleep(min(GPU_VRAM_STABLE_POLL_INTERVAL_S, remaining))
+            current = await _gpu_free_memory_snapshot()
+            if current is None:
+                logger.debug("nvidia-smi free-memory probe failed while waiting — proceeding")
+                return
+            settled_for = time.monotonic() - probe_started
+            if current == previous and settled_for >= COMFY_FREE_SETTLE_S:
+                logger.info("✅ GPU memory release visible (free MiB: %s)", list(current))
+                return
+            previous = current
+
+    async def _legacy_comfyui_free(self, comfyui_url: str) -> None:
+        """Single ``POST /free`` + settle delay (the pre-caretaker#103 path)."""
+        if await self._post_comfyui_free(comfyui_url) is True:
+            await asyncio.sleep(COMFY_FREE_SETTLE_S)
+
+    async def _request_comfyui_free(self) -> None:
+        """Drain ComfyUI's queue and request an actual GPU memory release.
+
+        ComfyUI's ``POST /free`` is asynchronous: it only sets ``prompt_queue``
+        flags that the prompt worker processes AFTER the currently running
+        prompt finishes, so an HTTP 200 during a prompt frees nothing (the
+        2026-12-27 OOM incident, caretaker#103). With a wait budget
+        (``CARETAKER_LLAMA_GPU_WAIT_SECONDS``, default 60 s) this method:
+
+        1. probes ``GET /queue``; unreachable (``ConnectError``/``ConnectTimeout``)
+           → legacy fast path (log "not running", no wait); an unreadable
+           answer (HTTP error, malformed body, timeout) → legacy ``/free`` +
+           settle fallback, never the "ComfyUI is gone" path;
+        2. when ``queue_running`` or ``queue_pending`` is non-empty, posts
+           ``/free`` once (the worker consumes the flags when the prompt ends)
+           and polls ``GET /queue`` until both lists are empty, bounded by the
+           budget. Unreadable polls keep waiting (unknown ≠ drained). Budget
+           expiry raises :class:`ModelLoadError` BEFORE any llama-server start
+           (no crash record);
+        3. posts ``/free`` again on the now-idle queue (the idle worker applies
+           the flags at once) and waits until the release is visible (two equal
+           nvidia-smi free-memory readings after a minimum settle window, capped
+           at a few seconds).
+
+        ``CARETAKER_LLAMA_GPU_WAIT_SECONDS=0`` disables the drain/stability
+        wait and keeps the legacy ``/free`` + 1 s settle path.
+        """
+        comfyui_url = self._get_comfyui_url()
+        wait_seconds = _llama_gpu_wait_seconds()
+
+        if wait_seconds <= 0:
+            await self._legacy_comfyui_free(comfyui_url)
+            return
+
+        counts = await self._probe_comfyui_queue(
+            comfyui_url, timeout=COMFY_QUEUE_PROBE_TIMEOUT_S
+        )
+        if counts is None:
+            logger.info("ℹ️ ComfyUI not running — no memory to free")
+            return
+        if counts == COMFY_QUEUE_UNKNOWN:
+            logger.warning(
+                "⚠️ ComfyUI /queue unreadable — falling back to /free + %gs settle",
+                COMFY_FREE_SETTLE_S,
+            )
+            await self._legacy_comfyui_free(comfyui_url)
+            return
+
+        if counts != (0, 0):
+            running, pending = counts
+            logger.info(
+                "⏳ ComfyUI busy (running=%d, pending=%d) — waiting up to %gs "
+                "for its queue to drain",
+                running,
+                pending,
+                wait_seconds,
+            )
+            posted = await self._post_comfyui_free(comfyui_url)
+            if posted is None:
+                return
+            counts = await self._wait_for_comfyui_drain(
+                comfyui_url, budget=wait_seconds, initial=counts
+            )
+            if counts is None:
+                logger.info(
+                    "ℹ️ ComfyUI stopped while draining — its GPU memory is released"
+                )
+                return
+            if counts != (0, 0):
+                if counts == COMFY_QUEUE_UNKNOWN:
+                    busy_detail = "queue status unreadable — GET /queue failed"
+                    logger.warning(
+                        "⚠️ ComfyUI queue state unreadable after %gs — "
+                        "refusing llama-server start",
+                        wait_seconds,
+                    )
+                else:
+                    running, pending = counts
+                    busy_detail = f"queue_running={running}, queue_pending={pending}"
+                    logger.warning(
+                        "⚠️ ComfyUI still busy after %gs (running=%d, pending=%d) — "
+                        "refusing llama-server start",
+                        wait_seconds,
+                        running,
+                        pending,
+                    )
+                raise ModelLoadError(
+                    f"ComfyUI is still busy after {wait_seconds:g}s "
+                    f"({busy_detail}); "
+                    "refusing to start llama-server while ComfyUI may hold the GPU "
+                    "(CARETAKER_LLAMA_GPU_WAIT_SECONDS)"
+                )
+            logger.info("✅ ComfyUI queue drained — requesting GPU memory release")
+
+        posted = await self._post_comfyui_free(comfyui_url)
+        if posted is True:
+            await self._wait_for_gpu_memory_stable()
 
     # ------------------------------------------------------------ signatures
     def _compute_launch_signature(
@@ -3565,7 +3891,10 @@ class Caretaker:
             )
             self._write_server_args(target_config)
 
-            # 4. Free GPU memory
+            # 4. Free GPU memory. ComfyUI's /free is asynchronous: this waits
+            #    (bounded) for its queue to drain and for free VRAM to settle,
+            #    and raises ModelLoadError (no crash record) BEFORE the start
+            #    below when ComfyUI stays busy (caretaker#103).
             await self._free_gpu_memory()
 
             # 5. Start llama-server. A start that fails *synchronously* (the
