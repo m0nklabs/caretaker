@@ -54,18 +54,21 @@ Two mechanisms live here:
    bounded by ``CARETAKER_COMFY_HEAD_TIMEOUT`` (default 5 s) and
    ``_REQUEST_HEAD_MAX``. A passive read-only probe — ``GET /queue``,
    ``/system_stats``, ``/object_info``, ``/history``, ``/history/{id}``,
-   ``/prompt`` or a websocket-upgrade ``/ws``, plus their ``/api/...`` forms —
+   ``/prompt`` or a real websocket handshake on ``/ws`` (``Upgrade: websocket``
+   plus the ``Connection: upgrade`` token), plus their ``/api/...`` forms —
    never wakes ComfyUI and never runs the VRAM gate, its ``/free`` nudge, engine
    eviction or a connection slot: when Comfy is down the probe is answered with
    a synthetic 503 ``comfy_not_running``, when Comfy is up it is forwarded
-   without a slot. A plain HTTP probe's head gets one hop-by-hop
+   without a slot. An oversized probe head (above ``_REQUEST_HEAD_MAX``) is
+   answered with a synthetic 503 ``request_head_too_large`` instead of a silent
+   close. A plain HTTP probe's head gets one hop-by-hop
    ``Connection: close`` (replacing any existing ``Connection`` header; only a
-   websocket upgrade on ``/ws`` — or ``/api/ws`` — is left untouched, never an
-   arbitrary ``Upgrade`` header on another probe path) and the probe connection
+   real websocket handshake on ``/ws`` — or ``/api/ws`` — is left untouched,
+   never an arbitrary or incomplete ``Upgrade`` header) and the probe connection
    closes after the answer, so a later request on the same socket — a pooled
    client's ``POST /prompt`` — lands on a fresh connection through the normal
-   wake/slot/gate path; a plain ``GET /ws`` without a websocket ``Upgrade``
-   header is not a probe at all (caretaker#104). Any other request — a job submission, the
+   wake/slot/gate path; a plain or malformed handshake on ``GET /ws`` is not a
+   probe at all (caretaker#104). Any other request — a job submission, the
    Comfy UI (``GET /``), ``POST /interrupt``, ``POST /free``, ... — keeps the
    wake path: the proxy runs ``CARETAKER_COMFY_START_COMMAND`` (e.g.
    ``schtasks /Run /tn ComfyUIServer``), waits until the internal ``/queue``
@@ -484,22 +487,46 @@ def _passive_probe_path(request_line: str) -> str | None:
     return path
 
 
+def _websocket_upgrade_headers(headers: dict[str, str] | None) -> bool:
+    """True when headers carry both halves of a websocket upgrade handshake:
+    ``Upgrade: websocket`` and the ``upgrade`` token in ``Connection``."""
+    if not headers:
+        return False
+    connection_tokens = {
+        token.strip() for token in headers.get("connection", "").lower().split(",")
+    }
+    return (
+        "websocket" in headers.get("upgrade", "").lower()
+        and "upgrade" in connection_tokens
+    )
+
+
+def _is_websocket_upgrade_probe(
+    request_line: str, headers: dict[str, str] | None
+) -> bool:
+    """True for a real websocket upgrade probe on the normalised ``/ws`` path."""
+    return _passive_probe_path(request_line) == "/ws" and _websocket_upgrade_headers(
+        headers
+    )
+
+
 def _is_passive_probe(request_line: str, headers: dict[str, str] | None = None) -> bool:
     """True when a client's first request line is a passive read-only poll.
 
     Only ``GET`` qualifies, and only on the documented read-only surfaces
     (``/queue``, ``/system_stats``, ``/object_info``, ``/history``,
     ``/history/{id}``, ``/prompt``) — with or without the ``/api`` prefix.
-    ``/ws`` is a probe only for a websocket upgrade: its ``Upgrade`` header
-    (passed in ``headers``) must announce ``websocket``; a plain ``GET /ws`` is
-    not an upgrade and stays on the normal wake/gate path. The target is
-    normalised like ``_is_submission``: absolute-form is reduced to its path,
-    and a query string, fragment or trailing slash is ignored."""
+    ``/ws`` is a probe only for a real websocket handshake: ``Upgrade`` must
+    announce ``websocket`` and ``Connection`` must contain the ``upgrade``
+    token; a plain or malformed ``GET /ws`` is not a probe and stays on the
+    normal wake/gate path. The target is normalised like ``_is_submission``:
+    absolute-form is reduced to its path, and a query string, fragment or
+    trailing slash is ignored."""
     path = _passive_probe_path(request_line)
     if path is None:
         return False
     if path == "/ws":
-        return bool(headers) and "websocket" in headers.get("upgrade", "").lower()
+        return _is_websocket_upgrade_probe(request_line, headers)
     return path in _PASSIVE_PROBE_PATHS or path.startswith("/history/")
 
 
@@ -507,11 +534,11 @@ def _classify_request_head(buffer: bytes) -> str:
     """Classify prefetched request bytes: ``probe``, ``non_probe`` or ``need_more``.
 
     A probe is only final on the complete request head: ``GET /ws`` needs its
-    ``Upgrade`` header, and a probe head is rewritten to ``Connection: close``
-    before forwarding. Before the first request line is complete, bytes that
-    cannot begin a ``GET`` request line already prove this is not a probe — so a
-    non-HTTP byte stream or a POST wakes immediately without waiting for a head
-    terminator it never sends."""
+    websocket handshake headers, and a probe head is rewritten to
+    ``Connection: close`` before forwarding. Before the first request line is
+    complete, bytes that cannot begin a ``GET`` request line already prove this
+    is not a probe — so a non-HTTP byte stream or a POST wakes immediately
+    without waiting for a head terminator it never sends."""
     if not buffer:
         return "need_more"
     line_end = buffer.find(b"\r\n")
@@ -545,11 +572,12 @@ def _probe_forward_head(head: bytes) -> tuple[bytes, bool]:
     probe-primed keep-alive socket can never bypass the wake/slot/gate path of a
     fresh connection.
 
-    Only a websocket upgrade on ``/ws`` (normalised, so ``/api/ws`` counts) is
+    Only a real websocket handshake (``Upgrade: websocket`` plus the ``upgrade``
+    ``Connection`` token) on ``/ws`` (normalised, so ``/api/ws`` counts) is
     returned untouched with ``single_request=False``: closing it would break the
-    upgrade handshake. Any other probe — even one carrying an ``Upgrade`` header
-    on another path — still gets the ``Connection: close`` rewrite and the
-    single-request guard.
+    upgrade. Any other probe — even one carrying an ``Upgrade`` header on
+    another path or missing the ``Connection: upgrade`` token — still gets the
+    ``Connection: close`` rewrite and the single-request guard.
     """
     head_end = head.find(b"\r\n\r\n")
     if head_end == -1:
@@ -557,12 +585,9 @@ def _probe_forward_head(head: bytes) -> tuple[bytes, bool]:
     headers = _head_headers(head[:head_end])
     lines = head[:head_end].split(b"\r\n")
     first_line, header_lines = lines[0], lines[1:]
-    if (
-        _passive_probe_path(first_line.decode("latin-1")) == "/ws"
-        and "websocket" in headers.get("upgrade", "").lower()
-    ):
-        # Only a real websocket upgrade on /ws is left untouched; an arbitrary
-        # Upgrade header on another probe path must not bypass the rewrite and
+    if _is_websocket_upgrade_probe(first_line.decode("latin-1"), headers):
+        # Only a real websocket handshake on /ws is left untouched; an
+        # arbitrary/incomplete Upgrade header must not bypass the rewrite and
         # single-request guard.
         return head, False
     kept: list[bytes] = []
@@ -1702,6 +1727,17 @@ def _comfy_not_running_body() -> dict[str, Any]:
     }
 
 
+def _request_head_too_large_body() -> dict[str, Any]:
+    """Synthetic 503 body for an oversized passive-probe request head."""
+    return {
+        "error": "request_head_too_large",
+        "message": (
+            f"passive probe request head exceeded {_REQUEST_HEAD_MAX} bytes; "
+            "ComfyUI was not woken"
+        ),
+    }
+
+
 async def _evict_and_record(
     engine: str, hook: Callable[[], Awaitable[object]]
 ) -> bool:
@@ -2237,13 +2273,15 @@ async def _prepare_upstream(session: _ProxySession) -> bool:
     down answers a synthetic 503 ``comfy_not_running``; Comfy up is forwarded
     without a slot. A plain HTTP probe's head is rewritten with one hop-by-hop
     ``Connection: close`` (replacing any existing ``Connection`` header, rest
-    unchanged) and becomes single-request; only a websocket upgrade probe on
-    ``/ws`` (or ``/api/ws``) stays untouched and keeps the bidirectional pipe.
-    The request otherwise stays byte-identical for non-probe requests. Any
-    other request keeps the wake path
+    unchanged) and becomes single-request; only a real websocket handshake
+    probe on ``/ws`` (or ``/api/ws``) stays untouched and keeps the
+    bidirectional pipe. The request otherwise stays byte-identical for
+    non-probe requests. Any other request keeps the wake path
     (including the ``evict`` pre-start gate pass), slot and post-start gate. A
     client that sends no complete request line within the bound is closed
-    quietly without waking ComfyUI.
+    quietly without waking ComfyUI; a probe whose head fills
+    ``_REQUEST_HEAD_MAX`` is answered with a synthetic 503
+    ``request_head_too_large`` instead (also without waking ComfyUI).
 
     Nothing here marks work: the prefetched head is only classified for the
     wake/gate decision; ``_WorkSniffer`` in the pump still decides what counts
@@ -2253,8 +2291,13 @@ async def _prepare_upstream(session: _ProxySession) -> bool:
     head, kind = await _prefetch_request_head(client_reader)
     session.prefetched = head
     if kind == "none":
-        # No complete request line within the bound (nothing sent, EOF, or a
-        # truncated head): never wake ComfyUI for it, close quietly.
+        # No complete request within the bound. A probe whose head filled the
+        # byte cap gets an explicit 503 instead of an opaque close; a genuinely
+        # silent/EOF/truncated client stays a quiet close. Neither wakes ComfyUI.
+        if len(head) >= _REQUEST_HEAD_MAX:
+            await _synthetic_503(
+                client_reader, client_writer, _request_head_too_large_body()
+            )
         return False
     if session.client_gone():
         return False

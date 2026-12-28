@@ -4001,18 +4001,49 @@ def test_non_probe_classification(request_line):
 
 
 def test_ws_probe_requires_a_websocket_upgrade():
-    """GET /ws is a probe only with ``Upgrade: websocket``; plain GET /ws is not."""
+    """GET /ws is a probe only for a full websocket handshake: ``Upgrade:
+    websocket`` plus the ``upgrade`` token in ``Connection``."""
     ws_head = (
         b"GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
     )
     plain_head = b"GET /ws HTTP/1.1\r\nHost: x\r\n\r\n"
-    assert comfy_mod._is_passive_probe("GET /ws HTTP/1.1", {"upgrade": "websocket"}) is True
-    assert comfy_mod._is_passive_probe("GET /api/ws HTTP/1.1", {"upgrade": "WebSocket"}) is True
+    assert (
+        comfy_mod._is_passive_probe(
+            "GET /ws HTTP/1.1", {"upgrade": "websocket", "connection": "Upgrade"}
+        )
+        is True
+    )
+    assert (
+        comfy_mod._is_passive_probe(
+            "GET /api/ws HTTP/1.1",
+            {"upgrade": "WebSocket", "connection": "keep-alive, upgrade"},
+        )
+        is True
+    )
     assert comfy_mod._is_passive_probe("GET /ws HTTP/1.1") is False
     assert comfy_mod._is_passive_probe("GET /ws HTTP/1.1", {}) is False
-    assert comfy_mod._is_passive_probe("GET /ws HTTP/1.1", {"upgrade": "h2c"}) is False
+    assert (
+        comfy_mod._is_passive_probe("GET /ws HTTP/1.1", {"upgrade": "websocket"})
+        is False
+    )
+    assert (
+        comfy_mod._is_passive_probe(
+            "GET /ws HTTP/1.1", {"upgrade": "websocket", "connection": "keep-alive"}
+        )
+        is False
+    )
+    assert (
+        comfy_mod._is_passive_probe(
+            "GET /ws HTTP/1.1", {"upgrade": "h2c", "connection": "Upgrade"}
+        )
+        is False
+    )
     assert comfy_mod._classify_request_head(ws_head) == "probe"
     assert comfy_mod._classify_request_head(plain_head) == "non_probe"
+    incomplete_ws_head = (
+        b"GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n\r\n"
+    )
+    assert comfy_mod._classify_request_head(incomplete_ws_head) == "non_probe"
     assert (
         comfy_mod._classify_request_head(
             b"GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: h2c\r\nConnection: Upgrade\r\n\r\n"
@@ -4074,6 +4105,26 @@ def test_probe_forward_head_rewrites_connection_close_once():
     assert single_h2c is True
     assert forwarded_h2c == (
         b"GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: h2c\r\nConnection: close\r\n\r\n"
+    )
+
+    # A websocket Upgrade without the Connection: upgrade token is not a real
+    # handshake: classification calls it non-probe and the forwarder rewrites it.
+    incomplete_ws = b"GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n\r\n"
+    forwarded_inc, single_inc = comfy_mod._probe_forward_head(incomplete_ws)
+    assert single_inc is True
+    assert forwarded_inc == (
+        b"GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n"
+        b"Connection: close\r\n\r\n"
+    )
+    ws_missing_upgrade_token = (
+        b"GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n"
+        b"Connection: keep-alive\r\n\r\n"
+    )
+    forwarded_m, single_m = comfy_mod._probe_forward_head(ws_missing_upgrade_token)
+    assert single_m is True
+    assert forwarded_m == (
+        b"GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n"
+        b"Connection: close\r\n\r\n"
     )
 
     api_ws = (
@@ -4570,7 +4621,7 @@ async def test_ws_upgrade_probe_stays_probe_without_rewrite(
 async def test_non_upgrade_ws_wakes_comfy_instead_of_being_a_probe(
     monkeypatch, proxy_listener
 ):
-    """A plain GET /ws (no Upgrade header) is non-probe: it takes the wake
+    """A plain or incomplete-handshake GET /ws is non-probe: it takes the wake
     path, including the evict pre-gate, instead of answering 503 as a poll."""
     _env(
         monkeypatch,
@@ -4596,16 +4647,20 @@ async def test_non_upgrade_ws_wakes_comfy_instead_of_being_a_probe(
     monkeypatch.setattr(comfy_mod, "_vram_gate", fake_gate)
     port = await proxy_listener()
 
-    reader, writer = await asyncio.open_connection("127.0.0.1", port)
-    try:
-        writer.write(b"GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-        await writer.drain()
-        data = await asyncio.wait_for(reader.read(4096), timeout=2)
-    finally:
-        writer.close()
-    assert data == b""  # not the probe's synthetic 503
-    assert gates == [False]  # evict pre-gate ran before the wake
-    assert starts == [1]  # the normal wake path was attempted
+    for request in (
+        b"GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        b"GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n\r\n",
+    ):
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        try:
+            writer.write(request)
+            await writer.drain()
+            data = await asyncio.wait_for(reader.read(4096), timeout=2)
+        finally:
+            writer.close()
+        assert data == b""  # not the probe's synthetic 503
+    assert gates == [False, False]  # evict pre-gate ran before each wake
+    assert starts == [1, 1]  # the normal wake path was attempted
 
 
 @pytest.mark.asyncio
@@ -4777,3 +4832,51 @@ async def test_silent_client_is_closed_without_waking_comfy(monkeypatch, proxy_l
 
     await _wait_until(lambda: comfy_mod._idle_holds == 0, timeout=2)
     assert calls == [], "a silent connection probed, woke or gated ComfyUI"
+
+
+@pytest.mark.asyncio
+async def test_oversized_probe_head_answers_503_without_waking(monkeypatch, proxy_listener):
+    """A passive-probe head above ``_REQUEST_HEAD_MAX`` gets an explicit 503
+    ``request_head_too_large`` instead of a silent close, and never wakes."""
+    _env(
+        monkeypatch,
+        CARETAKER_COMFY_VRAM_MIN_FREE_MB="1000",
+        CARETAKER_COMFY_VRAM_POLICY="evict",
+    )
+    calls: list[object] = []
+
+    async def snap():
+        calls.append("snap")
+
+    async def fake_start():
+        calls.append("start")
+        return True
+
+    async def fake_gate(*, comfy_running=None):
+        calls.append(("gate", comfy_running))
+
+    async def fake_acquire(*_args, **_kwargs):
+        calls.append("slot")
+        return False, None
+
+    monkeypatch.setattr(comfy_mod, "_queue_snapshot", snap)
+    monkeypatch.setattr(comfy_mod, "start_comfy", fake_start)
+    monkeypatch.setattr(comfy_mod, "_vram_gate", fake_gate)
+    monkeypatch.setattr(comfy_mod, "_acquire_slot", fake_acquire)
+    port = await proxy_listener()
+
+    request = (
+        b"GET /system_stats HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: "
+        + b"a" * (comfy_mod._REQUEST_HEAD_MAX + 64)
+        + b"\r\n\r\n"
+    )
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        writer.write(request)
+        await writer.drain()
+        status, body = await _read_response(reader)
+    finally:
+        writer.close()
+    assert status == 503
+    assert json.loads(body)["error"] == "request_head_too_large"
+    assert calls == [], "an oversized probe woke, gated, evicted or queued"
