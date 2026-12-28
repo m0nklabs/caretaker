@@ -59,12 +59,13 @@ Two mechanisms live here:
    eviction or a connection slot: when Comfy is down the probe is answered with
    a synthetic 503 ``comfy_not_running``, when Comfy is up it is forwarded
    without a slot. A plain HTTP probe's head gets one hop-by-hop
-   ``Connection: close`` (replacing any existing ``Connection`` header; a
-   websocket upgrade is left untouched) and the probe connection closes after
-   the answer, so a later request on the same socket — a pooled client's
-   ``POST /prompt`` — lands on a fresh connection through the normal
-   wake/slot/gate path; a plain ``GET /ws`` without an ``Upgrade`` header is not
-   a probe at all (caretaker#104). Any other request — a job submission, the
+   ``Connection: close`` (replacing any existing ``Connection`` header; only a
+   websocket upgrade on ``/ws`` — or ``/api/ws`` — is left untouched, never an
+   arbitrary ``Upgrade`` header on another probe path) and the probe connection
+   closes after the answer, so a later request on the same socket — a pooled
+   client's ``POST /prompt`` — lands on a fresh connection through the normal
+   wake/slot/gate path; a plain ``GET /ws`` without a websocket ``Upgrade``
+   header is not a probe at all (caretaker#104). Any other request — a job submission, the
    Comfy UI (``GET /``), ``POST /interrupt``, ``POST /free``, ... — keeps the
    wake path: the proxy runs ``CARETAKER_COMFY_START_COMMAND`` (e.g.
    ``schtasks /Run /tn ComfyUIServer``), waits until the internal ``/queue``
@@ -544,17 +545,26 @@ def _probe_forward_head(head: bytes) -> tuple[bytes, bool]:
     probe-primed keep-alive socket can never bypass the wake/slot/gate path of a
     fresh connection.
 
-    A websocket/upgrade request is returned untouched with
-    ``single_request=False``: closing it would break the upgrade handshake.
+    Only a websocket upgrade on ``/ws`` (normalised, so ``/api/ws`` counts) is
+    returned untouched with ``single_request=False``: closing it would break the
+    upgrade handshake. Any other probe — even one carrying an ``Upgrade`` header
+    on another path — still gets the ``Connection: close`` rewrite and the
+    single-request guard.
     """
     head_end = head.find(b"\r\n\r\n")
     if head_end == -1:
         return head, False  # caller only classifies complete heads; stay safe
     headers = _head_headers(head[:head_end])
-    if headers.get("upgrade", "").strip():
-        return head, False
     lines = head[:head_end].split(b"\r\n")
     first_line, header_lines = lines[0], lines[1:]
+    if (
+        _passive_probe_path(first_line.decode("latin-1")) == "/ws"
+        and "websocket" in headers.get("upgrade", "").lower()
+    ):
+        # Only a real websocket upgrade on /ws is left untouched; an arbitrary
+        # Upgrade header on another probe path must not bypass the rewrite and
+        # single-request guard.
+        return head, False
     kept: list[bytes] = []
     for line in header_lines:
         name, sep, _value = line.partition(b":")
@@ -2227,9 +2237,10 @@ async def _prepare_upstream(session: _ProxySession) -> bool:
     down answers a synthetic 503 ``comfy_not_running``; Comfy up is forwarded
     without a slot. A plain HTTP probe's head is rewritten with one hop-by-hop
     ``Connection: close`` (replacing any existing ``Connection`` header, rest
-    unchanged) and becomes single-request, while a websocket upgrade probe is
-    untouched and keeps the bidirectional pipe; the request otherwise stays
-    byte-identical for non-probe requests. Any other request keeps the wake path
+    unchanged) and becomes single-request; only a websocket upgrade probe on
+    ``/ws`` (or ``/api/ws``) stays untouched and keeps the bidirectional pipe.
+    The request otherwise stays byte-identical for non-probe requests. Any
+    other request keeps the wake path
     (including the ``evict`` pre-start gate pass), slot and post-start gate. A
     client that sends no complete request line within the bound is closed
     quietly without waking ComfyUI.
@@ -2252,8 +2263,9 @@ async def _prepare_upstream(session: _ProxySession) -> bool:
         # Passive read-only poll: no wake, no evict pre-gate, no VRAM gate, no
         # connection slot. Answer 503 when Comfy is down; when it is up, a plain
         # HTTP probe is rewritten with a hop-by-hop ``Connection: close`` (and
-        # becomes single-request) while a websocket upgrade stays untouched,
-        # so a later request on the same socket cannot bypass wake/slot/gate
+        # becomes single-request) while only a websocket upgrade on /ws stays
+        # untouched, so a later request on the same socket — or an arbitrary
+        # Upgrade header on another probe path — cannot bypass wake/slot/gate
         # (caretaker#104).
         forward_head, single_request = _probe_forward_head(head)
         session.prefetched = forward_head

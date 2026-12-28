@@ -4013,6 +4013,12 @@ def test_ws_probe_requires_a_websocket_upgrade():
     assert comfy_mod._is_passive_probe("GET /ws HTTP/1.1", {"upgrade": "h2c"}) is False
     assert comfy_mod._classify_request_head(ws_head) == "probe"
     assert comfy_mod._classify_request_head(plain_head) == "non_probe"
+    assert (
+        comfy_mod._classify_request_head(
+            b"GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: h2c\r\nConnection: Upgrade\r\n\r\n"
+        )
+        == "non_probe"
+    )
     assert comfy_mod._classify_request_head(b"GET /ws HTTP/1.1\r\nHost: x\r\n") == "need_more"
 
 
@@ -4047,6 +4053,34 @@ def test_probe_forward_head_rewrites_connection_close_once():
 
     ws = b"GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
     assert comfy_mod._probe_forward_head(ws) == (ws, False)
+
+    # Only a websocket upgrade on /ws is exempt: an arbitrary Upgrade header on
+    # another probe path must not bypass the rewrite/single-request guard.
+    for upgrade_path in (b"GET /queue", b"GET /system_stats"):
+        head_with_upgrade = (
+            upgrade_path
+            + b" HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n"
+            b"Connection: keep-alive\r\n\r\n"
+        )
+        forwarded_u, single_u = comfy_mod._probe_forward_head(head_with_upgrade)
+        assert single_u is True
+        assert forwarded_u.lower().count(b"connection:") == 1
+        assert forwarded_u.endswith(b"Connection: close\r\n\r\n")
+        assert b"Upgrade: websocket\r\n" in forwarded_u
+        assert b"keep-alive" not in forwarded_u
+
+    ws_h2c = b"GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: h2c\r\nConnection: Upgrade\r\n\r\n"
+    forwarded_h2c, single_h2c = comfy_mod._probe_forward_head(ws_h2c)
+    assert single_h2c is True
+    assert forwarded_h2c == (
+        b"GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: h2c\r\nConnection: close\r\n\r\n"
+    )
+
+    api_ws = (
+        b"GET /api/ws HTTP/1.1\r\nHost: x\r\nUpgrade: WebSocket\r\n"
+        b"Connection: Upgrade\r\n\r\n"
+    )
+    assert comfy_mod._probe_forward_head(api_ws) == (api_ws, False)
 
 
 def test_head_timeout_knob_is_configurable_and_validated(monkeypatch, caplog):
@@ -4254,6 +4288,72 @@ async def test_probe_bypasses_gate_and_slot_while_submission_uses_them(
     assert acquire_calls == [1]  # the submission took the slot
     assert gate_calls == [None]  # and ran the gate once, post-start
     assert start_calls == []
+    upstream.close()
+
+
+@pytest.mark.asyncio
+async def test_probe_with_arbitrary_upgrade_header_is_rewritten_and_single_request(
+    monkeypatch, proxy_listener, allow_test_listener
+):
+    """A GET /queue carrying an Upgrade header is still a plain probe: only a
+    websocket upgrade on /ws is exempt, so this head gets Connection: close and
+    the single-request guard (a later submission on the socket is refused)."""
+    _env(monkeypatch)
+
+    async def snap():
+        return {"queue_running": [], "queue_pending": []}
+
+    monkeypatch.setattr(comfy_mod, "_queue_snapshot", snap)
+    gate_calls: list[object] = []
+    acquire_calls: list[int] = []
+
+    async def spy_gate(*, comfy_running=None):
+        gate_calls.append(comfy_running)
+
+    real_acquire = comfy_mod._acquire_slot
+
+    async def spy_acquire(*args, **kwargs):
+        acquire_calls.append(1)
+        return await real_acquire(*args, **kwargs)
+
+    monkeypatch.setattr(comfy_mod, "_vram_gate", spy_gate)
+    monkeypatch.setattr(comfy_mod, "_acquire_slot", spy_acquire)
+    upstream, up_port, received = await _recording_http_upstream(
+        allow_test_listener, ignore_connection_close=True
+    )
+    _point_comfy_at(monkeypatch, up_port)
+    port = await proxy_listener()
+
+    request = (
+        b"GET /queue HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n"
+        b"Connection: keep-alive\r\n\r\n"
+    )
+    rewritten = (
+        b"GET /queue HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n"
+        b"Connection: close\r\n\r\n"
+    )
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        writer.write(request)
+        await writer.drain()
+        assert (await _read_response(reader))[0] == 200
+        assert received == [rewritten]
+
+        writer.write(
+            b"POST /prompt HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{}"
+        )
+        with contextlib.suppress(ConnectionError):
+            await writer.drain()
+        try:
+            after = await asyncio.wait_for(reader.read(4096), timeout=2)
+        except (ConnectionResetError, ConnectionAbortedError):
+            after = b""
+        assert after == b""
+        assert received == [rewritten]
+        assert gate_calls == []
+        assert acquire_calls == []
+    finally:
+        writer.close()
     upstream.close()
 
 
