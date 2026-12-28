@@ -402,7 +402,7 @@ ai-kvm-2 (Linux, GPU #1)              14700K (Windows, GPU #2)
   prompt-queue flags; ComfyUI's prompt worker applies them only after the running
   prompt finishes, so HTTP 200 frees nothing while a prompt executes.
   `_free_gpu_memory()` probes `GET /queue`, waits (bounded by
-  `CARETAKER_LLAMA_GPU_WAIT_SECONDS`, default 60 s, `0` = legacy `/free` + 1 s)
+  `CARETAKER_LLAMA_GPU_WAIT_SECONDS`, default 60 s, max 3600 s, `0` = legacy `/free` + 1 s)
   for `queue_running`/`queue_pending` to empty, then posts `/free` again on the
   idle queue and waits for two equal `nvidia-smi` free-memory readings. Budget
   expiry raises `ModelLoadError` (503 `model_load_failed`, no crash record)

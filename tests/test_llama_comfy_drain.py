@@ -52,21 +52,23 @@ class _ComfyFake:
         queue_responses: list,
         *,
         free_status: int = 200,
-        unreachable: bool = False,
     ) -> None:
         self.queue_responses = list(queue_responses)
         self.free_status = free_status
-        self.unreachable = unreachable
         self.requests: list[tuple[str, str]] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append((request.method, request.url.path))
-        if self.unreachable:
-            raise httpx.ConnectError("Synthetic ComfyUI offline", request=request)
         if request.url.path == "/queue":
             response = self._next_queue_response()
             if isinstance(response, Exception):
                 raise response
+            if isinstance(response, httpx.Response):
+                return httpx.Response(
+                    response.status_code,
+                    content=response.content,
+                    headers=response.headers,
+                )
             return httpx.Response(200, json=response)
         if request.url.path == "/free":
             return httpx.Response(self.free_status, json={})
@@ -307,11 +309,22 @@ def test_api_ensure_503_model_load_failed_then_retry_succeeds(
         server.init(None)
 
 
+@pytest.mark.parametrize(
+    "unreachable_error",
+    [
+        httpx.ConnectError("Synthetic ComfyUI offline"),
+        httpx.ConnectTimeout("Synthetic ComfyUI connect timeout"),
+    ],
+    ids=["connect-error", "connect-timeout"],
+)
 async def test_unreachable_comfy_takes_fast_path_without_wait(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    unreachable_error: Exception,
 ) -> None:
     """Unreachable ComfyUI: log 'not running', no /free, no wait, normal start."""
-    comfy = _ComfyFake([], unreachable=True)
+    comfy = _ComfyFake([unreachable_error])
     _install_comfy_http(monkeypatch, comfy)
     snapshots = _install_vram_snapshots(monkeypatch, [(4000,), (4000,)])
     process = FakeServerProcess()
@@ -328,6 +341,82 @@ async def test_unreachable_comfy_takes_fast_path_without_wait(
     assert snapshots == []
     assert "ComfyUI not running" in caplog.text
     assert elapsed < 1.0
+
+
+@pytest.mark.parametrize(
+    "initial_failure",
+    [
+        httpx.Response(500, json={"error": "internal"}),
+        httpx.Response(200, content=b"not json"),
+        httpx.ReadTimeout("Synthetic queue read timeout"),
+    ],
+    ids=["http-500", "malformed-json", "read-timeout"],
+)
+async def test_initial_unreadable_queue_falls_back_to_legacy_free(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    initial_failure: httpx.Response | Exception,
+) -> None:
+    """An unreadable initial /queue is not proof ComfyUI is gone: post /free + settle."""
+    monkeypatch.setenv("CARETAKER_LLAMA_GPU_WAIT_SECONDS", "5")
+    monkeypatch.setattr(manager_mod, "COMFY_FREE_SETTLE_S", 0.25)
+    sleeps: list[float] = []
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(delay: float) -> None:
+        sleeps.append(delay)
+        await real_sleep(0)
+
+    monkeypatch.setattr(manager_mod.asyncio, "sleep", fake_sleep)
+    comfy = _ComfyFake([initial_failure])
+    _install_comfy_http(monkeypatch, comfy)
+    snapshots = _install_vram_snapshots(monkeypatch, [(4000,), (4000,)])
+    mgr = _make_manager(tmp_path)
+
+    await mgr._free_gpu_memory()
+
+    assert comfy.requests == [("GET", "/queue"), ("POST", "/free")]
+    assert snapshots == []
+    assert sleeps == [0.25]
+
+
+@pytest.mark.parametrize(
+    "mid_drain_failure",
+    [
+        httpx.Response(500, json={"error": "internal"}),
+        httpx.ReadTimeout("Synthetic queue read timeout"),
+    ],
+    ids=["http-500", "read-timeout"],
+)
+async def test_unreadable_mid_drain_refuses_instead_of_starting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mid_drain_failure: httpx.Response | Exception,
+) -> None:
+    """An unreadable probe mid-drain never counts as drained: refuse at the deadline."""
+    monkeypatch.setenv("CARETAKER_LLAMA_GPU_WAIT_SECONDS", "0.05")
+    comfy = _ComfyFake([_busy_queue(1, 0), mid_drain_failure])
+    _install_comfy_http(monkeypatch, comfy)
+    snapshots = _install_vram_snapshots(monkeypatch, [(4000,), (4000,)])
+    process = FakeServerProcess()
+    mgr = _make_manager(tmp_path, process=process, vram_limit_mb=4000)
+
+    with pytest.raises(ModelLoadError) as excinfo:
+        await mgr.switch_model("minimal")
+
+    error = excinfo.value
+    assert "ComfyUI" in str(error) and "busy" in str(error)
+    assert error.crash_record is None
+    assert "start" not in process.events
+    assert process.events == ["stop"]
+    assert mgr.current_model is None
+    assert mgr.last_crash is None
+    assert mgr.crash_history == []
+    assert mgr.vram is not None and mgr.vram.active_sizes == {}
+    assert snapshots == []
+    # The initial busy probe, the first /free, then repeated unreadable probes.
+    assert comfy.requests[:2] == [("GET", "/queue"), ("POST", "/free")]
+    assert len(comfy.requests) >= 3
 
 
 async def test_comfy_stopping_mid_drain_proceeds_without_stability_wait(
@@ -386,6 +475,19 @@ def test_gpu_wait_seconds_env_knob(
             monkeypatch.setenv("CARETAKER_LLAMA_GPU_WAIT_SECONDS", bad)
             assert manager_mod._llama_gpu_wait_seconds() == 60
     assert caplog.text.count("CARETAKER_LLAMA_GPU_WAIT_SECONDS") == 5
+
+
+def test_gpu_wait_seconds_rejects_out_of_range_values(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Huge finite values (1e9/1e300) would hang /ensure: fall back to the default."""
+    with caplog.at_level(logging.WARNING, logger="caretaker.manager"):
+        for huge in ("3601", "1e9", "1e300"):
+            monkeypatch.setenv("CARETAKER_LLAMA_GPU_WAIT_SECONDS", huge)
+            assert manager_mod._llama_gpu_wait_seconds() == 60
+    assert caplog.text.count("CARETAKER_LLAMA_GPU_WAIT_SECONDS") == 3
+    monkeypatch.setenv("CARETAKER_LLAMA_GPU_WAIT_SECONDS", "3600")
+    assert manager_mod._llama_gpu_wait_seconds() == 3600
 
 
 async def test_zero_knob_disables_drain_wait_and_keeps_legacy_path(
@@ -451,6 +553,26 @@ async def test_vram_stability_wait_is_capped(
     assert 0.04 <= elapsed < 1.0
     assert len(calls) >= 2
     assert "did not stabilise" in caplog.text
+
+
+async def test_vram_stability_rejects_early_plateau_before_settle_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Equal readings within the settle window are not a release; a later jump waits."""
+    monkeypatch.setattr(manager_mod, "COMFY_FREE_SETTLE_S", 0.05)
+    monkeypatch.setattr(manager_mod, "GPU_VRAM_STABLE_POLL_INTERVAL_S", 0.01)
+    snapshots = _install_vram_snapshots(monkeypatch, [(1000,), (1000,), (8000,)])
+    mgr = _make_manager(tmp_path)
+    caplog.set_level(logging.INFO, logger="caretaker.manager")
+
+    started = time.monotonic()
+    await mgr._wait_for_gpu_memory_stable()
+    elapsed = time.monotonic() - started
+
+    # The 1000 → 1000 plateau must not be accepted; the jump to 8000 is waited for.
+    assert len(snapshots) >= 3
+    assert elapsed >= 0.045
+    assert "GPU memory release visible (free MiB: [8000])" in caplog.text
 
 
 async def test_vram_stability_falls_back_to_settle_when_probe_fails(

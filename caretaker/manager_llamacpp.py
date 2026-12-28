@@ -87,6 +87,13 @@ DEFAULT_WATCHDOG_MAX_BACKOFF = 60.0
 #: (env knob ``CARETAKER_LLAMA_GPU_WAIT_SECONDS``; ``0`` disables the wait and
 #: keeps the legacy ``/free`` + 1 s path).
 DEFAULT_LLAMA_GPU_WAIT_SECONDS = 60
+#: Upper bound for the env knob: larger values would make the "bounded" wait
+#: effectively infinite and fall back to the default instead.
+MAX_LLAMA_GPU_WAIT_SECONDS = 3600
+#: Queue counts returned when ComfyUI answered ``/queue`` unreadably (non-200,
+#: malformed body, read timeout, ...). Unknown is never "gone": the drain wait
+#: keeps polling and refuses at the deadline.
+COMFY_QUEUE_UNKNOWN = (-1, -1)
 #: Short timeout of the ``GET /queue`` probe.
 COMFY_QUEUE_PROBE_TIMEOUT_S = 5.0
 #: Poll cadence while waiting for ``queue_running``/``queue_pending`` to empty.
@@ -1440,9 +1447,9 @@ def _llama_gpu_wait_seconds() -> float:
     lifecycle env knobs, so tests and environment updates take effect without
     manager state). Unset/empty → :data:`DEFAULT_LLAMA_GPU_WAIT_SECONDS`;
     ``0`` disables the drain/stability wait and keeps the legacy ``/free`` +
-    1 s path. Invalid, non-finite (``inf``/``nan``) or negative values fall
-    back to the default with a logged warning — never silently, and never an
-    infinite wait.
+    1 s path. Invalid, non-finite (``inf``/``nan``), negative or above
+    :data:`MAX_LLAMA_GPU_WAIT_SECONDS` values fall back to the default with a
+    logged warning — never silently, and never an effectively infinite wait.
     """
     raw = os.environ.get("CARETAKER_LLAMA_GPU_WAIT_SECONDS", "").strip()
     if not raw:
@@ -1451,7 +1458,7 @@ def _llama_gpu_wait_seconds() -> float:
         value = float(raw)
     except ValueError:
         value = math.nan
-    if not math.isfinite(value) or value < 0:
+    if not math.isfinite(value) or value < 0 or value > MAX_LLAMA_GPU_WAIT_SECONDS:
         logger.warning(
             "invalid CARETAKER_LLAMA_GPU_WAIT_SECONDS=%r; using default %s",
             raw,
@@ -2487,21 +2494,33 @@ class Caretaker:
     async def _probe_comfyui_queue(
         self, comfyui_url: str, *, timeout: float
     ) -> tuple[int, int] | None:
-        """Return ``(queue_running, queue_pending)`` lengths, or None if unreadable."""
+        """Return queue lengths; None if gone, :data:`COMFY_QUEUE_UNKNOWN` if unreadable.
+
+        Only a connection failure (``ConnectError``/``ConnectTimeout``) proves
+        ComfyUI vanished, so only that returns ``None``. HTTP errors, malformed
+        JSON/shapes and read timeouts return ``COMFY_QUEUE_UNKNOWN``: the queue
+        state is unknown, never "gone", so a drain wait keeps waiting and
+        refuses at its deadline instead of starting llama-server mid-prompt.
+        """
         try:
             async with httpx.AsyncClient(timeout=timeout) as client:
                 resp = await client.get(f"{comfyui_url}/queue")
-            if resp.status_code != 200:
-                return None
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            return None  # unreachable: ComfyUI is gone, its VRAM is released
+        except Exception:  # noqa: BLE001 — timeout/transport error proves nothing
+            return COMFY_QUEUE_UNKNOWN
+        if resp.status_code != 200:
+            return COMFY_QUEUE_UNKNOWN
+        try:
             body = resp.json()
-        except Exception:  # noqa: BLE001 — unreachable/unreadable proves nothing
-            return None
+        except Exception:  # noqa: BLE001 — malformed JSON proves nothing
+            return COMFY_QUEUE_UNKNOWN
         if not isinstance(body, dict):
-            return None
+            return COMFY_QUEUE_UNKNOWN
         running = body.get("queue_running") or []
         pending = body.get("queue_pending") or []
         if not isinstance(running, list) or not isinstance(pending, list):
-            return None
+            return COMFY_QUEUE_UNKNOWN
         return len(running), len(pending)
 
     async def _post_comfyui_free(self, comfyui_url: str) -> bool | None:
@@ -2516,7 +2535,7 @@ class Caretaker:
                     f"{comfyui_url}/free",
                     json={"unload_models": True, "free_memory": True},
                 )
-        except httpx.ConnectError:
+        except (httpx.ConnectError, httpx.ConnectTimeout):
             logger.info("ℹ️ ComfyUI not running — no memory to free")
             return None
         except Exception as e:  # noqa: BLE001
@@ -2537,9 +2556,11 @@ class Caretaker:
     ) -> tuple[int, int] | None:
         """Poll ``GET /queue`` until both queues are empty, bounded by ``budget``.
 
-        Returns ``(0, 0)`` when idle, ``None`` if ComfyUI stops answering
-        (vanished → its VRAM is released), or the last busy counts when the
-        budget expires.
+        Returns ``(0, 0)`` when idle, ``None`` only when ComfyUI is proven
+        unreachable (``ConnectError``/``ConnectTimeout``; vanished → its VRAM
+        is released), or the last counts when the budget expires. Unreadable
+        probes (:data:`COMFY_QUEUE_UNKNOWN`) never count as idle or gone: the
+        wait keeps polling and refuses at the deadline.
         """
         deadline = time.monotonic() + budget
         last = initial
@@ -2563,17 +2584,22 @@ class Caretaker:
         """Wait until free VRAM readings settle after an idle ComfyUI ``/free``.
 
         The idle worker applies the queued flags at once, but CUDA releases the
-        model memory asynchronously. Poll nvidia-smi until two consecutive
-        readings agree, capped at :data:`GPU_VRAM_STABLE_MAX_WAIT_S`. Best
-        effort: a missing/failing nvidia-smi falls back to the legacy settle
-        delay instead of failing a load on a diagnostic.
+        model memory asynchronously and not necessarily before the first probe.
+        Two consecutive equal readings therefore count as a visible release
+        only once at least :data:`COMFY_FREE_SETTLE_S` has elapsed since the
+        post-/free probe — an early plateau of still-held memory must not be
+        mistaken for stability. Poll nvidia-smi until that holds, capped at
+        :data:`GPU_VRAM_STABLE_MAX_WAIT_S`. Best effort: a missing/failing
+        nvidia-smi falls back to the legacy settle delay instead of failing a
+        load on a diagnostic.
         """
+        probe_started = time.monotonic()
         previous = await _gpu_free_memory_snapshot()
         if previous is None:
             logger.debug("nvidia-smi free-memory probe unavailable — using settle delay")
             await asyncio.sleep(COMFY_FREE_SETTLE_S)
             return
-        deadline = time.monotonic() + GPU_VRAM_STABLE_MAX_WAIT_S
+        deadline = probe_started + GPU_VRAM_STABLE_MAX_WAIT_S
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -2587,10 +2613,16 @@ class Caretaker:
             if current is None:
                 logger.debug("nvidia-smi free-memory probe failed while waiting — proceeding")
                 return
-            if current == previous:
+            settled_for = time.monotonic() - probe_started
+            if current == previous and settled_for >= COMFY_FREE_SETTLE_S:
                 logger.info("✅ GPU memory release visible (free MiB: %s)", list(current))
                 return
             previous = current
+
+    async def _legacy_comfyui_free(self, comfyui_url: str) -> None:
+        """Single ``POST /free`` + settle delay (the pre-caretaker#103 path)."""
+        if await self._post_comfyui_free(comfyui_url) is True:
+            await asyncio.sleep(COMFY_FREE_SETTLE_S)
 
     async def _request_comfyui_free(self) -> None:
         """Drain ComfyUI's queue and request an actual GPU memory release.
@@ -2601,16 +2633,20 @@ class Caretaker:
         2026-12-27 OOM incident, caretaker#103). With a wait budget
         (``CARETAKER_LLAMA_GPU_WAIT_SECONDS``, default 60 s) this method:
 
-        1. probes ``GET /queue``; unreachable/unreadable → legacy fast path
-           (log "not running", no wait);
+        1. probes ``GET /queue``; unreachable (``ConnectError``/``ConnectTimeout``)
+           → legacy fast path (log "not running", no wait); an unreadable
+           answer (HTTP error, malformed body, timeout) → legacy ``/free`` +
+           settle fallback, never the "ComfyUI is gone" path;
         2. when ``queue_running`` or ``queue_pending`` is non-empty, posts
            ``/free`` once (the worker consumes the flags when the prompt ends)
            and polls ``GET /queue`` until both lists are empty, bounded by the
-           budget. Budget expiry raises :class:`ModelLoadError` BEFORE any
-           llama-server start (no crash record);
+           budget. Unreadable polls keep waiting (unknown ≠ drained). Budget
+           expiry raises :class:`ModelLoadError` BEFORE any llama-server start
+           (no crash record);
         3. posts ``/free`` again on the now-idle queue (the idle worker applies
-           the flags at once) and waits until the release is visible (two
-           equal nvidia-smi free-memory readings, capped at a few seconds).
+           the flags at once) and waits until the release is visible (two equal
+           nvidia-smi free-memory readings after a minimum settle window, capped
+           at a few seconds).
 
         ``CARETAKER_LLAMA_GPU_WAIT_SECONDS=0`` disables the drain/stability
         wait and keeps the legacy ``/free`` + 1 s settle path.
@@ -2619,8 +2655,7 @@ class Caretaker:
         wait_seconds = _llama_gpu_wait_seconds()
 
         if wait_seconds <= 0:
-            if await self._post_comfyui_free(comfyui_url) is True:
-                await asyncio.sleep(COMFY_FREE_SETTLE_S)
+            await self._legacy_comfyui_free(comfyui_url)
             return
 
         counts = await self._probe_comfyui_queue(
@@ -2628,6 +2663,13 @@ class Caretaker:
         )
         if counts is None:
             logger.info("ℹ️ ComfyUI not running — no memory to free")
+            return
+        if counts == COMFY_QUEUE_UNKNOWN:
+            logger.warning(
+                "⚠️ ComfyUI /queue unreadable — falling back to /free + %gs settle",
+                COMFY_FREE_SETTLE_S,
+            )
+            await self._legacy_comfyui_free(comfyui_url)
             return
 
         if counts != (0, 0):
@@ -2651,17 +2693,26 @@ class Caretaker:
                 )
                 return
             if counts != (0, 0):
-                running, pending = counts
-                logger.warning(
-                    "⚠️ ComfyUI still busy after %gs (running=%d, pending=%d) — "
-                    "refusing llama-server start",
-                    wait_seconds,
-                    running,
-                    pending,
-                )
+                if counts == COMFY_QUEUE_UNKNOWN:
+                    busy_detail = "queue status unreadable — GET /queue failed"
+                    logger.warning(
+                        "⚠️ ComfyUI queue state unreadable after %gs — "
+                        "refusing llama-server start",
+                        wait_seconds,
+                    )
+                else:
+                    running, pending = counts
+                    busy_detail = f"queue_running={running}, queue_pending={pending}"
+                    logger.warning(
+                        "⚠️ ComfyUI still busy after %gs (running=%d, pending=%d) — "
+                        "refusing llama-server start",
+                        wait_seconds,
+                        running,
+                        pending,
+                    )
                 raise ModelLoadError(
                     f"ComfyUI is still busy after {wait_seconds:g}s "
-                    f"(queue_running={running}, queue_pending={pending}); "
+                    f"({busy_detail}); "
                     "refusing to start llama-server while ComfyUI may hold the GPU "
                     "(CARETAKER_LLAMA_GPU_WAIT_SECONDS)"
                 )
