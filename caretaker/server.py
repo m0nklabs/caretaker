@@ -48,6 +48,7 @@ from typing import Annotated
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 
+from . import apps as _apps
 from . import basalt as _basalt
 from . import comfy as _comfy
 from . import strata as _strata
@@ -460,6 +461,14 @@ async def comfy_release() -> JSONResponse:
 async def get_status() -> dict:
     """Report loaded model + drift/"needs reload" status for discovery."""
     return _manager().health()
+
+
+# ── App GPU lifecycle monitor — see caretaker/apps.py (caretaker#108 slice 2) ──
+@app.get("/apps/status", dependencies=[Depends(require_caretaker_key)])
+async def apps_status() -> dict:
+    """Read-only app monitor: unit/MainPID, per-PID VRAM, GET readiness, GPU
+    totals/residents (A1-A4, A8). No lease, observer or eviction (slice 3)."""
+    return await _apps.status()
 
 
 # ── TTS engine lifecycle (Windows; on-demand VRAM) — see caretaker/tts.py ──

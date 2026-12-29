@@ -666,6 +666,23 @@ tests/
   1655 van 2029 lijnen (81,6% line-rate). **CI-bewijs** (upload-log +
   codecov-commitstatus) volgt op de PR; tot dan is dit blok lokaal bewijs.
 
+## Lessons
+
+- **App monitor probes are read-only and totals are live (caretaker#108 slice 2):**
+  `GET /apps/status` (`caretaker/apps.py`) may only run `systemctl is-active`/`show`,
+  read-only `nvidia-smi` queries and HTTP **GET** readiness probes — never POST/MCP
+  initialize, `systemctl start/stop`/sudo or eviction. A readiness GET must carry
+  `X-Caretaker-Probe: readiness` (the slice-3 observer excludes that marker; MCP SSE
+  also uses GET), must never renew the activity lease, and is wall-clock bounded by
+  `asyncio.timeout`; its client sets `trust_env=False` so env proxies cannot fake
+  readiness; admission reads live `nvidia-smi` totals (the
+  per-GPU residual needs the `gpu_uuid` column; fixed Frigate/ffmpeg and transient
+  non-app residents are reported, never evicted), not the matrix table's constants.
+  A compute-app row is owned by the first matching registry entry (no double count),
+  and an entry without `process_match` reports `vram_mb: null` (unknown, not 0).
+  `CARETAKER_APPS_FILE` is read at call time; unset/blank is unconfigured and the
+  example `config/apps.example.json` is never auto-loaded.
+
 ## References
 
 - **Dit repo: gefaseerd plan** → `./PLAN.md` (canoniek voor caretaker-werk)

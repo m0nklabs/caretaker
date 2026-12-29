@@ -1,10 +1,14 @@
 # GPU app lifecycle matrix — Unreal, Blender, Unity and Godot as caretaker workloads
 
-**Status:** proposal, not implemented. Operator direction 2026-12-29: Unreal Editor,
+**Status:** slice 1 (this matrix document) merged as PR #109 (`101cd41`). **Slice 2
+(read-only monitor: `caretaker/apps.py` + `GET /apps/status`, `CARETAKER_APPS_FILE`
+registry knob, example `config/apps.example.json`) is implemented in the slice-2 PR.**
+No lease, no MCP-request observer, no eviction and no `POST /apps/<id>/*` route exist
+yet; slices 3–5 remain not implemented. Operator direction 2026-12-29: Unreal Editor,
 Blender and (soon) Unity are managed by caretaker as GPU workloads, coordinated with
 every other GPU request (llama/strata/basalt ensure, ComfyUI, TTS/STT); implementation
-starts in the 06:00Z loop run, not in this PR. Every cell is meant to be turned into a
-hermetic test as its slice lands.
+started in the 06:00Z loop run. Every cell is turned into a hermetic test as its slice
+lands.
 **Author:** Cuckoo / loopwarden, guardian-caretaker loop.
 **Measured:** aikvm3, 2026-12-29 01:00Z — GPU0 RTX 3060 12 GB, 3321 MiB used; GPU1
 RTX 5060 Ti idle.
@@ -74,6 +78,144 @@ Measured details that are easily lost in an inventory:
   VRAM, never evict them as an app. Slice 2 identifies and tracks the remainder, and
   admission must read live `nvidia-smi` totals rather than these table constants.
 
+## Slice 2 monitor — implemented (read-only)
+
+`caretaker/apps.py` serves `GET /apps/status` behind the existing `CARETAKER_KEY`
+Bearer gate (flat JSON, no `detail` wrapper) and returns unit/MainPID, per-PID VRAM,
+the non-renewing readiness probe and live GPU totals/residents for A1–A4 and A8.
+A5–A7 (activity lease, lease source, graceful unload evidence) are slice 3+ and are
+explicitly absent: each app reports `last_activity: null`, `lease: null`, and the
+response carries a slice note. Slice 2 mutates nothing: it runs only
+`systemctl is-active`, `systemctl show -p MainPID --value`, read-only `nvidia-smi`
+queries and HTTP **GET** readiness probes, never start/stop/restart, sudo or SSH.
+
+**Registry (`CARETAKER_APPS_FILE`).** The fixed knob is read at **call time** (same
+idiom as `CARETAKER_COMFY_*`); unset/blank means `configured: false`, an empty app
+map and **no** error, and never auto-loads the tracked example. The example ships at
+`config/apps.example.json` (marked example-only; the recommended host-local live path
+is `config/apps.json`, gitignored — or any path the env names). Each entry validates
+`id` (object key or `id` field), `name` (optional), `unit` (required systemd unit,
+no whitespace and not option-like), `host` (default/only `local`; any other host is a
+typed `unsupported_app_host` error and is never SSH-probed), `ready_url` (optional
+http/https URL), `process_match` (optional list of executable-name substrings),
+`vram_mb` and `idle_seconds` (optional non-negative finite numbers; `idle_seconds` is
+reported for slice 3 but unused here), and `eviction_rank` (optional non-negative
+integer). A missing/malformed file or an invalid entry is a typed error in `errors`;
+valid entries still report, and `/apps/status` still answers 200 with
+`configured: false` when the file could not be loaded — never a crash or a fabricated
+probe result. A malformed bracketed `ready_url` (`urlparse` rejects unbalanced
+brackets and invalid IPv6 literals) and an unresolvable `~user` in the registry path
+are caught and reported as typed errors (the literal path then yields
+`apps_file_not_found`), never an HTTP 500. Unparseable JSON — including an integer
+over CPython's `int_max_str_digits` limit and deeply nested JSON — is a typed
+`apps_file_invalid_json` error, never a crashed snapshot. In the canonical
+`{"apps": {...}}` form, any other non-`_` top-level key is reported as a typed
+`unexpected_registry_key` error rather than silently dropped (valid entries still
+report); `_`-prefixed metadata keys are ignored in both forms, while the bare
+id-keyed map keeps validating every non-`_` key as an entry.
+
+**Probes.**
+
+- A1: `systemctl is-active <unit>` and `systemctl show -p MainPID --value <unit>`
+  (argv, no shell, bounded timeout). Known systemd states pass through; empty or
+  unexpected output, a timeout or a failed command is `unit_state: "unknown"` with a
+  reason and a typed error. A `MainPID` of `0` is reported as `0`; a failed/unparsable
+  probe is `null` plus an error.
+- A2/A3: the compute-apps query is `pid,process_name,used_gpu_memory,gpu_uuid` (the
+  required three fields plus the uuid column — see A8). Every row is reported per PID;
+  each row is attributed to **at most one** app: the first configured entry in
+  registry order whose `process_match` selects it (a case-sensitive substring of the
+  process name or exe basename) owns the row (the same ownership decision as
+  `gpu_residents[].app`), and the per-app `processes`/`vram_mb` derive from that
+  decision, so overlapping patterns cannot double-count VRAM. An app's `vram_mb` is
+  the sum of its owned rows, never a GPU total. An entry with no
+  `process_match` configured reports `vram_mb: null` (no way to attribute rows —
+  unknown, not a fabricated zero); a configured `process_match` with no owned rows is
+  a measured `0`. `nvidia-smi` failure or malformed output gives `vram_mb: null` plus
+  a typed error, never `0`.
+- A4: readiness is a plain HTTP **GET** to `ready_url`, reading headers only
+  (`client.stream("GET", ...)`, `follow_redirects=False`); never POST and never an MCP
+  initialize. The GET carries `X-Caretaker-Probe: readiness`; the slice-3 observer
+  must exclude that marker from lease renewal, because MCP-over-HTTP also uses GET
+  for SSE and the method alone cannot distinguish caretaker's probe from client
+  activity. The streamed GET is wrapped in a wall-clock
+  `asyncio.timeout(_READY_PROBE_TIMEOUT_S)` total deadline (httpx's timeout is only
+  per operation, so a trickling endpoint cannot hold the status call open), and its
+  client sets `trust_env=False` so `HTTP_PROXY`/`ALL_PROXY` cannot divert the probe
+  and fake a proxy 407/502 as readiness. Any HTTP
+  status means the endpoint answered (`ready: true`, `http_status` recorded) —
+  401/405/406 are normal for an unauthenticated GET on an alive MCP surface; a
+  connection error, timeout or wall-clock expiry is `ready: false` with a reason; an
+  unset URL is `ready: null` with `"no ready_url configured"`.
+- A8: `--query-gpu=index,uuid,memory.used,memory.total` plus the full compute-apps
+  resident list (per PID, including non-app rows). Each GPU reports `used_mb`,
+  `total_mb`, `compute_apps_mb` and `residual_mb = used_mb - compute_apps_mb`
+  (graphics/X/unlisted). The `gpu_uuid` column is additive and necessary: without it
+  a multi-GPU host could not attribute a row to its card and the per-GPU residual
+  could not close. Rows whose uuid is not in the totals withhold the residual with a
+  typed error; a negative residual is reported as-is, never clamped. Fixed residents
+  (Frigate, ffmpeg) and transient unmanaged consumers (e.g. Playwright Chromium)
+  appear with `app: null`; they are counted, identified as non-app, and never treated
+  as evictable.
+
+**What slice 2 distinguishes and what it cannot.** Per-PID rows plus the unit MainPID
+are enough to list each matched PID and mark a row whose PID equals the MainPID
+(`is_main_pid`). The measured units wrap the app in `xvfb-run`, so the unit MainPID is
+the wrapper and the GPU row is its child; slice 2 does not resolve the process tree.
+Blender's GUI row and a transient `blender --background` row share the executable
+name, and `nvidia-smi` exposes only pid/process_name/VRAM (no argv); slice 2 reports
+both per PID and sums both into the app's VRAM, and **cannot** tell which row is the
+GUI versus the background job. An extra `UnrealEditor` row from another project also
+matches `process_match: ["UnrealEditor"]`; the per-PID rows make that visible, while
+the per-app sum includes it. Unity's `:18003` GET proves the MCP server surface, not
+an editor (no editor unit exists yet). Separating these classes is slice 3/4 work.
+Overlapping patterns are deterministic but not additive: the first matching registry
+entry owns the row; a later matching entry reports only its own owned rows (a measured
+`0` when it owns none), and no row is counted in two apps.
+
+**Unreal transition (measured 2026-12-29 06:12Z).** A new launcher was installed at
+06:08Z: `/usr/local/bin/unrealctl` → `/opt/unreal-kvm3/bin/unrealctl`, a thin CLI for
+an **on-demand, per-project Unreal launcher** (MCP gateway default
+`http://127.0.0.1:18004/mcp`, env `UNREAL_KVM3_MCP_URL`; `projects, start, status,
+stop, logs, call, exec`). The skill catalog marks the old persistent BusinessTycoon
+editor and static `:18001` route retired. At 06:12Z the gateway `:18004` was **not
+listening**, while the old unit `unreal-editor-business-tycoon.service` was still
+active (MainPID 2378908; UnrealEditor PID 2378982, 1436 MiB GPU0) and a second
+UnrealEditor ran without a systemd unit (PID 610857, `User=unreal`, project
+`/opt/metahuman-hero/project/NerveSplat_v2/NerveSplat_v2.uproject`, 438 MiB GPU0,
+launched via `sudo -n -u unreal ... xvfb-run ...`). `nvidia-smi` therefore showed two
+UnrealEditor rows summing 1874 MiB, which `process_match: ["UnrealEditor"]` selects
+together; per-project attribution and the on-demand launcher are **not** systemd-unit
+monitorable and need a gateway/project-aware adapter (slice 3/4, out of slice 2
+scope). The 01:00Z table remains a point-in-time snapshot.
+
+### Live read-only snapshot (aikvm3, 2026-12-29 06:09:10Z)
+
+Captured in-process with the worktree module and a temporary registry copy of
+`config/apps.example.json` under `/tmp` (deleted afterwards); no `.env` edit, no
+start/stop. Immediately after the snapshot, `systemctl is-active`/`show -p MainPID`
+reported all four units `active` with MainPIDs `2378908` (unreal), `2988395`
+(blender), `705853` (godot) and `1023895` (unity), and `nvidia-smi` reported the same
+five compute-app rows and GPU totals shown below. Godot's MainPID had already moved
+again since the 01:00Z table (`1550788`); its unit was active but no Godot row was on
+the GPU at snapshot time. Unreal has a second project row (`NerveSplat_v2`, PID
+`610857`, 97 MiB) on GPU1 that `process_match: ["UnrealEditor"]` selects; GPU0's
+arithmetic closes exactly as before: 2371 used = 150 (Frigate) + 356 (ffmpeg) + 1436
+(Unreal) + 344 (Blender) = 2286 + 85 residual; GPU1: 208 = 97 + 111 residual. No
+Chromium transient was resident at this snapshot. Readiness GETs returned 405
+(unreal), 401 (godot), 406 (unity); Blender has no fixed `ready_url` yet. The second
+UnrealEditor row was transient across the transition: 97 MiB on GPU1 at 06:09:10Z
+(shown above), 438 MiB on GPU0 in the 06:12Z lead measurement (two rows, 1874 MiB
+total), and gone again by the 06:13:12Z re-read (GPU0 used 2371 = 2286 + 85, GPU1
+used 2, only PID 2378982 remaining) — live per-PID rows move, which is exactly why
+slice 2 re-reads them instead of caching a budget. Godot and Unity have
+`process_match` configured and no GPU row, so their measured `0` is a real no-match
+(not the unknown `null` an entry without `process_match` reports).
+
+```json
+{"ok":true,"at":"2026-12-29T06:09:10Z","configured":true,"registry_file":"/tmp/caretaker-apps-snapshot.5asR7v/apps.json","apps":{"unreal":{"id":"unreal","name":"Unreal 5.9 Editor (BusinessTycoon)","unit":"unreal-editor-business-tycoon.service","host":"local","unit_state":"active","unit_state_reason":null,"main_pid":2378908,"processes":[{"pid":2378982,"process_name":"/opt/unreal-engine/UE_5.9/Engine/Binaries/Linux/UnrealEditor","vram_mb":1436,"gpu":0,"is_main_pid":false},{"pid":610857,"process_name":"/opt/unreal-engine/UE_5.9/Engine/Binaries/Linux/UnrealEditor","vram_mb":97,"gpu":1,"is_main_pid":false}],"vram_mb":1533,"vram_estimate_mb":1436,"ready_url":"http://127.0.0.1:18001/mcp","ready":true,"http_status":405,"ready_reason":null,"process_match":["UnrealEditor"],"idle_seconds":600,"eviction_rank":1,"last_activity":null,"lease":null},"blender":{"id":"blender","name":"Blender 5.3.1 GUI","unit":"blender-mcp.service","host":"local","unit_state":"active","unit_state_reason":null,"main_pid":2988395,"processes":[{"pid":2988412,"process_name":"/opt/blender/5.3.1/blender","vram_mb":344,"gpu":0,"is_main_pid":false}],"vram_mb":344,"vram_estimate_mb":344,"ready_url":null,"ready":null,"http_status":null,"ready_reason":"no ready_url configured","process_match":["blender"],"idle_seconds":600,"eviction_rank":2,"last_activity":null,"lease":null},"godot":{"id":"godot","name":"Godot 4.8 (kiem)","unit":"godot-mcp-kiem.service","host":"local","unit_state":"active","unit_state_reason":null,"main_pid":705853,"processes":[],"vram_mb":0,"vram_estimate_mb":0,"ready_url":"http://127.0.0.1:9080","ready":true,"http_status":401,"ready_reason":null,"process_match":["Godot_v4.8"],"idle_seconds":600,"eviction_rank":3,"last_activity":null,"lease":null},"unity":{"id":"unity","name":"Unity 6.7 MCP server (kvm3; server only, no editor unit yet)","unit":"unity-mcp-kvm3.service","host":"local","unit_state":"active","unit_state_reason":null,"main_pid":1023895,"processes":[],"vram_mb":0,"vram_estimate_mb":0,"ready_url":"http://127.0.0.1:18003/mcp","ready":true,"http_status":406,"ready_reason":null,"process_match":["Unity"],"idle_seconds":600,"eviction_rank":4,"last_activity":null,"lease":null}},"gpus":[{"index":0,"used_mb":2371,"total_mb":12288,"compute_apps_mb":2286,"residual_mb":85},{"index":1,"used_mb":208,"total_mb":16311,"compute_apps_mb":97,"residual_mb":111}],"gpu_residents":[{"pid":903610,"process_name":"frigate.detector:ov","vram_mb":150,"gpu":0,"app":null},{"pid":904011,"process_name":"/usr/lib/ffmpeg/8.0/bin/ffmpeg","vram_mb":356,"gpu":0,"app":null},{"pid":2378982,"process_name":"/opt/unreal-engine/UE_5.9/Engine/Binaries/Linux/UnrealEditor","vram_mb":1436,"gpu":0,"app":"unreal"},{"pid":2988412,"process_name":"/opt/blender/5.3.1/blender","vram_mb":344,"gpu":0,"app":"blender"},{"pid":610857,"process_name":"/opt/unreal-engine/UE_5.9/Engine/Binaries/Linux/UnrealEditor","vram_mb":97,"gpu":1,"app":"unreal"}],"gpu_residual_note":"residual_mb = used_mb - compute_apps_mb (graphics/X/unlisted); includes fixed and transient non-app residents, which are never evicted","errors":[],"slice":"monitor (read-only, slice 2); activity lease, MCP-request observer and eviction are slice 3"}
+```
+
 ## Observables (columns of state that must end correctly)
 
 Per-app state that `GET /apps/status` must report and that the lifecycle tests pin:
@@ -92,6 +234,8 @@ Per-app state that `GET /apps/status` must report and that the lifecycle tests p
 Legend (planned notation for the slice 2 test tables; not yet used in the tables below):
 `=1` exactly one unit/PID · `→0` must be zero · `armed` lease timestamp set ·
 `—` not applicable · **`undefined`** not established, with the reason stated.
+Slice 2 implements and pins **A1–A4 and A8** (`tests/test_app_lifecycle_monitor.py`);
+A5–A7 remain slice 3+ and are `null`/absent in the current response.
 
 ## The matrix
 
@@ -167,7 +311,9 @@ What an ensure must decide, per situation:
 ## Code shape
 
 - **`caretaker/apps.py`**: an app registry plus one adapter per app with
-  `probe()`, `ensure()`, `release()` and `touch()`.
+  `probe()`, `ensure()`, `release()` and `touch()`. Slice 2 implements the
+  registry and the read-only monitor probes behind `status()`; `ensure()`,
+  `release()` and `touch()` are slice 3+ and do not exist yet.
   - `probe()` — read-only: unit/host state, PID, per-PID VRAM, MCP readiness. No lease
     effect.
   - `ensure()` — start the unit/command, wait for readiness (MCP initialize/authorized
@@ -179,13 +325,14 @@ What an ensure must decide, per situation:
 - **Configuration** mirrors `CARETAKER_COMFY_*`: an `apps:` registry file (or per-app
   `CARETAKER_APP_<ID>_*` env) carrying unit, host, ready URL, `vram_mb`,
   `idle_seconds`, eviction rank and allowed commands. `CARETAKER_APPS_FILE` is the
-  proposed registry-path knob (name fixed in slice 2); values are configuration, never
-  module literals, with usable defaults and validation like the Comfy knobs.
+  registry-path knob, implemented in slice 2 and read at call time; the example is
+  `config/apps.example.json` (not auto-loaded). Values are configuration, never module
+  literals, with usable defaults and validation like the Comfy knobs.
 - **Endpoints** (behind the existing `CARETAKER_KEY` Bearer gate, flat typed bodies):
-  - `GET /apps/status` — matrix snapshot (A1–A8 per app)
-  - `POST /apps/<id>/ensure` — start an app (wake)
-  - `POST /apps/<id>/release` — explicit graceful unload
-  - `POST /apps/<id>/touch` — optional explicit lease renewal
+  - `GET /apps/status` — matrix snapshot (A1–A4/A8 per app; implemented in slice 2)
+  - `POST /apps/<id>/ensure` — start an app (wake; slice 3+)
+  - `POST /apps/<id>/release` — explicit graceful unload (slice 3+)
+  - `POST /apps/<id>/touch` — optional explicit lease renewal (slice 3+)
 - **MCP-request observer**: a thin front/proxy on the app MCP ports (`:18001`,
   `:18003`, `:9080`; Blender's bridge) or at the tunnel/bridge layer that records
   request timestamps and renews a per-app TTL lease. The agent-side URLs stay the
@@ -203,26 +350,29 @@ What an ensure must decide, per situation:
 
 ## Slices
 
-1. **Matrix document (this PR).** This file plus the README pointer. No code.
-2. **Monitor slice — read-only.** `GET /apps/status`: registry config, unit state +
-   MainPID, nvidia-smi per PID, MCP ready probe (non-renewing); no lease and no
-   eviction. Done when hermetic tests with fakes pin A1–A4/A8 and a live read-only
-   snapshot on aikvm3 matches the table.
-3. **Activity lease + arbitration.** MCP-request observer + TTL; active-lease refusal
+1. **Matrix document (merged as PR #109).** This file plus the README pointer. No code.
+2. **Monitor slice — read-only (implemented in the slice-2 PR).** `GET /apps/status`:
+   registry config (`CARETAKER_APPS_FILE`, example `config/apps.example.json`), unit
+   state + MainPID, nvidia-smi per PID + live GPU totals/residuals, GET ready probe
+   (non-renewing); no lease and no eviction. Done when hermetic tests with fakes pin
+   A1–A4/A8 and a live read-only snapshot on aikvm3 matches the table — pinned by
+   `tests/test_app_lifecycle_monitor.py` (83 tests) and the 06:09:10Z snapshot above.
+3. **Activity lease + arbitration (not implemented).** MCP-request observer + TTL; active-lease refusal
    `gpu_busy_app_active`; idle eviction with per-app verified graceful unload (Unreal,
    Blender, Godot; Comfy/engines join the same claim). Done when tests pin
    probe-does-not-renew, active refusal, the opt-in bounded wait (default refuse, wait
    capped at the remaining TTL), eviction order, and
    failed-unload-refuses; one live app cycle is verified; harness MCP URLs are updated
    if the observer moves the ports.
-4. **Unity editor unit + adapter; Godot adapter.** Add the Unity editor systemd unit
+4. **Unity editor unit + adapter; Godot adapter (not implemented).** Add the Unity editor systemd unit
    and project path on kvm3, wire the adapter (server-up is not editor-ready), harden
    the Godot adapter. Done when caretaker starts/stops the editor unit and
    `mcp-for-unity` sees the editor.
-5. **Windows game PCs (winpc101 / winpc245).** Remote adapter over
+5. **Windows game PCs (winpc101 / winpc245) (not implemented).** Remote adapter over
    `studio-launch-service` and the SSH tunnels. Not before slice 4.
 
-Implementation begins in the 06:00Z loop run; this PR only lands slice 1.
+Implementation started in the 06:00Z loop run; slice 1 landed in PR #109 and slice 2
+(the read-only monitor) in the slice-2 PR. Slices 3–5 remain open.
 
 ## Open risks / to verify
 
@@ -231,11 +381,24 @@ Implementation begins in the 06:00Z loop run; this PR only lands slice 1.
   toolset has `ProgrammaticToolset` (sandboxed Python) and
   `editor_toolset.toolsets.asset.AssetTools`, so a graceful save + quit path looks
   possible but must be verified before eviction is enabled.
+- **Unreal per-project on-demand launcher transition (2026-12-29 06:12Z).** The static
+  persistent `unreal-editor-business-tycoon.service`/`:18001` pair is marked retired;
+  the new `/usr/local/bin/unrealctl` launches per-project editors on demand against an
+  MCP gateway (`:18004`, not listening at 06:12Z). Those editors are not systemd units
+  and cannot be attributed per project by `process_match: ["UnrealEditor"]`. The
+  Unreal monitor/ensure/unload adapter therefore needs a gateway/project-aware probe
+  in slice 3/4; slice 2 only reports the live per-PID rows it sees and is honest about
+  the limit.
 - **Blender background job separation.** Transient `blender --background` runs must
   stay "counted, not evicted" while the GUI is the managed app; the addon/bridge port
-  has not been fixed-scanned yet.
+  has not been fixed-scanned yet. Slice 2 lists both the GUI and any matching
+  background row per PID and sums them into the app's VRAM; it cannot tell them apart
+  from `nvidia-smi`'s pid/process_name/VRAM rows, and the unit MainPID is the
+  `xvfb-run` wrapper rather than the GPU row. Separation needs slice 3/4 data (argv or
+  the observer).
 - **Unity editor unit + project path do not exist yet.** `:18003` today proves the MCP
-  server, not an editor; the unit and project path are added in slice 4.
+  server, not an editor (the slice-2 GET recorded 406); the unit and project path are
+  added in slice 4.
 - **Observer placement vs the harness MCP URLs.** Harness MCP clients point directly
   at `:18001`, `:18003`, `:9080`; the observer either takes those ports (moving the
   URLs) or watches at the tunnel/bridge layer — the URL change is part of slice 3.
@@ -247,20 +410,23 @@ Implementation begins in the 06:00Z loop run; this PR only lands slice 1.
   verify.
 - **All VRAM figures are point-in-time snapshots.** Godot's ~1.1 GB is RSS (not VRAM);
   per-app `vram_mb` is configuration and slice 2 measures per-PID VRAM on the live
-  hosts.
+  hosts (the 06:09:10Z snapshot is evidence; re-read live `nvidia-smi`, never these
+  constants, for admission).
 - **ComfyUI stays authoritative.** The app registry must not duplicate the Comfy queue/
   idle/proxy rules; arbitration joins them through the single claim.
 
 ## What this document does NOT claim
 
-- Nothing here is implemented: no `caretaker/apps.py`, no `/apps/*` routes, no
-  observer, no lease and no eviction exist yet.
-- The measurements are one snapshot from aikvm3 at 2026-12-29 01:00Z (plus the kvm3 and
-  kiem units as noted) and can drift; PIDs and VRAM figures are observations, not
-  guarantees or configured budgets.
-- The matrix cells are proposals to be pinned by hermetic tests as slices 2–5 land;
-  details marked "slice 2" or "slice 3" (registry knob name, observer transport,
-  failed-unload error code) are not fixed contract yet.
+- Slice 2 implements the read-only monitor only: `caretaker/apps.py` and
+  `GET /apps/status` exist, while the observer, the activity lease, eviction and
+  `POST /apps/<id>/*` routes do not.
+- The measurements are two snapshots from aikvm3 at 2026-12-29 01:00Z and 06:09:10Z
+  (plus the kvm3 and kiem units as noted) and can drift; PIDs and VRAM figures are
+  observations, not guarantees or configured budgets.
+- The matrix cells are pinned by hermetic tests as slices land (slice 2 by
+  `tests/test_app_lifecycle_monitor.py`); slice-3 details (observer transport,
+  `gpu_busy_app_active` wait/refusal, failed-unload error code, eviction) are not
+  fixed contract yet.
 - Windows game PCs (winpc101 / winpc245) are out of scope for slices 1–4; they are
   described only to show the same class of workload.
 - The sudo allow-list is a target, not current state: `flip` has NOPASSWD ALL at

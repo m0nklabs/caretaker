@@ -37,6 +37,8 @@ dist/
 
 # caretaker runtime deployment files (written by the manager on launch)
 config/current_model.*
+# host-local app GPU lifecycle registry — only config/apps.example.json ships
+config/apps.json
 
 # Backups of secrets and local settings. The deploy and tuning procedures write
 # `.env.bak-<reason>-<ts>` and `models.local.settings.yaml.bak-<reason>-<ts>`; `.env` and

@@ -1,0 +1,45 @@
+{
+  "_note": "EXAMPLE ONLY — not auto-loaded. Copy this file to a host-local path (recommended: config/apps.json, gitignored) and set CARETAKER_APPS_FILE to it. Unset/blank CARETAKER_APPS_FILE means the monitor is unconfigured. The aikvm3 entries below are the measured app table from docs/APP_GPU_LIFECYCLE_MATRIX.md (2026-12-29 01:00Z); vram_mb is a point-in-time estimate, never a budget, and idle_seconds/eviction_rank are placeholders for slice 3 (recorded by slice 2, unused). Blender has no fixed MCP port yet, so its ready_url is intentionally unset. Unity has no editor unit yet: unity-mcp-kvm3.service is the MCP server only. Unreal is mid-transition (measured 2026-12-29 06:12Z): unreal-editor-business-tycoon.service is marked retired and per-project on-demand editors launched via unrealctl (/usr/local/bin/unrealctl, MCP gateway http://127.0.0.1:18004/mcp, not running at 06:12Z) are NOT systemd units; this example still targets the old persistent unit, and process_match [\"UnrealEditor\"] matches ALL UnrealEditor PIDs from both projects (per-project attribution is a later-slice/gateway-aware item). process_match matches nvidia-smi compute-app process_name (or exe basename) substrings, case-sensitively; per-PID rows, never a GPU total. Overlapping patterns are owned by the first matching entry in registry order (no double count); an entry without process_match reports vram_mb null (unknown), not 0.",
+  "apps": {
+    "unreal": {
+      "name": "Unreal 5.9 Editor (BusinessTycoon)",
+      "unit": "unreal-editor-business-tycoon.service",
+      "host": "local",
+      "ready_url": "http://127.0.0.1:18001/mcp",
+      "process_match": ["UnrealEditor"],
+      "vram_mb": 1436,
+      "idle_seconds": 600,
+      "eviction_rank": 1,
+      "note": "Transitional: the persistent unit and static :18001 route are marked retired; on-demand per-project editors via unrealctl (:18004) are not systemd units and are not observed by slice 2. process_match selects every UnrealEditor PID (all projects); per-project attribution is a later slice."
+    },
+    "blender": {
+      "name": "Blender 5.3.1 GUI",
+      "unit": "blender-mcp.service",
+      "host": "local",
+      "process_match": ["blender"],
+      "vram_mb": 344,
+      "idle_seconds": 600,
+      "eviction_rank": 2
+    },
+    "godot": {
+      "name": "Godot 4.8 (kiem)",
+      "unit": "godot-mcp-kiem.service",
+      "host": "local",
+      "ready_url": "http://127.0.0.1:9080",
+      "process_match": ["Godot_v4.8"],
+      "vram_mb": 0,
+      "idle_seconds": 600,
+      "eviction_rank": 3
+    },
+    "unity": {
+      "name": "Unity 6.7 MCP server (kvm3; server only, no editor unit yet)",
+      "unit": "unity-mcp-kvm3.service",
+      "host": "local",
+      "ready_url": "http://127.0.0.1:18003/mcp",
+      "process_match": ["Unity"],
+      "vram_mb": 0,
+      "idle_seconds": 600,
+      "eviction_rank": 4
+    }
+  }
+}
