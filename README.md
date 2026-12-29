@@ -39,16 +39,21 @@ Slice 2 (the read-only monitor) and slice 3a are implemented: `caretaker/apps.py
 `GET /apps/status` from the JSON registry named by `CARETAKER_APPS_FILE` (unset/blank
 means unconfigured; the tracked example [config/apps.example.json](config/apps.example.json)
 is never auto-loaded), reporting unit state + MainPID, per-PID VRAM, a non-renewing
-HTTP GET readiness probe (marked `X-Caretaker-Probe: readiness`), live GPU
+HTTP GET readiness probe (marked `X-Caretaker-Probe` with a per-process random
+token), live GPU
 totals/residents, and the in-memory activity lease + optional observer state.
 Slice 3a adds `POST /apps/<id>/touch` (explicit lease renewal) and a typed
 `409 gpu_busy_app_active` refusal with an opt-in bounded
 `wait_for_app_lease_seconds` on `/ensure`, `/strata/ensure`, `/basalt/ensure` and
-`/comfy/ensure`. Leases are per caretaker process and a restart clears them.
+`/comfy/ensure`; the Comfy wake proxy and `start_comfy()` take the same guard.
+Leases are per caretaker process, capture their TTL at renewal, and a restart
+clears them; the guard reads the in-memory store so an unreadable/invalid
+registry cannot disable it (only unset/blank `CARETAKER_APPS_FILE` short-circuits).
 The optional per-app MCP-request observer (`observer` block in the registry,
 disabled by default, documented in the example) is an HTTP-only reverse proxy;
 WebSocket upgrades are refused with 426 and bind failures are non-fatal typed
-errors in `/apps/status`. Idle eviction, graceful unload/save-and-quit,
+errors in `/apps/status`. Observer renewal touches the store with the startup
+TTL (no per-request registry read). Idle eviction, graceful unload/save-and-quit,
 per-app ensure/release routes and `systemctl start/stop` are **slice 3b+** and are
 not implemented.
 

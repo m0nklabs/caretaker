@@ -12,12 +12,16 @@ Semantics:
   persisted), so an app is treated as idle until a new request or touch renews it.
   That is deliberate: a persisted lease could outlive the app or caretaker
   process it describes.
-* **TTL** is the app registry entry's ``idle_seconds``. An unset/``null`` value
-  uses :data:`DEFAULT_IDLE_SECONDS` (600 s). ``idle_seconds: 0`` is valid and
-  means a zero-length lease: the record is still written (``last_activity`` is
-  reported) but ``now < last_activity + 0`` is never true, so the lease is never
-  active and can never block an ensure. Negative/non-finite values are rejected
-  by registry validation and defensively fall back to the default here.
+* **TTL** is captured on the record at renew/touch time from the app registry
+  entry's ``idle_seconds``. An unset/``null`` value uses
+  :data:`DEFAULT_IDLE_SECONDS` (600 s). ``idle_seconds: 0`` is valid and means
+  a zero-length lease: the record is still written (``last_activity`` is
+  reported) but ``now < last_activity + 0`` is never true, so the lease is
+  never active and can never block an ensure. Negative/non-finite values are
+  rejected by registry validation and defensively fall back to the default
+  here. Capturing the TTL in the record is what lets the ensure guard evaluate
+  an active lease even while the registry file is temporarily unreadable or an
+  entry is invalid (a config read can never disable the guard).
 * **Active** means ``now < last_activity + ttl_seconds``. An expired lease stays
   visible (with ``active: false`` and ``remaining_seconds: 0``) as diagnostics;
   only an active lease blocks an engine ensure.
@@ -43,10 +47,11 @@ LEASE_SOURCES = ("observer", "touch")
 
 @dataclass(frozen=True)
 class LeaseRecord:
-    """One app's last observed activity; ``last_activity`` is an epoch second."""
+    """One app's last observed activity and the TTL captured at that renewal."""
 
     last_activity: float
     source: str
+    ttl_seconds: float
 
 
 def effective_ttl_seconds(idle_seconds: float | None) -> float:
@@ -79,9 +84,16 @@ class ActivityLeaseStore:
         """Current time from the injected clock (epoch seconds)."""
         return float(self._clock())
 
-    def touch(self, app_id: str, source: str = "touch") -> LeaseRecord:
+    def touch(
+        self,
+        app_id: str,
+        source: str = "touch",
+        ttl_seconds: float | None = None,
+    ) -> LeaseRecord:
         """Renew (or create) the lease for ``app_id`` and return the record.
 
+        ``ttl_seconds`` is the registry entry's ``idle_seconds`` at renew time;
+        unset/``None`` uses the 600 s default (``0`` is a real zero-length TTL).
         Raises :class:`ValueError` for an empty app id or an unknown source;
         callers validate the app against the registry first.
         """
@@ -89,7 +101,11 @@ class ActivityLeaseStore:
             raise ValueError("app_id must be a non-empty string")
         if source not in LEASE_SOURCES:
             raise ValueError(f"source must be one of {LEASE_SOURCES!r}, got {source!r}")
-        record = LeaseRecord(last_activity=self.now(), source=source)
+        record = LeaseRecord(
+            last_activity=self.now(),
+            source=source,
+            ttl_seconds=effective_ttl_seconds(ttl_seconds),
+        )
         with self._lock:
             self._records[app_id] = record
         return record
@@ -98,6 +114,11 @@ class ActivityLeaseStore:
         """Return the last record for ``app_id`` (expired or not), or ``None``."""
         with self._lock:
             return self._records.get(app_id)
+
+    def records(self) -> dict[str, LeaseRecord]:
+        """Snapshot of every record (for the ensure guard's store-only check)."""
+        with self._lock:
+            return dict(self._records)
 
     def clear(self, app_id: str | None = None) -> None:
         """Forget one app's lease, or every lease when ``app_id`` is ``None``."""
@@ -110,12 +131,14 @@ class ActivityLeaseStore:
     def state(
         self,
         app_id: str,
-        ttl_seconds: float | None,
+        ttl_seconds: float | None = None,
         *,
         now: float | None = None,
     ) -> dict[str, object] | None:
-        """Lease state for ``app_id`` under ``ttl_seconds``, or ``None`` if never touched.
+        """Lease state for ``app_id``, or ``None`` if never touched.
 
+        By default the TTL captured on the record at renewal is used; passing
+        ``ttl_seconds`` explicitly overrides it (diagnostics/tests only).
         Epoch fields (``renewed_at``/``expires_at``) are raw numbers here; the
         API layer formats them as UTC strings. ``remaining_seconds`` is clamped
         at zero. ``active`` is strictly ``now < expires_at``.
@@ -123,7 +146,11 @@ class ActivityLeaseStore:
         record = self.record(app_id)
         if record is None:
             return None
-        ttl = effective_ttl_seconds(ttl_seconds)
+        ttl = (
+            record.ttl_seconds
+            if ttl_seconds is None
+            else effective_ttl_seconds(ttl_seconds)
+        )
         at = self.now() if now is None else float(now)
         expires_at = record.last_activity + ttl
         remaining = expires_at - at

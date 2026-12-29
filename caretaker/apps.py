@@ -14,10 +14,12 @@ registry named by ``CARETAKER_APPS_FILE``. Every monitor probe is read-only:
   sum of its owned rows, never a GPU total, and is ``null`` when no
   ``process_match`` pattern is configured.
 * A4 readiness: a plain HTTP **GET** to ``ready_url`` (never POST and never an
-  MCP initialize) carrying ``X-Caretaker-Probe: readiness``. The optional MCP
-  observer excludes that marker from lease renewal: MCP-over-HTTP also uses GET
-  for SSE, so the method alone cannot distinguish caretaker's probe from client
-  activity. The probe client sets ``trust_env=False`` so environment proxies
+  MCP initialize) carrying ``X-Caretaker-Probe`` with a per-process random
+  token (``READINESS_PROBE_HEADER_VALUE``). The optional MCP observer excludes
+  exactly that token from lease renewal: MCP-over-HTTP also uses GET for SSE,
+  so the method alone cannot distinguish caretaker's probe from client
+  activity, and a fixed literal could be forged/reused by a client. The probe
+  client sets ``trust_env=False`` so environment proxies
   (``HTTP_PROXY``/``ALL_PROXY``) cannot divert a loopback probe and fake a
   proxy answer as readiness. The streamed GET is wrapped in a wall-clock
   ``asyncio.timeout(_READY_PROBE_TIMEOUT_S)``, not merely httpx's per-operation
@@ -65,6 +67,7 @@ import logging
 import math
 import os
 import re
+import secrets
 import time
 from pathlib import Path
 from typing import Any
@@ -76,6 +79,7 @@ from . import apps_observer, paths
 from .apps_lease import (
     DEFAULT_IDLE_SECONDS,
     ActivityLeaseStore,
+    effective_ttl_seconds,
 )
 
 logger = logging.getLogger("caretaker.apps")
@@ -110,7 +114,11 @@ _PROBE_REAP_TIMEOUT_S = 1.0
 # this marker from lease renewal: MCP-over-HTTP also uses GET for SSE, so the
 # method alone does not distinguish the probe from client activity.
 READINESS_PROBE_HEADER = "X-Caretaker-Probe"
-READINESS_PROBE_HEADER_VALUE = "readiness"
+#: Per-process random value of the readiness marker. The probe and the observer
+#: share this constant; a fixed public literal could be sent by any client to
+#: suppress lease renewal. Generated once per caretaker process, never logged or
+#: exposed in status.
+READINESS_PROBE_HEADER_VALUE = secrets.token_urlsafe(32)
 
 #: Lease TTL used when an entry omits ``idle_seconds`` (documented in the matrix).
 DEFAULT_APP_IDLE_SECONDS = DEFAULT_IDLE_SECONDS
@@ -620,6 +628,9 @@ def load_registry() -> dict[str, Any]:
 # store's clock is the single time source so a test can advance both together.
 _lease_store = ActivityLeaseStore()
 _sleep = asyncio.sleep
+#: TTLs captured from the startup registry for running observer listeners; the
+#: observer renewal callback uses these directly (no per-request registry read).
+_observer_ttls: dict[str, float] = {}
 
 
 def reset_activity_leases() -> None:
@@ -668,6 +679,17 @@ class AppLeaseBusyError(AppLeaseError):
         )
 
 
+def app_lease_refusal_body(exc: AppLeaseBusyError) -> dict[str, Any]:
+    """Flat ``gpu_busy_app_active`` body used by HTTP routes and the Comfy wake proxy."""
+    return {
+        "error": "gpu_busy_app_active",
+        "message": str(exc),
+        "blocking_apps": exc.blocking_apps,
+        "caller_action": exc.caller_action,
+        "retry_after_seconds": exc.retry_after_seconds,
+    }
+
+
 def _iso(epoch: float) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch))
 
@@ -689,8 +711,8 @@ def _format_lease(state: dict[str, Any] | None) -> dict[str, Any] | None:
 def _app_lease_state(
     app: dict[str, Any], *, now: float | None = None
 ) -> dict[str, Any] | None:
-    """Raw lease state for one configured app under its current TTL."""
-    return _lease_store.state(app["id"], app["idle_seconds"], now=now)
+    """Raw lease state for one configured app (TTL captured at renewal)."""
+    return _lease_store.state(app["id"], now=now)
 
 
 def touch_app(app_id: str, source: str = "touch") -> dict[str, Any]:
@@ -709,7 +731,9 @@ def touch_app(app_id: str, source: str = "touch") -> dict[str, Any]:
     app = registry["apps"].get(app_id)
     if app is None:
         raise AppNotFoundError(app_id)
-    record = _lease_store.touch(app_id, source=source)
+    record = _lease_store.touch(
+        app_id, source=source, ttl_seconds=app["idle_seconds"]
+    )
     state = _app_lease_state(app, now=record.last_activity)
     return {
         "ok": True,
@@ -748,20 +772,34 @@ def active_wait_cap_seconds() -> float:
 def _active_leases(
     app_configs: dict[str, dict[str, Any]], *, now: float | None = None
 ) -> list[tuple[str, dict[str, Any], dict[str, Any]]]:
+    """Active leases from the STORE (TTL captured at renewal), not the config.
+
+    ``app_configs`` supplies display names only; an active lease record still
+    blocks when the registry is unreadable, malformed or the app entry is
+    invalid/omitted (the reviewer's fail-open case). The caller decides whether
+    the registry is unset/blank (the only short-circuit).
+    """
     at = _lease_store.now() if now is None else float(now)
     active: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
-    for app_id, app in app_configs.items():
-        state = _app_lease_state(app, now=at)
+    for app_id in _lease_store.records():
+        state = _lease_store.state(app_id, now=at)
         if state is not None and state["active"]:
+            app = app_configs.get(app_id, {"id": app_id, "name": app_id})
             active.append((app_id, app, state))
     return active
 
 
 async def guard_app_leases(requested_wait_seconds: float | None = None) -> None:
-    """Refuse an ensure while any configured app holds an active activity lease.
+    """Refuse an ensure while any app holds an active activity lease.
 
     Must be called by every ensure path **before** any lifecycle action or
     lifecycle-lock acquisition. No app is ever evicted, stopped or touched.
+
+    Active leases are evaluated from the in-memory store using the TTL captured
+    at renewal, so an unreadable/malformed registry or an invalid/omitted app
+    entry cannot disable the guard. Only an unset/blank ``CARETAKER_APPS_FILE``
+    (deliberately unconfigured) short-circuits; a configured-but-unreadable
+    registry still blocks while a lease is active.
 
     The caller opts into a bounded wait with ``requested_wait_seconds`` (the
     ``wait_for_app_lease_seconds`` query parameter). The effective wait is the
@@ -785,9 +823,13 @@ async def guard_app_leases(requested_wait_seconds: float | None = None) -> None:
         requested = 0.0
     if not math.isfinite(requested) or requested < 0:
         requested = 0.0
-    app_configs = load_registry()["apps"]
-    if not app_configs:
-        return
+    registry_configured = registry_file_path() is not None
+    if not registry_configured:
+        return  # explicitly unconfigured (env unset/blank): the only short-circuit
+    try:
+        app_configs = load_registry()["apps"]
+    except Exception:  # noqa: BLE001 - a config read must never disable the guard
+        app_configs = {}
     active = _active_leases(app_configs)
     if not active:
         return
@@ -836,9 +878,17 @@ async def guard_app_leases(requested_wait_seconds: float | None = None) -> None:
 
 
 async def _renew_observer_lease(app_id: str) -> None:
-    """Observer callback: renew one app's lease with source ``observer``."""
+    """Observer callback: touch the store directly with the startup TTL.
+
+    The observer listener was built from the startup registry snapshot, so a
+    per-request registry read/parse/validation is unnecessary and would let a
+    partial write or temporarily invalid entry silence renewal while the
+    observer keeps proxying. The authenticated ``touch_app`` route keeps its
+    validation; this callback does not read the registry.
+    """
     try:
-        touch_app(app_id, source="observer")
+        ttl = _observer_ttls.get(app_id, DEFAULT_APP_IDLE_SECONDS)
+        _lease_store.touch(app_id, source="observer", ttl_seconds=ttl)
     except Exception as exc:  # noqa: BLE001 - never block app traffic
         logger.warning(
             "apps: observer lease renewal skipped for %s (%s)",
@@ -867,10 +917,17 @@ async def start_observers() -> None:
     (typed error); caretaker keeps serving. Registry edits need a restart to
     add/remove listeners. Never raises.
     """
+    global _observer_ttls
     try:
         registry = load_registry()
+        specs = _observer_specs(registry)
+        _observer_ttls = {
+            app_id: effective_ttl_seconds(app["idle_seconds"])
+            for app_id, app in registry["apps"].items()
+            if app_id in specs
+        }
         await apps_observer.observer_manager.start_all(
-            _observer_specs(registry),
+            specs,
             renew=_renew_observer_lease,
             readiness_header=READINESS_PROBE_HEADER,
             readiness_value=READINESS_PROBE_HEADER_VALUE,
@@ -1126,11 +1183,13 @@ def _http_client(timeout_s: float) -> httpx.AsyncClient:
 async def _probe_ready(ready_url: str | None) -> dict[str, Any]:
     """Read-only readiness probe: GET only, headers only, wall-clock bounded.
 
-    MUST stay GET and MUST carry ``X-Caretaker-Probe: readiness``. A POST (or an
-    MCP ``initialize``) could be indistinguishable from real work and would
-    renew the activity lease once slice 3 adds the observer; MCP-over-HTTP also
-    uses GET for SSE, so the explicit marker (not the method alone) lets that
-    observer exclude caretaker's own probe from lease renewal. httpx's timeout
+    MUST stay GET and MUST carry ``X-Caretaker-Probe`` with the per-process
+    random readiness token. A POST (or an MCP ``initialize``) could be
+    indistinguishable from real work and would renew the activity lease; MCP-
+    over-HTTP also uses GET for SSE, so the explicit marker (not the method
+    alone) lets the observer exclude caretaker's own probe from lease renewal.
+    The random token makes that exclusion unforgeable by an ordinary client
+    reusing a public literal. httpx's timeout
     is per operation (connect/read/write/pool), so the streamed GET is wrapped
     in ``asyncio.timeout(_READY_PROBE_TIMEOUT_S)`` for a total deadline; a
     trickling endpoint cannot hold the status call open. Any HTTP status counts

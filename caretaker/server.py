@@ -492,13 +492,7 @@ def _gpu_busy_app_active(exc: _apps.AppLeaseBusyError) -> JSONResponse:
     return JSONResponse(
         status_code=status.HTTP_409_CONFLICT,
         headers={"Retry-After": str(exc.retry_after_seconds)},
-        content={
-            "error": "gpu_busy_app_active",
-            "message": str(exc),
-            "blocking_apps": exc.blocking_apps,
-            "caller_action": exc.caller_action,
-            "retry_after_seconds": exc.retry_after_seconds,
-        },
+        content=_apps.app_lease_refusal_body(exc),
     )
 
 
@@ -526,7 +520,13 @@ async def comfy_ensure(request: Request) -> JSONResponse:
     blocked = await _guard_app_leases(request)
     if blocked is not None:
         return blocked
-    ok = await _comfy.start_comfy()
+    try:
+        ok = await _comfy.start_comfy()
+    except _apps.AppLeaseBusyError as exc:
+        # start_comfy() re-checks leases with a zero wait so an every-caller
+        # guard cannot be bypassed between this route's (possibly waited)
+        # guard and the start. Same flat 409, no second wait.
+        return _gpu_busy_app_active(exc)
     if not ok:
         # Flat machine-readable body — the repo contract, no "detail" wrapper.
         return JSONResponse(
@@ -554,7 +554,7 @@ async def get_status() -> dict:
     return _manager().health()
 
 
-# ── App GPU lifecycle monitor — see caretaker/apps.py (caretaker#108 slice 2) ──
+# ── App GPU lifecycle monitor/lease/observer — caretaker/apps.py (#108 slice 2/3a) ──
 @app.get("/apps/status", dependencies=[Depends(require_caretaker_key)])
 async def apps_status() -> dict:
     """App monitor + activity lease/observer state: unit/MainPID, per-PID VRAM,

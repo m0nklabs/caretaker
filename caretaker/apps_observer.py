@@ -3,9 +3,9 @@
 The observer is a timestamp recorder in front of an app's MCP-over-HTTP
 endpoint: every proxied request renews that app's activity lease with source
 ``"observer"`` **before** it is forwarded, except caretaker's own readiness
-probe (identified by ``X-Caretaker-Probe: readiness``) which is forwarded
-without renewal. It never parses, inspects, captures or logs request/response
-bodies.
+probe (identified by ``X-Caretaker-Probe`` carrying caretaker's per-process
+random token) which is forwarded without renewal. It never parses, inspects,
+captures or logs request/response bodies.
 
 Design limits (deliberate for slice 3a):
 
@@ -14,7 +14,8 @@ Design limits (deliberate for slice 3a):
   MCP-over-HTTP apps (streamable HTTP / SSE) are the target; the Blender bridge
   still needs verification before it can be put behind this listener.
 * **No protocol knowledge.** Streaming request and response bodies are passed
-  through incrementally (SSE included); upstream status and end-to-end headers
+  through incrementally (SSE included) with a bounded upload buffer; upstream
+  status and end-to-end headers
   are preserved, hop-by-hop headers (and headers named by ``Connection``) are
   dropped, and ``Host`` is rewritten to the upstream host. ``Authorization`` and
   other client headers pass through unchanged.
@@ -66,13 +67,17 @@ _HOP_BY_HOP_HEADERS = frozenset(
 )
 
 _UPSTREAM_CONNECT_TIMEOUT_S = 5.0
-_REQUEST_BODY_QUEUE_MAX = 8
+#: Request uploads are queued without blocking so ``http.disconnect`` is always
+#: observed; the queued bytes are capped here and exceeding it aborts the upload
+#: with a typed 413 instead of buffering without bound.
+_REQUEST_BODY_BUFFER_MAX_BYTES = 64 * 1024 * 1024
 _SHUTDOWN_TIMEOUT_S = 5.0
 _LISTEN_BACKLOG = 2048
 _JSON_CONTENT_TYPE = b"application/json"
 
 _WEBSOCKET_UNSUPPORTED_CODE = "app_observer_upgrade_not_supported"
 _UPSTREAM_ERROR_CODE = "app_observer_upstream_error"
+_REQUEST_BODY_TOO_LARGE_CODE = "app_observer_request_body_too_large"
 
 
 def _error(code: str, message: str, **extra: Any) -> dict[str, Any]:
@@ -115,7 +120,9 @@ def _is_readiness_probe(
         decoded = raw.decode("latin-1").strip()
     except UnicodeDecodeError:  # pragma: no cover - latin-1 decodes every byte
         return False
-    return decoded.lower() == header_value.strip().lower()
+    # Exact match: the value is a per-process random token shared only by
+    # caretaker's readiness probe and its observer, never a public literal.
+    return decoded == header_value.strip()
 
 
 def _upstream_host(upstream_url: str) -> str:
@@ -149,15 +156,20 @@ def _target_url(upstream_url: str, scope: dict[str, Any]) -> str:
 
 
 class _RequestBody:
-    """Pump the ASGI request body into a bounded queue and watch for disconnect."""
+    """Pump the ASGI request body and watch for disconnect without blocking."""
 
     def __init__(self, receive: Callable[[], Awaitable[dict[str, Any]]], *, queue_body: bool) -> None:
         self._receive = receive
         self._queue_body = queue_body
-        self._queue: asyncio.Queue[bytes | None] = asyncio.Queue(
-            maxsize=_REQUEST_BODY_QUEUE_MAX
-        )
+        # Unbounded queue: a bounded queue used to block the pump on ``put``, so
+        # a stalled upstream hid an ``http.disconnect`` forever. Queued bytes
+        # are capped separately in ``_pump``.
+        self._queue: asyncio.Queue[bytes | None] = asyncio.Queue()
+        self._queued_bytes = 0
         self.disconnected = asyncio.Event()
+        # Set on disconnect OR upload overflow; wakes the upstream send race.
+        self.stopped = asyncio.Event()
+        self.overflowed = False
         self._task: asyncio.Task[None] | None = None
         self._ended = False
 
@@ -172,19 +184,27 @@ class _RequestBody:
                 if message_type == "http.request":
                     body = message.get("body", b"")
                     if self._queue_body and body:
-                        await self._queue.put(body)
+                        if self._queued_bytes + len(body) > _REQUEST_BODY_BUFFER_MAX_BYTES:
+                            logger.warning(
+                                "apps observer: request upload exceeded %s bytes; "
+                                "aborting the upload",
+                                _REQUEST_BODY_BUFFER_MAX_BYTES,
+                            )
+                            self.overflowed = True
+                            self._finish_body()
+                            self.stopped.set()
+                            return
+                        self._queued_bytes += len(body)
+                        self._queue.put_nowait(body)
                     if not message.get("more_body", False) and self._queue_body and not self._ended:
-                        self._ended = True
-                        await self._queue.put(None)
+                        self._finish_body()
                         # Keep listening: a later http.disconnect must wake the
                         # upstream wait; the end marker already told the body
                         # generator the request body is complete.
                 elif message_type == "http.disconnect":
                     self.disconnected.set()
-                    if self._queue_body and not self._ended:
-                        self._ended = True
-                        with contextlib.suppress(asyncio.QueueFull):
-                            self._queue.put_nowait(None)
+                    self._finish_body()
+                    self.stopped.set()
                     return
         except asyncio.CancelledError:
             raise
@@ -193,16 +213,21 @@ class _RequestBody:
                 "apps observer: request body pump stopped (%s)", type(exc).__name__
             )
             self.disconnected.set()
-            if self._queue_body and not self._ended:
-                self._ended = True
-                with contextlib.suppress(asyncio.QueueFull):
-                    self._queue.put_nowait(None)
+            self._finish_body()
+            self.stopped.set()
+
+    def _finish_body(self) -> None:
+        """End the body generator once (idempotent)."""
+        if self._queue_body and not self._ended:
+            self._ended = True
+            self._queue.put_nowait(None)
 
     async def chunks(self) -> AsyncIterator[bytes]:
         while True:
             chunk = await self._queue.get()
             if chunk is None:
                 return
+            self._queued_bytes = max(0, self._queued_bytes - len(chunk))
             yield chunk
 
     async def aclose(self) -> None:
@@ -282,6 +307,19 @@ class AppObserver:
         )
         await send(
             {"type": "http.response.body", "body": payload, "more_body": False}
+        )
+
+    async def _send_body_too_large(
+        self, send: Callable[[dict[str, Any]], Awaitable[None]]
+    ) -> None:
+        await self._send_json(
+            send,
+            413,
+            {
+                "error": _REQUEST_BODY_TOO_LARGE_CODE,
+                "message": "request body exceeded the observer's buffered upload limit",
+                "app": self._app_id,
+            },
         )
 
     async def _reject_upgrade(
@@ -367,7 +405,7 @@ class AppObserver:
         client = self._client()
         response: httpx.Response | None = None
         send_task: asyncio.Task[httpx.Response] | None = None
-        disconnect_task: asyncio.Task[bool] | None = None
+        stop_task: asyncio.Task[bool] | None = None
         started = False
         try:
             target_url = _target_url(self._upstream_url, scope)
@@ -391,9 +429,9 @@ class AppObserver:
                 content=content,
             )
             send_task = asyncio.create_task(client.send(request, stream=True))
-            disconnect_task = asyncio.create_task(body.disconnected.wait())
+            stop_task = asyncio.create_task(body.stopped.wait())
             done, _pending = await asyncio.wait(
-                {send_task, disconnect_task}, return_when=asyncio.FIRST_COMPLETED
+                {send_task, stop_task}, return_when=asyncio.FIRST_COMPLETED
             )
             if send_task not in done:
                 # The client went away before the upstream answered: cancel the
@@ -401,12 +439,19 @@ class AppObserver:
                 send_task.cancel()
                 with contextlib.suppress(BaseException):
                     await send_task
+                if body.overflowed and not body.disconnected.is_set():
+                    with contextlib.suppress(Exception):
+                        await self._send_body_too_large(send)
                 return
             try:
                 response = send_task.result()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - typed 502, no internals
+                if body.overflowed and not body.disconnected.is_set():
+                    with contextlib.suppress(Exception):
+                        await self._send_body_too_large(send)
+                    return
                 if body.disconnected.is_set():
                     return
                 logger.warning(
@@ -424,6 +469,10 @@ class AppObserver:
                             "app": self._app_id,
                         },
                     )
+                return
+            if body.overflowed and not body.disconnected.is_set():
+                with contextlib.suppress(Exception):
+                    await self._send_body_too_large(send)
                 return
             if body.disconnected.is_set():
                 return
@@ -490,10 +539,10 @@ class AppObserver:
                         },
                     )
         finally:
-            if disconnect_task is not None and not disconnect_task.done():
-                disconnect_task.cancel()
+            if stop_task is not None and not stop_task.done():
+                stop_task.cancel()
                 with contextlib.suppress(BaseException):
-                    await disconnect_task
+                    await stop_task
             if send_task is not None and not send_task.done():
                 send_task.cancel()
                 with contextlib.suppress(BaseException):

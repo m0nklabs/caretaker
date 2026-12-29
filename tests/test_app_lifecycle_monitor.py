@@ -17,7 +17,8 @@ Pinned here:
   matched rows, never a GPU total; nvidia-smi failure -> ``vram_mb: null``;
 * A4 readiness is a GET (never POST), any HTTP status answers, transport
   failure/timeout is unreachable with a reason, unset URL is ``ready: null``,
-  the probe carries ``X-Caretaker-Probe: readiness`` and is wall-clock bounded;
+  the probe carries ``X-Caretaker-Probe`` with the per-process random readiness
+  token and is wall-clock bounded;
 * A8 live GPU totals, the full compute-app resident list (fixed/transient
   non-app consumers included) and the per-GPU residual arithmetic;
 * the route's Bearer gate and a side-effect-free, read-only probe surface with
@@ -1280,7 +1281,7 @@ async def test_a4_ready_probe_is_get_and_any_http_status_answers(
     assert app["ready_reason"] is None
     assert http.requests == [("GET", url)]
     assert all(method == "GET" for method, _ in http.requests)
-    assert http.probe_headers == ["readiness"]
+    assert http.probe_headers == [apps_mod.READINESS_PROBE_HEADER_VALUE]
     assert snapshot["apps"]["alpha"]["ready_url"] == url
 
 
@@ -1308,7 +1309,7 @@ async def test_a4_unreachable_or_timed_out_probe_is_false_with_reason(
     assert needle in (app["ready_reason"] or "")
     # Even a failed probe was a GET, never a POST/MCP initialize.
     assert http.requests == [("GET", url)]
-    assert http.probe_headers == ["readiness"]
+    assert http.probe_headers == [apps_mod.READINESS_PROBE_HEADER_VALUE]
 
 
 @pytest.mark.asyncio
@@ -1349,7 +1350,7 @@ async def test_a4_hanging_probe_is_wall_clock_bounded(monkeypatch, tmp_path, pro
     reason = app["ready_reason"] or ""
     assert "TimeoutError" in reason or "timeout" in reason.lower()
     assert http.requests == [("GET", url)]
-    assert http.probe_headers == ["readiness"]
+    assert http.probe_headers == [apps_mod.READINESS_PROBE_HEADER_VALUE]
 
 
 @pytest.mark.asyncio
@@ -1379,7 +1380,7 @@ async def test_readiness_probe_ignores_env_proxies(monkeypatch):
     assert seen_kwargs.get("trust_env") is False
     assert seen_kwargs.get("follow_redirects") is False
     assert result == {"ready": True, "http_status": 401, "ready_reason": None}
-    assert seen == [("GET", url, "readiness")]
+    assert seen == [("GET", url, apps_mod.READINESS_PROBE_HEADER_VALUE)]
 
 
 # --------------------------------------------------------- A8 live GPU arithmetic

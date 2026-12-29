@@ -143,10 +143,11 @@ id-keyed map keeps validating every non-`_` key as an entry.
   a typed error, never `0`.
 - A4: readiness is a plain HTTP **GET** to `ready_url`, reading headers only
   (`client.stream("GET", ...)`, `follow_redirects=False`); never POST and never an MCP
-  initialize. The GET carries `X-Caretaker-Probe: readiness`; the slice-3 observer
-  must exclude that marker from lease renewal, because MCP-over-HTTP also uses GET
-  for SSE and the method alone cannot distinguish caretaker's probe from client
-  activity. The streamed GET is wrapped in a wall-clock
+  initialize. The GET carries `X-Caretaker-Probe` with a per-process random token
+  (`READINESS_PROBE_HEADER_VALUE`); the observer excludes exactly that token from
+  lease renewal, because MCP-over-HTTP also uses GET for SSE and the method alone
+  cannot distinguish caretaker's probe from client activity, while a fixed public
+  literal could be forged/reused by a client. The streamed GET is wrapped in a wall-clock
   `asyncio.timeout(_READY_PROBE_TIMEOUT_S)` total deadline (httpx's timeout is only
   per operation, so a trickling endpoint cannot hold the status call open), and its
   client sets `trust_env=False` so `HTTP_PROXY`/`ALL_PROXY` cannot divert the probe
@@ -242,21 +243,25 @@ mutation.
   a caretaker restart clears every lease (nothing is persisted). An app therefore
   looks idle after a restart until a new observer request or explicit touch renews it.
   This is documented, not an accident; no lease file exists.
-- **TTL** is the app entry's `idle_seconds`; unset/`null` uses the documented default
-  **600 s**. `idle_seconds: 0` is a valid zero-length TTL: the touch is still recorded
+- **TTL** is the app entry's `idle_seconds`, **captured on the lease record at
+  renew/touch time**; unset/`null` uses the documented default **600 s**.
+  `idle_seconds: 0` is a valid zero-length TTL: the touch is still recorded
   (`last_activity` is reported) but `now < last_activity + 0` is never true, so the
   lease is never active and can never block an ensure. Negative/non-finite values are
   rejected at registry validation. Those are the only 0/None edges; there is no
-  separate "always active" value.
+  separate "always active" value. A later config change does not extend or shorten
+  an existing lease; the next renewal captures the then-current TTL. Capturing the
+  TTL in the record is what lets the ensure guard evaluate active leases from the
+  store even when the registry file is temporarily unreadable or an entry is invalid.
 - **Active** is strictly `now < last_activity + ttl_seconds`. An expired lease stays
   visible with `active: false` and `remaining_seconds: 0` as diagnostics.
 - **Sources** are exactly `observer` (a proxied MCP request seen by the observer) and
   `touch` (the explicit control route). A later renewal replaces the recorded source
   with the new one.
 - **Probes and status never renew.** `GET /apps/status` reads the store; its readiness
-  GET carries `X-Caretaker-Probe: readiness` and is excluded by the observer. Reading
-  a lease is never a write; the status route creates no lease for an untouched app
-  (`last_activity: null`, `lease: null`).
+  GET carries `X-Caretaker-Probe` with the per-process token and is excluded by the
+  observer. Reading a lease is never a write; the status route creates no lease for
+  an untouched app (`last_activity: null`, `lease: null`).
 - Per-app fields in `/apps/status` keep the existing names and add `observer`:
   `last_activity` (UTC ISO timestamp or null), `lease` (null or
   `{active, source, renewed_at, expires_at, ttl_seconds, remaining_seconds}`) and
@@ -326,15 +331,24 @@ Proxy behaviour (a thin HTTP reverse proxy, not a protocol inspector):
   through unchanged so the agent's own token reaches the app.
 - Streams request and response bodies incrementally (including SSE), preserves
   upstream status and end-to-end headers, and drops hop-by-hop response headers. The
-  upstream client sets `trust_env=False` and `follow_redirects=False`.
+  upstream client sets `trust_env=False` and `follow_redirects=False`. Request
+  uploads are queued without blocking so `http.disconnect` is observed even when a
+  stalled upstream has backpressure; queued bytes are capped at 64 MiB and exceeding
+  the cap aborts with flat `413 app_observer_request_body_too_large` instead of
+  buffering without bound.
 - Never parses, inspects, captures or logs request/response bodies. Only timestamps
   and safe error type names are logged.
 - **Lease renewal happens before forwarding** for every proxied request, with source
   `observer`; it is failure-tolerant (a renewal error is logged and forwarding
-  continues). Requests carrying `X-Caretaker-Probe: readiness` (header name/value
-  compared case-insensitively) are forwarded **without** renewal — this holds even
-  when `ready_url` points at the observer, because the marker is the discriminator,
-  not the method or URL.
+  continues). The observer callback touches the in-memory store **directly with the
+  TTL captured from the startup registry**; no registry read/parse/validation runs
+  per request, so a partial write/deploy or temporarily invalid entry after startup
+  cannot silence renewal while the listener keeps proxying. Requests carrying
+  `X-Caretaker-Probe` with **exactly** caretaker's per-process random token are
+  forwarded **without** renewal — this holds even when `ready_url` points at the
+  observer, because the token is the discriminator, not the method or URL. A client
+  sending the old/public literal `readiness` (or any other value) is treated as
+  activity and renews.
 - Upstream transport error before response headers -> flat `502
   {"error": "app_observer_upstream_error", "message": "upstream request failed",
   "app": "<id>"}`, no upstream exception text or credential in the body/log. A client
@@ -351,12 +365,23 @@ Proxy behaviour (a thin HTTP reverse proxy, not a protocol inspector):
 ### Active-lease refusal on every ensure path
 
 `caretaker/apps.py` exposes one shared guard used by `/ensure`, `/strata/ensure`,
-`/basalt/ensure` and `/comfy/ensure`. It runs **before any lifecycle action and before
-acquiring the lifecycle lock**; no start/stop/unload/ensure call is made while an app
-lease is active. Request-body validation stays where it was: a malformed `/ensure` /
+`/basalt/ensure` and `/comfy/ensure`, **and** by the Comfy wake proxy (before its
+pre-start VRAM gate) and `start_comfy()` itself (zero-wait recheck, so every caller is
+covered). It runs **before any lifecycle action and before acquiring the lifecycle
+lock**; no start/stop/unload/ensure call is made while an app lease is active.
+Request-body validation stays where it was: a malformed `/ensure` /
 `/strata/ensure` / `/basalt/ensure` body still returns its existing 422 before the
 guard, and the existing 409s (`lifecycle_busy`, engine conflicts, ...) remain reachable
-when no app lease is active.
+when no app lease is active. TTS/STT wake paths are not wired on aikvm3 yet
+(caretaker#32; measured-state table above) and remain out of scope until wired, so
+`/tts/ensure` and `/stt/ensure` are deliberately unchanged.
+
+- **Leases are checked in the store, not re-derived from `apps`.** Every active lease
+  is evaluated from the in-memory record and the TTL captured at its last renewal.
+  Only an unset/blank `CARETAKER_APPS_FILE` short-circuits; a configured-but-
+  unreadable/malformed registry, an empty `apps` map, or a lease for an invalid/
+  omitted app entry still refuses while that lease is active. A config read therefore
+  cannot disable the guard.
 
 - **Default: refuse immediately.** No wait unless the caller asks and the deployment
   allows it. When any configured app has an active lease the response is:
@@ -395,15 +420,24 @@ HTTP 409, Retry-After: <int seconds>
 - **Never evict/kill.** Even an expired lease changes nothing about an app process;
   idle eviction and graceful unload are slice 3b. No lease state is changed by the
   guard (it only reads).
+- **Comfy wake proxy.** When Comfy is down (non-probe request), the raw wake proxy
+  takes the same zero-wait guard **before** the optional `evict` pre-start VRAM gate
+  and before any start; an active lease gets a flat raw
+  `HTTP/1.1 409 Conflict` with `Retry-After` and the same `gpu_busy_app_active` JSON
+  body, and Comfy is never started. `start_comfy()` itself rechecks with zero wait;
+  `/comfy/ensure` catches that recheck into the same flat 409 and does not wait twice
+  (its route guard owns the opt-in wait). The wake proxy has no opt-in wait
+  parameter; it refuses immediately.
 - **Known limits:** a lease renewed concurrently *after* the guard's final check can
   still race the ensure (no lock is held across the check and the lifecycle action);
-  a caretaker restart clears leases; the guard checks configured apps only (a lease
-  record for an app removed from the registry is ignored); a request that disconnects
-  after reaching the observer may still have renewed its lease (conservative:
-  counting it as activity protects work and never evicts). None of these limits causes
-  an eviction or kill here.
+  a caretaker restart clears leases; only an unset/blank `CARETAKER_APPS_FILE`
+  short-circuits (so switching to an unrelated registry can still be blocked by a
+  previous registry's live lease until it expires — conservative); a request that
+  disconnects after reaching the observer may still have renewed its lease
+  (conservative: counting it as activity protects work and never evicts). None of
+  these limits causes an eviction or kill here.
 
-### Live evidence (slice 3a, aikvm3, 2026-12-29 18:29:53Z)
+### Live evidence (slice 3a, aikvm3, 2026-12-29 19:03:41Z)
 
 An isolated in-process check (not a daemon deploy, not a host config change): a
 temporary registry under `/tmp` (deleted afterwards) defined one `demo` app with
@@ -415,20 +449,24 @@ no `.env` or `config/apps.json` was edited; both loopback ports were verified fr
 before and after and the echo server/observer were shut down.
 
 - Status before any proxied request: `lease: null`, `observer: {configured: true,
-  running: true, listen: "127.0.0.1:19181"}`, and the readiness probe was recorded by
-  the echo as `X-Caretaker-Probe: readiness`; it created no lease.
+  running: true, listen: "127.0.0.1:19181"}`, and the readiness probe carried the
+  per-process random token (echo saw the token match and `readiness` literal did
+  not match); it created no lease.
 - A real proxied `GET /mcp?live=1` carrying a (demo) `Authorization` header renewed
   the lease with `source: observer`, `ttl_seconds: 2`, `expires_at:
-  2026-12-29T18:29:55Z`; the echo saw the request as `/mcp?live=1` with the header
+  2026-12-29T19:03:43Z`; the echo saw the request as `/mcp?live=1` with the header
   present (value never logged).
 - A second `status()` call (its readiness GET again traversed the observer with the
-  marker) left `renewed_at`/`expires_at` unchanged; only `remaining_seconds` fell
+  token) left `renewed_at`/`expires_at` unchanged; only `remaining_seconds` fell
   with elapsed time.
+- With the registry file rewritten to malformed JSON after the lease was active,
+  `guard_app_leases(0)` still raised the typed refusal naming `demo` with its live
+  lease (`retry_after_seconds: 2`) — a config read cannot disable the guard.
 - With the default cap 0, `guard_app_leases(0)` raised the typed refusal whose
   body fields are `error: gpu_busy_app_active`, `blocking_apps: [{app: "demo",
   lease: ...}]`, `caller_action`, `retry_after_seconds: 2`.
 - With `CARETAKER_APPS_ACTIVE_WAIT_SECONDS=5` and a requested wait of 5 s,
-  `guard_app_leases(5)` returned after 1.709 s when the 2 s lease expired; the lease
+  `guard_app_leases(5)` returned after 1.694 s when the 2 s lease expired; the lease
   then reported `active: false`, `remaining_seconds: 0`.
 
 This is evidence of the lease/observer/guard mechanics on loopback, not of a live
@@ -445,7 +483,7 @@ Per-app state that `GET /apps/status` must report and that the lifecycle tests p
 | A2 | process identity | the app PID (and for Blender, the GUI PID separately from `--background` PIDs) |
 | A3 | per-PID VRAM | `nvidia-smi --query-compute-apps=pid,process_name,used_gpu_memory` by PID, never by GPU total |
 | A4 | readiness | MCP probe on the app's port (or bridge) — must **not** renew the activity lease |
-| A5 | activity lease | last activity timestamp per app (in-memory, per process; restart clears it); lease valid for `idle_seconds`, default 600 s, `0` never active |
+| A5 | activity lease | last activity timestamp per app (in-memory, per process; restart clears it); lease valid for the `idle_seconds` captured at renewal, default 600 s, `0` never active |
 | A6 | lease source | `observer` (proxied MCP request; caretaker's own readiness probe excluded) or `touch` (explicit route) |
 | A7 | graceful unload evidence | saved-all / quit acknowledged by the app, or a typed refusal when unsaved changes are detected |
 | A8 | fixed residents and live totals | Frigate + ffmpeg (506 MiB GPU0 measured) identified and never evicted; admission reads live `nvidia-smi` totals (transient unmanaged consumers included); the 506 MiB figure is an estimate-only floor without live per-PID VRAM, never added on top of live totals |

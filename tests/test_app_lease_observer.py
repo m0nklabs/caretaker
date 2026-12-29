@@ -206,6 +206,29 @@ def test_lease_store_rejects_unknown_source_and_empty_app():
         store.touch("", source="touch")
 
 
+def test_lease_store_captures_ttl_at_touch_time():
+    clock = FakeClock(1000.0)
+    store = apps_mod.ActivityLeaseStore(clock=clock)
+    store.touch("alpha", source="observer", ttl_seconds=10)
+    assert store.record("alpha").ttl_seconds == 10.0
+    assert store.state("alpha")["ttl_seconds"] == 10.0
+    assert store.state("alpha")["active"] is True
+    clock.advance(11)
+    assert store.state("alpha")["active"] is False
+    # A later renewal captures the new TTL; an explicit override still works.
+    store.touch("alpha", source="touch", ttl_seconds=600)
+    assert store.state("alpha")["ttl_seconds"] == 600.0
+    assert store.state("alpha", 5)["ttl_seconds"] == 5.0
+    assert store.records() == {"alpha": store.record("alpha")}
+
+
+def test_readiness_marker_is_a_per_process_random_token():
+    value = apps_mod.READINESS_PROBE_HEADER_VALUE
+    assert value != "readiness"
+    assert len(value) >= 32
+    assert apps_mod.READINESS_PROBE_HEADER == "X-Caretaker-Probe"
+
+
 def test_reset_activity_leases_clears_the_process_store(monkeypatch):
     store = apps_mod.ActivityLeaseStore(clock=FakeClock())
     monkeypatch.setattr(apps_mod, "_lease_store", store)
@@ -277,7 +300,7 @@ async def test_touch_route_renews_lease_and_status_reports_it(
     assert app["lease"]["remaining_seconds"] == 55.0
     assert app["observer"]["configured"] is False
     assert app["observer"]["running"] is False
-    assert http.probe_headers == ["readiness"]
+    assert http.probe_headers == [apps_mod.READINESS_PROBE_HEADER_VALUE]
     assert clock.value == 1005.0  # status/probe renewed nothing
 
 
@@ -377,7 +400,10 @@ async def test_status_probes_never_renew_lease(monkeypatch, tmp_path, probes):
         assert app["lease"]["expires_at"] == "1970-01-01T00:26:40Z"
         assert app["ready"] is True
     # Readiness GETs carried the marker, and only GET probes ran.
-    assert http.probe_headers == ["readiness", "readiness"]
+    assert http.probe_headers == [
+        apps_mod.READINESS_PROBE_HEADER_VALUE,
+        apps_mod.READINESS_PROBE_HEADER_VALUE,
+    ]
     assert all(method == "GET" for method, _ in http.requests)
     assert second["apps"]["alpha"]["lease"]["remaining_seconds"] < first["apps"]["alpha"]["lease"]["remaining_seconds"]
 
@@ -405,7 +431,7 @@ async def test_status_probe_marker_not_renewed_when_ready_url_points_at_observer
     clock.advance(5)
     snapshot = await apps_mod.status()
     assert http.requests == [("GET", observer_url)]
-    assert http.probe_headers == ["readiness"]
+    assert http.probe_headers == [apps_mod.READINESS_PROBE_HEADER_VALUE]
     lease = snapshot["apps"]["alpha"]["lease"]
     assert lease["renewed_at"] == "1970-01-01T00:16:40Z"
     assert lease["remaining_seconds"] == 55.0
@@ -792,7 +818,7 @@ async def test_observer_forwards_method_path_query_headers_and_status():
             "Connection": "x-hop, keep-alive",
             "X-Hop": "drop",
             "Keep-Alive": "timeout=5",
-            "X-Caretaker-Probe": "readiness",
+            "X-Caretaker-Probe": apps_mod.READINESS_PROBE_HEADER_VALUE,
         },
         body=b"payload",
     )
@@ -805,7 +831,7 @@ async def test_observer_forwards_method_path_query_headers_and_status():
     assert headers["host"] == "127.0.0.1:9080"
     assert headers["authorization"] == "Bearer client-token"
     assert headers["x-custom"] == "v"
-    assert headers["x-caretaker-probe"] == "readiness"
+    assert headers["x-caretaker-probe"] == apps_mod.READINESS_PROBE_HEADER_VALUE
     assert "x-hop" not in headers
     assert "keep-alive" not in headers
     assert "connection" not in headers
@@ -832,11 +858,19 @@ async def test_observer_renews_before_forwarding_and_ignores_readiness_marker():
     harness2 = _ObserverHarness()
     messages = await _asgi_call(
         harness2.observer(),
-        headers={"x-caretaker-probe": "READINESS"},
+        headers={"x-caretaker-probe": apps_mod.READINESS_PROBE_HEADER_VALUE},
     )
     assert _response_parts(messages)[0] == 200
     assert harness2.renew_calls == []
     assert harness2.events == [("forward", "GET", "http://127.0.0.1:9080/mcp")]
+
+    # A forged/reused public literal is NOT the per-process token: it renews.
+    harness3 = _ObserverHarness()
+    messages = await _asgi_call(
+        harness3.observer(), headers={"x-caretaker-probe": "readiness"}
+    )
+    assert _response_parts(messages)[0] == 200
+    assert harness3.renew_calls == ["alpha"]
 
 
 async def test_observer_renewal_failure_never_blocks_forwarding():
@@ -1036,6 +1070,90 @@ async def test_observer_client_disconnect_closes_upstream_response_stream():
     assert messages[-1]["more_body"] is False
 
 
+async def test_observer_disconnect_not_blocked_by_request_body_backpressure():
+    """A stalled upstream + >8 queued upload chunks must not hide http.disconnect
+    (review finding 5)."""
+    harness = _ObserverHarness()
+    handler_started = asyncio.Event()
+    handler_cancelled = False
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal handler_cancelled
+        handler_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            handler_cancelled = True
+        return _streaming_response()
+
+    harness.handler = handler
+    chunks = [f"chunk-{index}".encode() for index in range(12)]
+    index = 0
+
+    async def receive() -> dict[str, Any]:
+        nonlocal index
+        if index < len(chunks):
+            data = chunks[index]
+            index += 1
+            return {"type": "http.request", "body": data, "more_body": True}
+        await handler_started.wait()
+        return {"type": "http.disconnect"}
+
+    messages = await asyncio.wait_for(
+        _asgi_call(
+            harness.observer(),
+            method="POST",
+            headers={"content-length": str(sum(len(chunk) for chunk in chunks))},
+            receive_impl=receive,
+        ),
+        timeout=2.0,
+    )
+    assert messages == []
+    assert handler_cancelled is True
+    assert harness.renew_calls == ["alpha"]
+
+
+async def test_observer_request_upload_buffer_cap_returns_typed_413(monkeypatch):
+    monkeypatch.setattr(apps_observer, "_REQUEST_BODY_BUFFER_MAX_BYTES", 4)
+    harness = _ObserverHarness()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        await asyncio.Event().wait()
+        return _streaming_response()
+
+    harness.handler = handler
+    chunks = [b"aa", b"bb", b"cc"]
+    index = 0
+
+    async def receive() -> dict[str, Any]:
+        nonlocal index
+        if index < len(chunks):
+            data = chunks[index]
+            index += 1
+            return {
+                "type": "http.request",
+                "body": data,
+                "more_body": index < len(chunks),
+            }
+        await asyncio.Event().wait()
+        return {"type": "http.disconnect"}
+
+    messages = await asyncio.wait_for(
+        _asgi_call(
+            harness.observer(),
+            method="POST",
+            headers={"content-length": "6"},
+            receive_impl=receive,
+        ),
+        timeout=2.0,
+    )
+    status, _headers, body = _response_parts(messages)
+    assert status == 413
+    payload = json.loads(body)
+    assert payload["error"] == "app_observer_request_body_too_large"
+    assert payload["app"] == "alpha"
+
+
 # ------------------------------------------------- observer listener lifecycle
 class _FakeSocket:
     def __init__(self) -> None:
@@ -1197,6 +1315,68 @@ async def test_observer_start_success_shutdown_and_status_running(
     await apps_mod.shutdown_observers()
     assert fake_socket.closed is True
     assert apps_observer.observer_manager.state("alpha") is None
+
+
+async def test_observer_renewal_uses_startup_ttl_without_registry_read(
+    monkeypatch, tmp_path
+):
+    """Observer renewal touches the store directly; a registry read/error after
+    startup must not silence renewal (review finding 2)."""
+    _clock, _sleeps = _fake_time(monkeypatch)
+    registry_path = _configure_one(
+        monkeypatch,
+        tmp_path,
+        unit="alpha.service",
+        idle_seconds=30,
+        observer={
+            "listen_host": "127.0.0.1",
+            "listen_port": 19080,
+            "upstream_url": "http://127.0.0.1:9080",
+        },
+    )
+    fake_socket = _FakeSocket()
+    fake_server = _FakeServer()
+
+    monkeypatch.setattr(apps_observer, "_bind_socket", lambda host, port: fake_socket)
+    monkeypatch.setattr(
+        apps_observer,
+        "_start_observer_server",
+        lambda asgi_app, sock, *, host, port: (
+            asyncio.create_task(fake_server._stop.wait()),
+            fake_server,
+        ),
+    )
+    await apps_mod.start_observers()
+    assert apps_mod._observer_ttls == {"alpha": 30.0}
+    # Make the registry unreadable and make any registry read loudly fail.
+    registry_path.unlink()
+    monkeypatch.setattr(
+        apps_mod,
+        "load_registry",
+        lambda: (_ for _ in ()).throw(AssertionError("registry read in observer renewal")),
+    )
+    await apps_mod._renew_observer_lease("alpha")
+    state = apps_mod._lease_store.state("alpha")
+    assert state is not None
+    assert state["active"] is True
+    assert state["source"] == "observer"
+    assert state["ttl_seconds"] == 30.0
+    # The same callback works on an observer proxy request with no registry read.
+    harness = _ObserverHarness()
+    observer = apps_observer.build_observer_app(
+        app_id="alpha",
+        upstream_url="http://127.0.0.1:9080",
+        renew=apps_mod._renew_observer_lease,
+        readiness_header=apps_mod.READINESS_PROBE_HEADER,
+        readiness_value=apps_mod.READINESS_PROBE_HEADER_VALUE,
+        transport=harness.transport,
+    )
+    messages = await _asgi_call(observer)
+    assert _response_parts(messages)[0] == 200
+    assert harness.forwarded
+    state = apps_mod._lease_store.state("alpha")
+    assert state["active"] is True and state["source"] == "observer"
+    await apps_mod.shutdown_observers()
 
 
 async def test_lifespan_starts_and_stops_observers(monkeypatch):
@@ -1440,6 +1620,110 @@ async def test_guard_refusal_names_every_blocking_app(monkeypatch, tmp_path):
     assert error.retry_after_seconds == 30
 
 
+@pytest.mark.parametrize("mode", ["malformed", "missing"])
+async def test_guard_still_refuses_when_registry_unreadable_after_touch(
+    monkeypatch, tmp_path, mode
+):
+    """A config read must not disable an active lease guard (review finding 1)."""
+    monkeypatch.delenv(apps_mod.APPS_ACTIVE_WAIT_ENV, raising=False)
+    registry_path = _configure_one(
+        monkeypatch, tmp_path, unit="alpha.service", idle_seconds=600
+    )
+    apps_mod.touch_app("alpha", source="observer")
+    if mode == "malformed":
+        registry_path.write_text('{"apps": {"alpha":', encoding="utf-8")
+    else:
+        registry_path.unlink()
+    assert apps_mod.load_registry()["apps"] == {}
+    with pytest.raises(apps_mod.AppLeaseBusyError) as excinfo:
+        await apps_mod.guard_app_leases(0)
+    error = excinfo.value
+    assert [item["app"] for item in error.blocking_apps] == ["alpha"]
+    assert error.blocking_apps[0]["name"] == "alpha"  # registry name unavailable
+    assert error.blocking_apps[0]["lease"]["source"] == "observer"
+    assert error.blocking_apps[0]["lease"]["active"] is True
+    assert error.retry_after_seconds == 600
+
+
+async def test_guard_still_refuses_when_app_entry_becomes_invalid(
+    monkeypatch, tmp_path
+):
+    monkeypatch.delenv(apps_mod.APPS_ACTIVE_WAIT_ENV, raising=False)
+    _configure_one(monkeypatch, tmp_path, unit="alpha.service", idle_seconds=60)
+    apps_mod.touch_app("alpha", source="observer")
+    # The entry is now invalid and omitted from apps; beta remains valid.
+    _configure(
+        monkeypatch,
+        tmp_path,
+        {
+            "alpha": {"unit": ""},  # invalid: no unit
+            "beta": _entry(id="beta", unit="beta.service", idle_seconds=60),
+        },
+    )
+    registry = apps_mod.load_registry()
+    assert registry["configured"] is True
+    assert set(registry["apps"]) == {"beta"}
+    assert [e["error"] for e in registry["errors"]] == ["invalid_app_entry"]
+    with pytest.raises(apps_mod.AppLeaseBusyError) as excinfo:
+        await apps_mod.guard_app_leases(0)
+    assert [item["app"] for item in excinfo.value.blocking_apps] == ["alpha"]
+
+
+async def test_guard_still_refuses_when_registry_becomes_empty(
+    monkeypatch, tmp_path
+):
+    monkeypatch.delenv(apps_mod.APPS_ACTIVE_WAIT_ENV, raising=False)
+    _configure_one(monkeypatch, tmp_path, unit="alpha.service", idle_seconds=60)
+    apps_mod.touch_app("alpha", source="observer")
+    _configure(monkeypatch, tmp_path, {})
+    registry = apps_mod.load_registry()
+    assert registry["configured"] is True
+    assert registry["apps"] == {}
+    with pytest.raises(apps_mod.AppLeaseBusyError):
+        await apps_mod.guard_app_leases(0)
+
+
+async def test_guard_short_circuits_only_when_registry_env_unset_or_blank(
+    monkeypatch, tmp_path
+):
+    _configure_one(monkeypatch, tmp_path, unit="alpha.service", idle_seconds=60)
+    apps_mod.touch_app("alpha", source="observer")
+    assert apps_mod.load_registry()["apps"]
+    monkeypatch.setenv(apps_mod.APPS_FILE_ENV, "   ")
+    await apps_mod.guard_app_leases(0)  # explicitly unconfigured: no guard
+    monkeypatch.delenv(apps_mod.APPS_FILE_ENV, raising=False)
+    await apps_mod.guard_app_leases(0)
+
+
+async def test_lease_ttl_is_captured_at_touch_not_reread_from_registry(
+    monkeypatch, tmp_path
+):
+    monkeypatch.delenv(apps_mod.APPS_ACTIVE_WAIT_ENV, raising=False)
+    clock, _sleeps = _fake_time(monkeypatch)
+    _configure_one(monkeypatch, tmp_path, unit="alpha.service", idle_seconds=10)
+    licensed = apps_mod.touch_app("alpha", source="observer")
+    assert licensed["lease"]["ttl_seconds"] == 10.0
+    # Raising idle_seconds in the file must not extend the captured 10 s lease.
+    _configure_one(monkeypatch, tmp_path, unit="alpha.service", idle_seconds=600)
+    clock.advance(11)
+    await apps_mod.guard_app_leases(0)  # expired at the captured 10 s, not 600 s
+    expired = apps_mod._lease_store.state("alpha")
+    assert expired["ttl_seconds"] == 10.0
+    assert expired["active"] is False
+    # A fresh touch captures the new configured TTL...
+    renewed = apps_mod.touch_app("alpha", source="touch")
+    assert renewed["lease"]["ttl_seconds"] == 600.0
+    assert renewed["lease"]["active"] is True
+    # ...and lowering idle_seconds later must not shorten the captured 600 s.
+    _configure_one(monkeypatch, tmp_path, unit="alpha.service", idle_seconds=5)
+    clock.advance(10)
+    with pytest.raises(apps_mod.AppLeaseBusyError):
+        await apps_mod.guard_app_leases(0)
+    still_active = apps_mod._lease_store.state("alpha")
+    assert still_active["ttl_seconds"] == 600.0
+    assert still_active["active"] is True
+
+
 async def test_guard_unconfigured_registry_and_zero_ttl_are_noops(monkeypatch, tmp_path):
     monkeypatch.delenv(apps_mod.APPS_FILE_ENV, raising=False)
     monkeypatch.delenv(apps_mod.APPS_ACTIVE_WAIT_ENV, raising=False)
@@ -1468,3 +1752,138 @@ async def test_existing_lifecycle_busy_409_remains_reachable_without_app_lease(
     assert payload["holder"] == "ensure_strata"
     assert "detail" not in payload
     assert mocks.ensure_strata.await_count == 1
+
+
+class _WakeWriter:
+    def __init__(self) -> None:
+        self.chunks: list[bytes] = []
+        self.closed = False
+
+    def write(self, data: bytes) -> None:
+        self.chunks.append(data)
+
+    async def drain(self) -> None:
+        return None
+
+    def close(self) -> None:
+        self.closed = True
+
+    async def wait_closed(self) -> None:
+        return None
+
+    def body(self) -> bytes:
+        return b"".join(self.chunks)
+
+
+class _WakeHeadReader:
+    def __init__(self, data: bytes = b"GET / HTTP/1.1\r\nHost: proxy\r\n\r\n") -> None:
+        self._data = data
+
+    async def read(self, _size: int = -1) -> bytes:
+        data, self._data = self._data, b""
+        return data
+
+
+async def test_comfy_wake_proxy_refuses_active_app_lease(monkeypatch, tmp_path):
+    """The wake proxy starts Comfy directly: an active app lease must refuse it
+    with the flat 409 before the pre-start VRAM gate or start (review finding 4)."""
+    from caretaker import comfy as comfy_mod
+
+    monkeypatch.setenv("CARETAKER_COMFY_URL", "http://127.0.0.1:8189")
+    monkeypatch.setenv("CARETAKER_COMFY_VRAM_MIN_FREE_MB", "1000")
+    monkeypatch.setenv("CARETAKER_COMFY_VRAM_POLICY", "evict")
+    monkeypatch.setenv("CARETAKER_COMFY_VRAM_WAIT_SECONDS", "5")
+    monkeypatch.delenv("CARETAKER_COMFY_EVICT_MIN_TENURE_S", raising=False)
+    _configure_one(monkeypatch, tmp_path, unit="alpha.service", idle_seconds=600)
+    apps_mod.touch_app("alpha", source="observer")
+
+    async def snap():
+        return None  # Comfy is down
+
+    monkeypatch.setattr(comfy_mod, "_queue_snapshot", snap)
+    starts: list[int] = []
+    gates: list[Any] = []
+
+    async def fake_start() -> bool:
+        starts.append(1)
+        return True
+
+    monkeypatch.setattr(comfy_mod, "start_comfy", fake_start)
+
+    async def forbidden_gate(**kwargs: Any):
+        gates.append(kwargs)
+        raise AssertionError("VRAM gate ran before the app-lease guard")
+
+    monkeypatch.setattr(comfy_mod, "_vram_gate", forbidden_gate)
+
+    async def forbidden_slot(*args: Any, **kwargs: Any):
+        raise AssertionError("slot acquired for a refused wake")
+
+    monkeypatch.setattr(comfy_mod, "_acquire_slot", forbidden_slot)
+    writer = _WakeWriter()
+    session = comfy_mod._ProxySession(_WakeHeadReader(), writer)
+    assert await comfy_mod._prepare_upstream(session) is False
+    head, _sep, payload = writer.body().partition(b"\r\n\r\n")
+    assert head.startswith(b"HTTP/1.1 409 Conflict")
+    assert b"Retry-After: 600" in head
+    data = json.loads(payload)
+    assert data["error"] == "gpu_busy_app_active"
+    assert data["blocking_apps"][0]["app"] == "alpha"
+    assert data["blocking_apps"][0]["lease"]["source"] == "observer"
+    assert data["retry_after_seconds"] == 600
+    assert data["caller_action"]
+    assert starts == []
+    assert gates == []
+
+
+async def test_start_comfy_guard_blocks_before_probe_or_shell(monkeypatch, tmp_path):
+    from caretaker import comfy as comfy_mod
+
+    _configure_one(monkeypatch, tmp_path, unit="alpha.service", idle_seconds=600)
+    apps_mod.touch_app("alpha", source="observer")
+    called: list[Any] = []
+
+    async def forbidden(*args: Any, **kwargs: Any):
+        called.append((args, kwargs))
+        raise AssertionError("start_comfy did work before the app-lease guard")
+
+    monkeypatch.setattr(comfy_mod, "_queue_snapshot", forbidden)
+    monkeypatch.setattr(comfy_mod, "_shell", forbidden)
+    with pytest.raises(apps_mod.AppLeaseBusyError):
+        await comfy_mod.start_comfy()
+    assert called == []
+
+
+async def test_comfy_ensure_route_returns_flat_409_when_start_rechecks_lease(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("CARETAKER_KEY", "test-secret")
+    _configure_one(monkeypatch, tmp_path, unit="alpha.service", idle_seconds=600)
+    mocks = _install_engine_mocks(monkeypatch)
+    exc = apps_mod.AppLeaseBusyError(
+        [
+            {
+                "app": "alpha",
+                "name": "Test App",
+                "lease": {
+                    "active": True,
+                    "source": "observer",
+                    "renewed_at": "1970-01-01T00:16:40Z",
+                    "expires_at": "1970-01-01T00:26:40Z",
+                    "ttl_seconds": 600.0,
+                    "remaining_seconds": 5.0,
+                },
+            }
+        ],
+        5,
+        "retry later",
+    )
+    mocks.start_comfy.side_effect = exc
+    response = await _request("POST", "/comfy/ensure")
+    assert response.status_code == 409
+    payload = response.json()
+    assert payload["error"] == "gpu_busy_app_active"
+    assert payload["blocking_apps"][0]["app"] == "alpha"
+    assert response.headers["retry-after"] == "5"
+    assert mocks.start_comfy.await_count == 1
+    assert mocks.comfy_astatus.await_count == 0

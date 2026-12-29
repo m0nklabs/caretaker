@@ -185,6 +185,7 @@ from urllib.parse import urlparse
 
 import httpx
 
+from . import apps as apps_mod
 from . import config as config_mod
 
 logger = logging.getLogger("caretaker.comfy")
@@ -372,7 +373,14 @@ async def _shell(command: str, *, label: str) -> bool:
 
 
 async def start_comfy() -> bool:
-    """Start Comfy via the configured command; wait until /queue answers."""
+    """Start Comfy via the configured command; wait until /queue answers.
+
+    Takes the same active-app-lease claim as every ensure path (zero wait) so
+    the Comfy wake proxy and any other caller cannot start a GPU workload while
+    an app holds an active lease. Raises ``apps.AppLeaseBusyError``; callers
+    translate it to the flat ``gpu_busy_app_active`` refusal.
+    """
+    await apps_mod.guard_app_leases(0)
     async with _start_lock:
         if await _queue_snapshot(timeout_s=3.0) is not None:
             return True  # already up (race with another waker)
@@ -1688,17 +1696,32 @@ async def _probe_free_vram_mb() -> int | None:
 async def _synthetic_503(
     reader: asyncio.StreamReader, writer: asyncio.StreamWriter, body: dict[str, Any]
 ) -> None:
-    """Answer a not-yet-piped connection with a minimal HTTP 503 + JSON body.
+    """Answer a not-yet-piped connection with a minimal HTTP 503 + JSON body."""
+    await _synthetic_response(reader, writer, body)
+
+
+async def _synthetic_response(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    body: dict[str, Any],
+    *,
+    status_code: int = 503,
+    reason: str = "Service Unavailable",
+    headers: dict[str, str] | None = None,
+) -> None:
+    """Answer a not-yet-piped connection with a minimal HTTP response + JSON body.
 
     The proxy speaks raw bytes; this is only ever sent BEFORE forwarding
     starts, so no HTTP parsing is involved. Inbound bytes are drained first
     (bounded): closing a socket with unread client data makes the TCP stack
-    emit RST, which can discard the 503 before the client ever reads it."""
+    emit RST, which can discard the response before the client ever reads it."""
     payload = json.dumps(body).encode()
+    extra = "".join(f"{name}: {value}\r\n" for name, value in (headers or {}).items())
     head = (
-        "HTTP/1.1 503 Service Unavailable\r\n"
+        f"HTTP/1.1 {status_code} {reason}\r\n"
         "Content-Type: application/json\r\n"
         f"Content-Length: {len(payload)}\r\n"
+        f"{extra}"
         "Connection: close\r\n\r\n"
     ).encode()
     try:
@@ -1712,11 +1735,27 @@ async def _synthetic_503(
         writer.write(head + payload)
         await writer.drain()
     except Exception:
-        logger.debug("Comfy proxy: 503 write failed", exc_info=True)
+        logger.debug("Comfy proxy: synthetic response write failed", exc_info=True)
     finally:
         with contextlib.suppress(Exception):
             writer.close()
             await writer.wait_closed()
+
+
+async def _synthetic_app_lease_refusal(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    exc: apps_mod.AppLeaseBusyError,
+) -> None:
+    """Flat 409 ``gpu_busy_app_active`` on the raw wake-proxy connection."""
+    await _synthetic_response(
+        reader,
+        writer,
+        apps_mod.app_lease_refusal_body(exc),
+        status_code=409,
+        reason="Conflict",
+        headers={"Retry-After": str(exc.retry_after_seconds)},
+    )
 
 
 def _comfy_not_running_body() -> dict[str, Any]:
@@ -2332,6 +2371,16 @@ async def _prepare_upstream(session: _ProxySession) -> bool:
         return True
     comfy_up = await _queue_snapshot() is not None
     if not comfy_up:
+        # The wake proxy starts Comfy directly (not via /comfy/ensure): take the
+        # same active-app-lease claim BEFORE the pre-start VRAM gate can release
+        # another engine or any start command can run. No opt-in wait here; the
+        # raw proxy answers the flat typed refusal and never starts Comfy.
+        try:
+            await apps_mod.guard_app_leases(0)
+        except apps_mod.AppLeaseBusyError as exc:
+            logger.info("Comfy wake proxy: active app lease — not starting comfy")
+            await _synthetic_app_lease_refusal(client_reader, client_writer, exc)
+            return False
         # Under ``evict`` the GPU must be free BEFORE Comfy claims it. The
         # wake's own release is done here, ahead of the start, because (a)
         # comfy has no cache to nudge while it is down, and (b) a release that
@@ -2349,7 +2398,13 @@ async def _prepare_upstream(session: _ProxySession) -> bool:
                 await _synthetic_503(client_reader, client_writer, gate_error)
                 return False
         logger.info("Comfy wake proxy: connection on the public port — starting Comfy")
-        if not await start_comfy():
+        try:
+            if not await start_comfy():
+                return False
+        except apps_mod.AppLeaseBusyError as exc:
+            # A lease appeared between the pre-gate check and start_comfy's
+            # own zero-wait guard: answer the same typed refusal.
+            await _synthetic_app_lease_refusal(client_reader, client_writer, exc)
             return False
     if session.client_gone():
         return False  # a cold start can take a minute; the client may be gone
