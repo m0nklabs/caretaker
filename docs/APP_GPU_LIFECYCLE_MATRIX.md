@@ -87,7 +87,7 @@ Per-app state that `GET /apps/status` must report and that the lifecycle tests p
 | A5 | activity lease | last MCP request timestamp per app; lease valid for `idle_seconds` |
 | A6 | lease source | MCP-request observer only; caretaker's own probe is excluded |
 | A7 | graceful unload evidence | saved-all / quit acknowledged by the app, or a typed refusal when unsaved changes are detected |
-| A8 | fixed residents and live totals | Frigate + ffmpeg VRAM (506 MiB GPU0 measured) counted as a constant floor; admission reads live `nvidia-smi` totals, transient unmanaged consumers included |
+| A8 | fixed residents and live totals | Frigate + ffmpeg (506 MiB GPU0 measured) identified and never evicted; admission reads live `nvidia-smi` totals (transient unmanaged consumers included); the 506 MiB figure is an estimate-only floor without live per-PID VRAM, never added on top of live totals |
 
 Legend (planned notation for the slice 2 test tables; not yet used in the tables below):
 `=1` exactly one unit/PID · `→0` must be zero · `armed` lease timestamp set ·
@@ -103,7 +103,7 @@ Legend (planned notation for the slice 2 test tables; not yet used in the tables
 | **Godot 4.8** | kiem · `godot-mcp-kiem.service` (system, `User=gamedev`, xvfb-run Godot editor) | unit state + MainPID (1550788 measured); nvidia-smi per PID; ready probe `127.0.0.1:9080` (401 without token = HTTP surface alive; probe does not renew) | MCP/HTTP requests on `:9080` renew the TTL lease | `systemctl start godot-mcp-kiem.service`; ready = authorized MCP/HTTP probe ok + GUI PID on GPU | graceful: save + quit via MCP; hard: `systemctl stop godot-mcp-kiem.service` | ~1.1 GB **RSS** measured (VRAM measured in slice 2; `vram_mb` config estimate) | same rule: no lease and no MCP request > `idle_seconds` → evictable by an engine ensure | slice 4 adapter; same class as the other editors; rank configured |
 | **ComfyUI** | aikvm3 · `comfyui.service` (system, user `flip`) | existing `GET /comfy/status` (queue, idle clock, proxy, VRAM-gate fields) | existing queue/connection model (not the app TTL lease; idle 300 s and wake proxy stay authoritative) | existing `POST /comfy/ensure` / wake proxy (configured start command) | existing `POST /comfy/release` (configured stop command); passive polls never wake or evict (caretaker#104) | dynamic (model-dependent; already managed) | existing queue-empty idle budget (`CARETAKER_COMFY_IDLE_SECONDS`, default 300; 0 = never stop) | already managed; the app registry lists it as a GPU workload but arbitration must not fork a second controller over `/comfy/*` |
 | **llama / strata / basalt** | aikvm3 (and other GPU hosts) · llama unit + strata/basalt adapters | existing `/status`, `/strata/status`, `/basalt/status` | existing `/ensure` handling; they join the same one-claim-per-ensure rule as apps | existing `/ensure`, `/strata/ensure`, `/basalt/ensure` | existing `/unload`, `/strata/release`, `/basalt/release` | model sizes via `VramScheduler` estimates | existing engine rules (Guardian decides llama traffic-idle unload; strata/basalt adapters own theirs) | not re-implemented in `apps.py`; they take the same claim as apps |
-| **Frigate + ffmpeg** (fixed) | aikvm3 · docker (Frigate) + system ffmpeg | nvidia-smi compute-apps per PID (150 + 356 MiB GPU0, resident 4+ days) | — | not managed (cameras) | **never** — no graceful, no hard | 150 + 356 = 506 MiB GPU0 fixed | never evicted; counted in every VRAM arithmetic | fixed resident constant; `_free_gpu_memory()` already never touches Frigate |
+| **Frigate + ffmpeg** (fixed) | aikvm3 · docker (Frigate) + system ffmpeg | nvidia-smi compute-apps per PID (150 + 356 MiB GPU0, resident 4+ days) | — | not managed (cameras) | **never** — no graceful, no hard | 150 + 356 = 506 MiB GPU0 (fixed, part of live totals) | never evicted; never added on top of live `nvidia-smi` totals | fixed resident; `_free_gpu_memory()` already never touches Frigate; 506 MiB is the estimate-only floor without live per-PID VRAM |
 | **Windows game PCs** (winpc101 / winpc245) | `studio-launch-service` (`127.0.0.1:8650`, allow-listed SSH+PowerShell scripts); SSH tunnels `127.0.0.1:18000` → winpc245 UE MCP, `:18002` → winpc101, `:9876` → winpc245 Blender | remote adapter (slice 5); tunnel endpoints as MCP addresses | observer at the tunnel/bridge layer (slice 5 design) | `studio-launch-service` allow-listed launch scripts (to design) | remote adapter graceful/hard (to design) | remote host VRAM (not in aikvm3 arithmetic) | out of scope for slices 1–4 | later remote adapter; same class, different transport |
 
 ## Arbitration contract
@@ -112,8 +112,9 @@ Legend (planned notation for the slice 2 test tables; not yet used in the tables
    `/basalt/ensure`, `/comfy/ensure` and `/apps/<id>/ensure` — takes the same claim
    before allocating VRAM. TTS/STT wake paths are not wired on aikvm3 yet
    (caretaker#32) and are out of scope until they exist. `VramScheduler` remains the
-   accounting seat; apps contribute claims, and fixed residents are a constant floor.
-   One lifecycle owner, no second controller.
+   accounting seat; apps contribute claims, and fixed residents' memory is already in
+   live totals (never evicted, never added on top). One lifecycle owner, no second
+   controller.
 2. **Active lease → typed refusal, never kill.** A per-app lease is armed by MCP
    requests on the app's endpoint and stays valid for `idle_seconds` TTL. While a lease
    is active, a competing ensure refuses by default with a typed refusal
@@ -138,11 +139,12 @@ Legend (planned notation for the slice 2 test tables; not yet used in the tables
    start the engine. A failed graceful unload refuses the ensure (same conflict family
    as `strata_engine_stop_failed`; exact code fixed in slice 3) and leaves the app
    running: **never SIGKILL unsaved work, never start the engine on top of the app.**
-4. **Fixed residents are a constant, not the whole arithmetic.** Frigate + ffmpeg
-   (506 MiB GPU0 measured) are counted in every VRAM arithmetic and are never evicted.
-   Admission reads live `nvidia-smi` totals, so transient unmanaged consumers (e.g. a
-   Playwright Chromium GPU process) are counted as they exist and are never evicted
-   as apps.
+4. **Fixed residents are identified, never evicted.** Frigate + ffmpeg
+   (506 MiB GPU0 measured) appear in live `nvidia-smi` totals and are never evicted.
+   Admission always reads live `nvidia-smi` totals (transient unmanaged consumers
+   such as a Playwright Chromium GPU process included); the 506 MiB figure is an
+   estimate-only floor for budget arithmetic without live per-PID VRAM, never an
+   amount added on top of live totals.
 5. **Eviction priority is configuration.** The operator sets the per-app order
    (`CARETAKER_APP_<ID>_EVICTION_RANK` or the `apps:` registry), never hardcoded in the
    module.
@@ -159,7 +161,7 @@ What an ensure must decide, per situation:
 | app holds an active lease | refuse by default; caller may opt into a bounded wait ≤ remaining lease TTL; never evict | 409 `gpu_busy_app_active`, body names the app, lease state and caller action; wait expiry returns the same refusal |
 | app idle (lease expired, no MCP activity > `idle_seconds`) | graceful unload → verify per-PID VRAM freed → start | `release()` evidence (A7) then VRAM baseline check (A3) before the engine starts |
 | graceful unload failed | refuse; leave the app running | typed refusal naming app + failed step; app PID and VRAM unchanged, never SIGKILL |
-| fixed residents (Frigate + ffmpeg) | count, never evict; live `nvidia-smi` totals for the rest | constant 506 MiB GPU0 floor; transient unmanaged consumers counted live, never evicted |
+| fixed residents (Frigate + ffmpeg) | never evict; live `nvidia-smi` totals already include them | 506 MiB GPU0 is an estimate-only floor without live per-PID VRAM, never added on top of live totals; transient unmanaged consumers counted live, never evicted |
 | nothing else holds the GPU | normal start | existing engine/Comfy path unchanged |
 
 ## Code shape
