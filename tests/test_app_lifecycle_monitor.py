@@ -298,6 +298,32 @@ def test_missing_registry_file_is_a_typed_error(monkeypatch, tmp_path):
     assert result["errors"][0]["path"] == str(missing)
 
 
+@pytest.mark.asyncio
+async def test_unresolvable_tilde_user_registry_path_is_a_typed_error(
+    monkeypatch, tmp_path, probes
+):
+    _script, http = probes
+    monkeypatch.chdir(tmp_path)
+    raw = "~no_such_user_108/apps.json"
+    monkeypatch.setenv(apps_mod.APPS_FILE_ENV, raw)
+    path = apps_mod.registry_file_path()
+    assert path is not None
+    assert str(path) == raw  # literal fallback, not an expanduser crash
+    result = apps_mod.load_registry()
+    assert result["configured"] is False
+    assert result["path"] == raw
+    assert result["apps"] == {}
+    assert [e["error"] for e in result["errors"]] == ["apps_file_not_found"]
+    monkeypatch.setenv("CARETAKER_KEY", "test-secret")
+    response = await _route_get("/apps/status", AUTH)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["configured"] is False
+    assert body["apps"] == {}
+    assert [e["error"] for e in body["errors"]] == ["apps_file_not_found"]
+    assert http.requests == []
+
+
 def test_malformed_registry_json_is_a_typed_error(monkeypatch, tmp_path):
     path = _write_raw(tmp_path, "{ not json")
     monkeypatch.setenv(apps_mod.APPS_FILE_ENV, str(path))
@@ -375,6 +401,44 @@ def test_invalid_entries_are_reported_while_valid_entries_still_report(
     ):
         assert ("invalid_app_entry", app_id, field) in codes
     assert ("unsupported_app_host", "bad_host", "host") in codes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad_url",
+    ["http://[::1/mcp", "http://[not-ipv6]/mcp"],
+)
+async def test_malformed_bracketed_ready_url_is_a_typed_entry_error(
+    monkeypatch, tmp_path, probes, bad_url
+):
+    script, http = probes
+    good_url = "http://127.0.0.1:18001/mcp"
+    path = _write_registry(
+        tmp_path,
+        {
+            "apps": {
+                "bad": _entry(unit="bad.service", ready_url=bad_url),
+                "good": _entry(unit="good.service", ready_url=good_url),
+            }
+        },
+    )
+    monkeypatch.setenv(apps_mod.APPS_FILE_ENV, str(path))
+    script.set_unit("good.service", main_pid="123")
+    monkeypatch.setenv("CARETAKER_KEY", "test-secret")
+    http.responses[good_url] = 405
+    response = await _route_get("/apps/status", AUTH)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["configured"] is True
+    assert set(body["apps"]) == {"good"}
+    assert ("invalid_app_entry", "bad", "ready_url") in [
+        (e.get("error"), e.get("app"), e.get("field")) for e in body["errors"]
+    ]
+    # The malformed entry is skipped, the valid entry is still monitored, and
+    # the status route never crashes on the parser exception.
+    assert body["apps"]["good"]["ready"] is True
+    assert body["apps"]["good"]["http_status"] == 405
+    assert http.requests == [("GET", good_url)]
 
 
 @pytest.mark.asyncio
@@ -755,6 +819,46 @@ async def test_a2_main_pid_equality_is_the_only_available_row_distinction(
 
 
 @pytest.mark.asyncio
+async def test_overlapping_process_match_rows_are_owned_by_first_match(
+    monkeypatch, tmp_path, probes
+):
+    script, _http = probes
+    _configure(
+        monkeypatch,
+        tmp_path,
+        {
+            "a": _entry(unit="a.service", process_match=["UnrealEditor"]),
+            "b": _entry(unit="b.service", process_match=["Unreal"]),
+        },
+    )
+    script.set_unit("a.service", main_pid="10")
+    script.set_unit("b.service", main_pid="20")
+    script.gpu_totals = _ok("0, GPU-A, 500, 12288\n")
+    script.compute_apps = _ok(
+        "100, /opt/unreal-engine/UE_5.9/Engine/Binaries/Linux/UnrealEditor, 400, GPU-A\n"
+        "300, frigate.detector:ov, 100, GPU-A\n"
+    )
+    snapshot = await apps_mod.status()
+    owned = [row for row in snapshot["gpu_residents"] if row["pid"] == 100]
+    assert len(owned) == 1
+    assert owned[0]["app"] == "a"  # first matching registry entry owns the row
+    app_a = snapshot["apps"]["a"]
+    app_b = snapshot["apps"]["b"]
+    assert [p["pid"] for p in app_a["processes"]] == [100]
+    assert app_a["vram_mb"] == 400
+    assert app_b["processes"] == []
+    # process_match is configured on b but owns no row: measured 0, not null.
+    assert app_b["vram_mb"] == 0
+    # No double count: per-app totals sum to the single owned row, and the
+    # per-GPU attribution equals 400 + 100 (Frigate), residual 0.
+    assert app_a["vram_mb"] + app_b["vram_mb"] == 400
+    gpu = snapshot["gpus"][0]
+    assert gpu["compute_apps_mb"] == 500
+    assert gpu["residual_mb"] == 0
+    assert snapshot["errors"] == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("result", "error_code", "needle"),
     [
@@ -825,6 +929,33 @@ async def test_a3_gpu_totals_failure_keeps_per_pid_vram_but_no_residual(
     assert ("nvidia_smi_failed", "gpus") in [
         (e.get("error"), e.get("probe")) for e in snapshot["errors"]
     ]
+
+
+@pytest.mark.asyncio
+async def test_missing_process_match_reports_unknown_vram_not_zero(
+    monkeypatch, tmp_path, probes
+):
+    script, _http = probes
+    path = _write_registry(tmp_path, {"apps": {"minimal": {"unit": "minimal.service"}}})
+    monkeypatch.setenv(apps_mod.APPS_FILE_ENV, str(path))
+    script.set_unit("minimal.service", main_pid="10")
+    script.gpu_totals = _ok("0, GPU-A, 500, 12288\n")
+    script.compute_apps = _ok("100, /opt/SomeApp, 500, GPU-A\n")
+    snapshot = await apps_mod.status()
+    app = snapshot["apps"]["minimal"]
+    assert app["process_match"] == []
+    assert app["vram_mb"] is None  # unknown: no pattern to attribute rows
+    assert app["processes"] == []
+    assert snapshot["gpu_residents"][0]["app"] is None
+
+    # A configured process_match with no owned row is a measured zero.
+    _configure_one(
+        monkeypatch, tmp_path, unit="alpha.service", process_match=["NoSuchApp"]
+    )
+    script.set_unit("alpha.service", main_pid="11")
+    snapshot = await apps_mod.status()
+    assert snapshot["apps"]["alpha"]["vram_mb"] == 0
+    assert snapshot["apps"]["alpha"]["processes"] == []
 
 
 @pytest.mark.asyncio

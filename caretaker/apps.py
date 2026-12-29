@@ -124,7 +124,13 @@ def registry_file_path() -> Path | None:
     raw = os.environ.get(APPS_FILE_ENV, "").strip()
     if not raw:
         return None
-    return Path(raw).expanduser()
+    try:
+        return Path(raw).expanduser()
+    except RuntimeError:
+        # An unresolvable ``~user`` (or no resolvable home) must become a typed
+        # missing/unreadable registry error from the read below, never a 500
+        # escaping the status route. The literal path is looked up as-is.
+        return Path(raw)
 
 
 def _env_hint() -> str:
@@ -226,13 +232,19 @@ def _validate_entry(
             bad("ready_url", "'ready_url' must be a string when set")
         elif raw_url.strip():
             candidate = raw_url.strip()
-            parsed = urlparse(candidate)
-            if (
-                parsed.scheme.lower() not in ("http", "https")
-                or not parsed.netloc
-                or not parsed.hostname
-                or any(ch.isspace() for ch in candidate)
-            ):
+            try:
+                parsed = urlparse(candidate)
+                bad_url = (
+                    parsed.scheme.lower() not in ("http", "https")
+                    or not parsed.netloc
+                    or not parsed.hostname
+                    or any(ch.isspace() for ch in candidate)
+                )
+            except ValueError:
+                # CPython's urlsplit rejects unbalanced brackets and invalid
+                # IPv6 literals; that is a bad entry, not a crashed snapshot.
+                bad_url = True
+            if bad_url:
                 bad(
                     "ready_url",
                     f"'ready_url' must be an http/https URL, got {candidate!r}",
@@ -769,13 +781,19 @@ def _row_matches(row: dict[str, Any], process_match: list[str]) -> bool:
 
 
 def _row_app(row: dict[str, Any], app_configs: dict[str, dict[str, Any]]) -> str | None:
-    """First configured app whose ``process_match`` selects this row, else None."""
+    """First configured app whose ``process_match`` selects this row, else None.
+
+    Registry order is the deterministic priority: a row is owned by at most one
+    app (the first match), and the per-app ``processes``/``vram_mb`` derive from
+    this same ownership decision, so overlapping patterns never double-count
+    VRAM relative to the per-GPU arithmetic. ``None`` is not an app: fixed
+    residents (Frigate, ffmpeg) and transient unmanaged consumers (e.g. a
+    Playwright Chromium ``--type=gpu-process``) are counted in live totals and
+    residuals and must never be evicted.
+    """
     for app_id, app in app_configs.items():
         if _row_matches(row, app["process_match"]):
             return app_id
-    # ``None`` is not an app: fixed residents (Frigate, ffmpeg) and transient
-    # unmanaged consumers (e.g. a Playwright Chromium ``--type=gpu-process``)
-    # are counted in live totals/residuals and must never be evicted.
     return None
 
 
@@ -852,7 +870,10 @@ async def status() -> dict[str, Any]:
         unit_res = probe["unit"]
         ready_res = probe["ready"]
         errors.extend(unit_res["errors"])
-        matched = [row for row in rows if _row_matches(row, app["process_match"])]
+        # Same ownership decision as gpu_residents[].app: each row belongs to
+        # at most one app (the first registry entry whose process_match selects
+        # it), so overlapping patterns cannot be summed into two apps' VRAM.
+        matched = [row for row in rows if _row_app(row, app_configs) == app_id]
         main_pid = unit_res["main_pid"]
         processes = [
             {
@@ -864,7 +885,14 @@ async def status() -> dict[str, Any]:
             }
             for row in matched
         ]
-        vram_mb = sum(row["vram_mb"] for row in matched) if compute_ok else None
+        # No configured match pattern means there is no way to attribute rows
+        # to this app: report null (unknown), never a fabricated measured zero.
+        # A configured pattern with no owned rows is a real measured 0.
+        vram_mb = (
+            sum(row["vram_mb"] for row in matched)
+            if compute_ok and app["process_match"]
+            else None
+        )
         apps_state[app_id] = {
             "id": app["id"],
             "name": app["name"],

@@ -103,7 +103,10 @@ reported for slice 3 but unused here), and `eviction_rank` (optional non-negativ
 integer). A missing/malformed file or an invalid entry is a typed error in `errors`;
 valid entries still report, and `/apps/status` still answers 200 with
 `configured: false` when the file could not be loaded — never a crash or a fabricated
-probe result.
+probe result. A malformed bracketed `ready_url` (`urlparse` rejects unbalanced
+brackets and invalid IPv6 literals) and an unresolvable `~user` in the registry path
+are caught and reported as typed errors (the literal path then yields
+`apps_file_not_found`), never an HTTP 500.
 
 **Probes.**
 
@@ -114,9 +117,16 @@ probe result.
   probe is `null` plus an error.
 - A2/A3: the compute-apps query is `pid,process_name,used_gpu_memory,gpu_uuid` (the
   required three fields plus the uuid column — see A8). Every row is reported per PID;
-  an app's `vram_mb` is the sum of rows matched by its `process_match` substrings
-  (case-sensitive, process name or exe basename), never a GPU total. `nvidia-smi`
-  failure or malformed output gives `vram_mb: null` plus a typed error, never `0`.
+  each row is attributed to **at most one** app: the first configured entry in
+  registry order whose `process_match` selects it (a case-sensitive substring of the
+  process name or exe basename) owns the row (the same ownership decision as
+  `gpu_residents[].app`), and the per-app `processes`/`vram_mb` derive from that
+  decision, so overlapping patterns cannot double-count VRAM. An app's `vram_mb` is
+  the sum of its owned rows, never a GPU total. An entry with no
+  `process_match` configured reports `vram_mb: null` (no way to attribute rows —
+  unknown, not a fabricated zero); a configured `process_match` with no owned rows is
+  a measured `0`. `nvidia-smi` failure or malformed output gives `vram_mb: null` plus
+  a typed error, never `0`.
 - A4: readiness is a plain HTTP **GET** to `ready_url` with a short timeout, reading
   headers only (`client.stream("GET", ...)`, `follow_redirects=False`); never POST and
   never an MCP initialize. Any HTTP status means the endpoint answered (`ready: true`,
@@ -145,6 +155,9 @@ GUI versus the background job. An extra `UnrealEditor` row from another project 
 matches `process_match: ["UnrealEditor"]`; the per-PID rows make that visible, while
 the per-app sum includes it. Unity's `:18003` GET proves the MCP server surface, not
 an editor (no editor unit exists yet). Separating these classes is slice 3/4 work.
+Overlapping patterns are deterministic but not additive: the first matching registry
+entry owns the row; a later matching entry reports only its own owned rows (a measured
+`0` when it owns none), and no row is counted in two apps.
 
 **Unreal transition (measured 2026-12-29 06:12Z).** A new launcher was installed at
 06:08Z: `/usr/local/bin/unrealctl` → `/opt/unreal-kvm3/bin/unrealctl`, a thin CLI for
@@ -181,7 +194,9 @@ UnrealEditor row was transient across the transition: 97 MiB on GPU1 at 06:09:10
 (shown above), 438 MiB on GPU0 in the 06:12Z lead measurement (two rows, 1874 MiB
 total), and gone again by the 06:13:12Z re-read (GPU0 used 2371 = 2286 + 85, GPU1
 used 2, only PID 2378982 remaining) — live per-PID rows move, which is exactly why
-slice 2 re-reads them instead of caching a budget.
+slice 2 re-reads them instead of caching a budget. Godot and Unity have
+`process_match` configured and no GPU row, so their measured `0` is a real no-match
+(not the unknown `null` an entry without `process_match` reports).
 
 ```json
 {"ok":true,"at":"2026-12-29T06:09:10Z","configured":true,"registry_file":"/tmp/caretaker-apps-snapshot.5asR7v/apps.json","apps":{"unreal":{"id":"unreal","name":"Unreal 5.9 Editor (BusinessTycoon)","unit":"unreal-editor-business-tycoon.service","host":"local","unit_state":"active","unit_state_reason":null,"main_pid":2378908,"processes":[{"pid":2378982,"process_name":"/opt/unreal-engine/UE_5.9/Engine/Binaries/Linux/UnrealEditor","vram_mb":1436,"gpu":0,"is_main_pid":false},{"pid":610857,"process_name":"/opt/unreal-engine/UE_5.9/Engine/Binaries/Linux/UnrealEditor","vram_mb":97,"gpu":1,"is_main_pid":false}],"vram_mb":1533,"vram_estimate_mb":1436,"ready_url":"http://127.0.0.1:18001/mcp","ready":true,"http_status":405,"ready_reason":null,"process_match":["UnrealEditor"],"idle_seconds":600,"eviction_rank":1,"last_activity":null,"lease":null},"blender":{"id":"blender","name":"Blender 5.3.1 GUI","unit":"blender-mcp.service","host":"local","unit_state":"active","unit_state_reason":null,"main_pid":2988395,"processes":[{"pid":2988412,"process_name":"/opt/blender/5.3.1/blender","vram_mb":344,"gpu":0,"is_main_pid":false}],"vram_mb":344,"vram_estimate_mb":344,"ready_url":null,"ready":null,"http_status":null,"ready_reason":"no ready_url configured","process_match":["blender"],"idle_seconds":600,"eviction_rank":2,"last_activity":null,"lease":null},"godot":{"id":"godot","name":"Godot 4.8 (kiem)","unit":"godot-mcp-kiem.service","host":"local","unit_state":"active","unit_state_reason":null,"main_pid":705853,"processes":[],"vram_mb":0,"vram_estimate_mb":0,"ready_url":"http://127.0.0.1:9080","ready":true,"http_status":401,"ready_reason":null,"process_match":["Godot_v4.8"],"idle_seconds":600,"eviction_rank":3,"last_activity":null,"lease":null},"unity":{"id":"unity","name":"Unity 6.7 MCP server (kvm3; server only, no editor unit yet)","unit":"unity-mcp-kvm3.service","host":"local","unit_state":"active","unit_state_reason":null,"main_pid":1023895,"processes":[],"vram_mb":0,"vram_estimate_mb":0,"ready_url":"http://127.0.0.1:18003/mcp","ready":true,"http_status":406,"ready_reason":null,"process_match":["Unity"],"idle_seconds":600,"eviction_rank":4,"last_activity":null,"lease":null}},"gpus":[{"index":0,"used_mb":2371,"total_mb":12288,"compute_apps_mb":2286,"residual_mb":85},{"index":1,"used_mb":208,"total_mb":16311,"compute_apps_mb":97,"residual_mb":111}],"gpu_residents":[{"pid":903610,"process_name":"frigate.detector:ov","vram_mb":150,"gpu":0,"app":null},{"pid":904011,"process_name":"/usr/lib/ffmpeg/8.0/bin/ffmpeg","vram_mb":356,"gpu":0,"app":null},{"pid":2378982,"process_name":"/opt/unreal-engine/UE_5.9/Engine/Binaries/Linux/UnrealEditor","vram_mb":1436,"gpu":0,"app":"unreal"},{"pid":2988412,"process_name":"/opt/blender/5.3.1/blender","vram_mb":344,"gpu":0,"app":"blender"},{"pid":610857,"process_name":"/opt/unreal-engine/UE_5.9/Engine/Binaries/Linux/UnrealEditor","vram_mb":97,"gpu":1,"app":"unreal"}],"gpu_residual_note":"residual_mb = used_mb - compute_apps_mb (graphics/X/unlisted); includes fixed and transient non-app residents, which are never evicted","errors":[],"slice":"monitor (read-only, slice 2); activity lease, MCP-request observer and eviction are slice 3"}
@@ -327,7 +342,7 @@ What an ensure must decide, per situation:
    state + MainPID, nvidia-smi per PID + live GPU totals/residuals, GET ready probe
    (non-renewing); no lease and no eviction. Done when hermetic tests with fakes pin
    A1–A4/A8 and a live read-only snapshot on aikvm3 matches the table — pinned by
-   `tests/test_app_lifecycle_monitor.py` (63 tests) and the 06:09:10Z snapshot above.
+   `tests/test_app_lifecycle_monitor.py` (68 tests) and the 06:09:10Z snapshot above.
 3. **Activity lease + arbitration (not implemented).** MCP-request observer + TTL; active-lease refusal
    `gpu_busy_app_active`; idle eviction with per-app verified graceful unload (Unreal,
    Blender, Godot; Comfy/engines join the same claim). Done when tests pin

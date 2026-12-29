@@ -675,6 +675,8 @@ tests/
   renew the slice-3 activity lease, and admission reads live `nvidia-smi` totals (the
   per-GPU residual needs the `gpu_uuid` column; fixed Frigate/ffmpeg and transient
   non-app residents are reported, never evicted), not the matrix table's constants.
+  A compute-app row is owned by the first matching registry entry (no double count),
+  and an entry without `process_match` reports `vram_mb: null` (unknown, not 0).
   `CARETAKER_APPS_FILE` is read at call time; unset/blank is unconfigured and the
   example `config/apps.example.json` is never auto-loaded.
 
