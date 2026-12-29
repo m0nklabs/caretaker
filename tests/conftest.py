@@ -193,6 +193,18 @@ def no_basalt_version_probe(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def fresh_app_leases():
+    """The app activity lease store is process-wide and in-memory: a test never
+    inherits another test's lease (touching one app must not make the next
+    monitor test look active)."""
+    from caretaker import apps as apps_mod
+
+    apps_mod.reset_activity_leases()
+    yield
+    apps_mod.reset_activity_leases()
+
+
+@pytest.fixture(autouse=True)
 def isolated_basalt_installation(monkeypatch, tmp_path):
     """No unit test may resolve the basalt defaults against this host's installation.
 

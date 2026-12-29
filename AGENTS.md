@@ -682,6 +682,35 @@ tests/
   and an entry without `process_match` reports `vram_mb: null` (unknown, not 0).
   `CARETAKER_APPS_FILE` is read at call time; unset/blank is unconfigured and the
   example `config/apps.example.json` is never auto-loaded.
+- **App activity lease, observer and `gpu_busy_app_active` (caretaker#108 slice 3a):**
+  activity leases live in memory per caretaker process (`caretaker/apps_lease.py`); a
+  restart clears them. TTL is the entry's `idle_seconds` (unset -> 600 s; `0` is a
+  zero-length lease that is never active); active is strictly
+  `now < last_activity + TTL`; sources are `observer` and `touch`. `GET /apps/status`
+  and every readiness probe only READ leases and never renew one. The optional
+  per-app `observer` registry block is disabled unless present (`enabled` defaults
+  true when present), validates host, port 1..65535 and an absolute http(s)
+  `upstream_url` (no userinfo/fragment), and rejects duplicate enabled `(host, port)`
+  pairs as typed `duplicate_observer_listener` (first entry wins; later entry
+  omitted). `caretaker/apps_observer.py` is an HTTP-only streaming reverse proxy
+  started from `server._lifespan`: it renews BEFORE forwarding except requests
+  carrying `X-Caretaker-Probe: readiness`, preserves `Authorization`, drops
+  hop-by-hop headers, sets Host to the upstream, never parses/logs bodies, returns
+  flat 502 for upstream transport errors and typed 426 for WebSocket/Upgrade.
+  Bind/start failures are non-fatal typed errors in `/apps/status` (API stays 200);
+  observer registry edits need a restart. `POST /apps/<id>/touch` is the explicit
+  renewal (`404 app_not_found` / `400 apps_registry_not_configured`, flat).
+  All four ensure routes (`/ensure`, `/strata/ensure`, `/basalt/ensure`,
+  `/comfy/ensure`) call the shared guard BEFORE any lifecycle action or lock:
+  an active app lease returns flat 409 `gpu_busy_app_active` with `blocking_apps`
+  (app + lease), `caller_action`, `retry_after_seconds` and `Retry-After`; default
+  is immediate refusal. The opt-in `wait_for_app_lease_seconds` query parameter is
+  capped by `CARETAKER_APPS_ACTIVE_WAIT_SECONDS` (read at call time, blank/invalid
+  -> 0) and the remaining TTL (maximum across active apps); the guard sleeps
+  without holding any lock and re-checks; invalid wait values are a flat 400
+  `invalid_wait_for_app_lease_seconds`. Slice 3a does NOT evict, gracefully unload,
+  add `/apps/<id>/ensure|release`, SIGKILL, sudo or touch systemctl; harness MCP URLs
+  are not moved. Regression coverage: `tests/test_app_lease_observer.py`.
 
 ## References
 

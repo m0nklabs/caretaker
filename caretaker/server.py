@@ -34,6 +34,19 @@ answered ``409 {"error": "lifecycle_busy", "message": ..., "holder": ...,
 flight — never an unbounded wait, and never a 200 (caretaker#65). The same answer
 applies to ``/strata/ensure`` and ``/basalt/ensure``, whose cold start unloads
 llama-server first and therefore waits on the same lock.
+
+App activity leases (caretaker#108 slice 3a): ``GET /apps/status`` reports the
+monitor plus each app's in-memory lease and observer state, and
+``POST /apps/<id>/touch`` renews a lease explicitly. Every ensure path
+(``/ensure``, ``/strata/ensure``, ``/basalt/ensure``, ``/comfy/ensure``) first
+checks active app leases. If any app is active the ensure is refused by default
+with ``409 {"error": "gpu_busy_app_active", "message": ..., "blocking_apps":
+[...], "caller_action": ..., "retry_after_seconds": N}`` plus a ``Retry-After``
+header, before any lifecycle action or lock is taken. A caller may opt into a
+bounded wait with the uniform ``wait_for_app_lease_seconds`` query parameter
+(invalid/non-finite/negative -> 400 ``invalid_wait_for_app_lease_seconds``),
+capped by ``CARETAKER_APPS_ACTIVE_WAIT_SECONDS`` (default 0 = refuse
+immediately) and by the remaining lease TTL. No app is ever evicted or stopped.
 """
 
 from __future__ import annotations
@@ -207,6 +220,13 @@ async def _lifespan(app: FastAPI):
     # The basalt idle watcher: a started engine keeps ~14 GB of VRAM until something
     # stops it, and no basalt setting hands memory back on its own.
     await _basalt.init_async()
+    # Optional per-app MCP-request observers (caretaker#108 slice 3a). Disabled
+    # unless a registry entry carries an ``observer`` block; a bind/start
+    # failure is logged and reported in GET /apps/status, never fatal to boot.
+    try:
+        await _apps.start_observers()
+    except Exception as exc:  # noqa: BLE001 — fail-open by design
+        logger.warning("app observers not started: %s", type(exc).__name__)
     armed: Caretaker | None = None
     watchdog_settings = _watchdog_settings()
     if watchdog_settings is not None:
@@ -236,6 +256,10 @@ async def _lifespan(app: FastAPI):
     try:
         yield
     finally:
+        try:
+            await _apps.shutdown_observers()
+        except Exception:
+            logger.exception("app observer shutdown failed")
         if armed is not None:
             try:
                 armed.stop_watchdog()
@@ -426,6 +450,70 @@ def _lifecycle_busy(exc: LifecycleBusyError) -> JSONResponse:
     )
 
 
+def _invalid_app_lease_wait(raw: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        content={
+            "error": "invalid_wait_for_app_lease_seconds",
+            "message": "'wait_for_app_lease_seconds' must be a non-negative finite "
+            "number of seconds",
+            "value": raw,
+        },
+    )
+
+
+def _app_lease_wait(request: Request) -> tuple[float | None, JSONResponse | None]:
+    """Parse the uniform opt-in ``wait_for_app_lease_seconds`` query parameter.
+
+    Absent/blank means ``0`` (no wait: refuse immediately). Anything that is not
+    a finite non-negative number is a typed 400, never a silent clamp.
+    """
+    raw = request.query_params.get("wait_for_app_lease_seconds")
+    if raw is None or not raw.strip():
+        return 0.0, None
+    try:
+        value = float(raw)
+    except ValueError:
+        return None, _invalid_app_lease_wait(raw)
+    if not math.isfinite(value) or value < 0:
+        return None, _invalid_app_lease_wait(raw)
+    return value, None
+
+
+def _gpu_busy_app_active(exc: _apps.AppLeaseBusyError) -> JSONResponse:
+    """Typed refusal for an ensure while an app holds an active activity lease.
+
+    ``409`` because the request is well formed and conflicts with the current
+    device state; nothing was attempted. Flat top-level body: the blocking
+    app(s) with their lease state, a ``caller_action`` and a ``Retry-After``
+    (also in the body as ``retry_after_seconds``). Never a 503, which this API
+    reserves for an operation that ran and failed.
+    """
+    return JSONResponse(
+        status_code=status.HTTP_409_CONFLICT,
+        headers={"Retry-After": str(exc.retry_after_seconds)},
+        content={
+            "error": "gpu_busy_app_active",
+            "message": str(exc),
+            "blocking_apps": exc.blocking_apps,
+            "caller_action": exc.caller_action,
+            "retry_after_seconds": exc.retry_after_seconds,
+        },
+    )
+
+
+async def _guard_app_leases(request: Request) -> JSONResponse | None:
+    """Shared ensure guard: return a typed response when an app lease blocks."""
+    wait, invalid = _app_lease_wait(request)
+    if invalid is not None:
+        return invalid
+    try:
+        await _apps.guard_app_leases(wait)
+    except _apps.AppLeaseBusyError as exc:
+        return _gpu_busy_app_active(exc)
+    return None
+
+
 @app.get("/comfy/status", dependencies=[Depends(require_caretaker_key)])
 async def comfy_status() -> dict:
     """Comfy lifecycle status (idle budget, queue, proxy, commands)."""
@@ -433,8 +521,11 @@ async def comfy_status() -> dict:
 
 
 @app.post("/comfy/ensure", dependencies=[Depends(require_caretaker_key)])
-async def comfy_ensure() -> JSONResponse:
+async def comfy_ensure(request: Request) -> JSONResponse:
     """Start Comfy on demand (the wake proxy also does this transparently)."""
+    blocked = await _guard_app_leases(request)
+    if blocked is not None:
+        return blocked
     ok = await _comfy.start_comfy()
     if not ok:
         # Flat machine-readable body — the repo contract, no "detail" wrapper.
@@ -466,9 +557,41 @@ async def get_status() -> dict:
 # ── App GPU lifecycle monitor — see caretaker/apps.py (caretaker#108 slice 2) ──
 @app.get("/apps/status", dependencies=[Depends(require_caretaker_key)])
 async def apps_status() -> dict:
-    """Read-only app monitor: unit/MainPID, per-PID VRAM, GET readiness, GPU
-    totals/residents (A1-A4, A8). No lease, observer or eviction (slice 3)."""
+    """App monitor + activity lease/observer state: unit/MainPID, per-PID VRAM,
+    GET readiness, GPU totals/residents (A1-A4, A8), lease and observer (A5/A6).
+    Read-only: reading status never renews a lease."""
     return await _apps.status()
+
+
+@app.post("/apps/{app_id}/touch", dependencies=[Depends(require_caretaker_key)])
+async def apps_touch(app_id: str) -> JSONResponse:
+    """Renew one app's activity lease explicitly (source ``touch``).
+
+    The only side effect is the in-memory lease; no probe or lifecycle action
+    runs. Unknown app -> flat 404 ``app_not_found``; unconfigured/unreadable
+    registry -> flat 400 ``apps_registry_not_configured``.
+    """
+    try:
+        return JSONResponse(content=_apps.touch_app(app_id, source="touch"))
+    except _apps.AppRegistryNotConfiguredError as exc:
+        return JSONResponse(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            content={
+                "error": "apps_registry_not_configured",
+                "message": str(exc),
+                "configured": False,
+            },
+        )
+    except _apps.AppNotFoundError as exc:
+        return JSONResponse(
+            status_code=status.HTTP_404_NOT_FOUND,
+            content={
+                "error": "app_not_found",
+                "message": str(exc),
+                "app": exc.app_id,
+                "configured": True,
+            },
+        )
 
 
 # ── TTS engine lifecycle (Windows; on-demand VRAM) — see caretaker/tts.py ──
@@ -554,6 +677,9 @@ async def strata_ensure_route(request: Request) -> JSONResponse:
         if requested is not None and (not isinstance(requested, str) or not requested.strip()):
             return _invalid_request("'model' must be a non-empty string when present")
         model = requested
+    blocked = await _guard_app_leases(request)
+    if blocked is not None:
+        return blocked
     try:
         return JSONResponse(
             content=await _strata.ensure_strata(
@@ -632,6 +758,9 @@ async def basalt_ensure_route(request: Request) -> JSONResponse:
         if requested is not None and not isinstance(requested, str):
             return _invalid_request("'model' must be a string or null")
         model = requested
+    blocked = await _guard_app_leases(request)
+    if blocked is not None:
+        return blocked
     try:
         return JSONResponse(
             content=await _basalt.ensure_basalt(
@@ -697,6 +826,10 @@ async def ensure(request: Request) -> dict:
     # cannot leak a boolean into the args builder (-c True).
     if context_hint is not None and (isinstance(context_hint, bool) or not isinstance(context_hint, int)):
         return _invalid_request("'context_hint' must be an integer or null")
+
+    blocked = await _guard_app_leases(request)
+    if blocked is not None:
+        return blocked
 
     mgr = _manager()
     try:

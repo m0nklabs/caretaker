@@ -1,8 +1,8 @@
-"""Read-only monitor for interactive GPU apps (caretaker#108, slice 2).
+"""Monitor, activity lease and MCP-request observer for interactive GPU apps
+(caretaker#108, slice 2 monitor + slice 3a lease/observer/refusal).
 
 ``GET /apps/status`` reports the app GPU lifecycle matrix snapshot for the JSON
-registry named by ``CARETAKER_APPS_FILE``. This slice is **monitor only**, and
-every probe is read-only:
+registry named by ``CARETAKER_APPS_FILE``. Every monitor probe is read-only:
 
 * A1 unit/host state: ``systemctl is-active <unit>`` and
   ``systemctl show -p MainPID --value <unit>``. Never start/stop/restart, no
@@ -14,9 +14,9 @@ every probe is read-only:
   sum of its owned rows, never a GPU total, and is ``null`` when no
   ``process_match`` pattern is configured.
 * A4 readiness: a plain HTTP **GET** to ``ready_url`` (never POST and never an
-  MCP initialize) carrying ``X-Caretaker-Probe: readiness``. Slice 3's observer
-  must exclude that marker from lease renewal: MCP-over-HTTP also uses GET for
-  SSE, so the method alone cannot distinguish caretaker's probe from client
+  MCP initialize) carrying ``X-Caretaker-Probe: readiness``. The optional MCP
+  observer excludes that marker from lease renewal: MCP-over-HTTP also uses GET
+  for SSE, so the method alone cannot distinguish caretaker's probe from client
   activity. The probe client sets ``trust_env=False`` so environment proxies
   (``HTTP_PROXY``/``ALL_PROXY``) cannot divert a loopback probe and fake a
   proxy answer as readiness. The streamed GET is wrapped in a wall-clock
@@ -32,12 +32,20 @@ every probe is read-only:
   as evictable; admission in a later slice must read these live totals, never
   the matrix document's point-in-time constants.
 
-Deliberately NOT implemented here (slice 3+): activity lease / MCP-request
-observer, ``gpu_busy_app_active``, idle eviction, and any ``POST
-/apps/<id>/{ensure,release,touch}`` route or lifecycle mutation. Per-app
-``last_activity`` and ``lease`` are explicit ``null`` values and the response
-carries a slice note, so a monitor answer cannot be mistaken for the full
-lifecycle.
+Slice 3a adds an **in-memory per-process activity lease** (source ``observer``
+or ``touch``, TTL = the entry's ``idle_seconds``, default 600 s; ``0`` is a
+zero-length lease that is never active), an optional per-app **MCP-request
+observer** (HTTP reverse proxy, disabled unless the entry has an ``observer``
+block) and an **active-lease refusal** on the four ensure paths. A healthy
+monitor probe never renews a lease; only proxied observer requests (minus the
+readiness marker) and ``POST /apps/<id>/touch`` do. Leases are not persisted:
+a caretaker restart clears them.
+
+Deliberately NOT implemented here (slice 3b+): idle eviction, graceful
+unload/save-and-quit, per-app ``ensure``/``release`` adapters and routes,
+SIGKILL, sudo or any ``systemctl start/stop``. App units are never started or
+stopped by this module. The matrix document and README state what slice 3a
+does and does not claim.
 
 Configuration: ``CARETAKER_APPS_FILE`` is read at CALL time (same idiom as the
 ``CARETAKER_COMFY_*`` knobs). Unset or blank means unconfigured: an empty app
@@ -51,10 +59,12 @@ from __future__ import annotations
 import asyncio
 import csv
 import io
+import ipaddress
 import json
 import logging
 import math
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -62,7 +72,11 @@ from urllib.parse import urlparse
 
 import httpx
 
-from . import paths
+from . import apps_observer, paths
+from .apps_lease import (
+    DEFAULT_IDLE_SECONDS,
+    ActivityLeaseStore,
+)
 
 logger = logging.getLogger("caretaker.apps")
 
@@ -98,6 +112,16 @@ _PROBE_REAP_TIMEOUT_S = 1.0
 READINESS_PROBE_HEADER = "X-Caretaker-Probe"
 READINESS_PROBE_HEADER_VALUE = "readiness"
 
+#: Lease TTL used when an entry omits ``idle_seconds`` (documented in the matrix).
+DEFAULT_APP_IDLE_SECONDS = DEFAULT_IDLE_SECONDS
+
+#: Maximum opt-in wait for an active app lease, read at CALL time (env, invalid
+#: or blank -> 0, the default: refuse immediately). A caller requests a wait
+#: with the uniform ``wait_for_app_lease_seconds`` query parameter; the
+#: effective wait is capped by this value and by the remaining lease TTL.
+APPS_ACTIVE_WAIT_ENV = "CARETAKER_APPS_ACTIVE_WAIT_SECONDS"
+DEFAULT_ACTIVE_WAIT_SECONDS = 0.0
+
 # systemd states we report verbatim. Anything else (empty output, a token we do
 # not recognise) becomes ``unknown`` with a reason; never a guess.
 _KNOWN_UNIT_STATES = frozenset(
@@ -114,8 +138,8 @@ _KNOWN_UNIT_STATES = frozenset(
 )
 
 _SLICE_NOTE = (
-    "monitor (read-only, slice 2); activity lease, MCP-request observer and "
-    "eviction are slice 3"
+    "monitor + activity lease and MCP-request observer (slice 3a); eviction "
+    "and graceful unload are slice 3b"
 )
 _GPU_RESIDUAL_NOTE = (
     "residual_mb = used_mb - compute_apps_mb (graphics/X/unlisted); includes "
@@ -152,6 +176,130 @@ def _env_hint() -> str:
         f"(example: {paths.APPS_EXAMPLE_FILE}; recommended live path: "
         f"{paths.APPS_DEFAULT_FILE})"
     )
+
+
+_HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+_OBSERVER_FIELDS = frozenset({"enabled", "listen_host", "listen_port", "upstream_url"})
+
+
+def _valid_listen_host(value: str) -> bool:
+    """A valid IP literal or DNS hostname (no URL, whitespace or port suffix)."""
+    try:
+        ipaddress.ip_address(value)
+        return True
+    except ValueError:
+        pass
+    if not value or len(value) > 253:
+        return False
+    candidate = value.removesuffix(".")
+    labels = candidate.split(".")
+    return bool(labels) and all(_HOST_LABEL_RE.match(label) for label in labels)
+
+
+def _validate_observer_config(
+    label: str,
+    raw: Any,
+    bad: Any,
+) -> dict[str, Any] | None:
+    """Validate one optional per-app ``observer`` block; typed errors on failure."""
+    if not isinstance(raw, dict):
+        bad(
+            "observer",
+            "'observer' must be a JSON object with listen_host, listen_port and "
+            "upstream_url",
+            code="invalid_observer_config",
+        )
+        return None
+    invalid = False
+
+    def obad(field: str, message: str) -> None:
+        nonlocal invalid
+        invalid = True
+        bad(f"observer.{field}", message, code="invalid_observer_config")
+
+    for key in raw:
+        if str(key).startswith("_"):
+            continue
+        if key not in _OBSERVER_FIELDS:
+            obad(
+                str(key),
+                f"unknown observer field {key!r}; allowed: "
+                "enabled, listen_host, listen_port, upstream_url",
+            )
+
+    enabled_raw = raw.get("enabled", True)
+    enabled = True
+    if not isinstance(enabled_raw, bool):
+        obad("enabled", "'observer.enabled' must be a boolean when set")
+    else:
+        enabled = enabled_raw
+
+    listen_host_raw = raw.get("listen_host")
+    listen_host: str | None = None
+    if not isinstance(listen_host_raw, str) or not listen_host_raw.strip():
+        obad("listen_host", "'observer.listen_host' is required and must be a non-empty host")
+    else:
+        candidate = listen_host_raw.strip()
+        if not _valid_listen_host(candidate):
+            obad(
+                "listen_host",
+                f"'observer.listen_host' must be an IP address or hostname, got "
+                f"{candidate!r}",
+            )
+        else:
+            listen_host = candidate
+
+    listen_port_raw = raw.get("listen_port")
+    listen_port: int | None = None
+    if (
+        isinstance(listen_port_raw, bool)
+        or not isinstance(listen_port_raw, int)
+        or not 1 <= listen_port_raw <= 65535
+    ):
+        obad(
+            "listen_port",
+            "'observer.listen_port' is required and must be an integer in 1..65535",
+        )
+    else:
+        listen_port = listen_port_raw
+
+    upstream_raw = raw.get("upstream_url")
+    upstream_url: str | None = None
+    if not isinstance(upstream_raw, str) or not upstream_raw.strip():
+        obad("upstream_url", "'observer.upstream_url' is required and must be an http/https URL")
+    else:
+        candidate = upstream_raw.strip()
+        try:
+            parsed = urlparse(candidate)
+            _ = parsed.port  # raises ValueError for an invalid/overflowing port
+            bad_url = (
+                parsed.scheme.lower() not in ("http", "https")
+                or not parsed.netloc
+                or not parsed.hostname
+                or any(ch.isspace() for ch in candidate)
+                or parsed.username is not None
+                or parsed.password is not None
+                or parsed.fragment != ""
+            )
+        except ValueError:
+            bad_url = True
+        if bad_url:
+            obad(
+                "upstream_url",
+                "'observer.upstream_url' must be an absolute http/https URL without "
+                f"userinfo or fragment, got {candidate!r}",
+            )
+        else:
+            upstream_url = candidate
+
+    if invalid or listen_host is None or listen_port is None or upstream_url is None:
+        return None
+    return {
+        "enabled": enabled,
+        "listen_host": listen_host,
+        "listen_port": listen_port,
+        "upstream_url": upstream_url,
+    }
 
 
 def _validate_entry(
@@ -304,6 +452,11 @@ def _validate_entry(
         else:
             eviction_rank = raw_rank
 
+    observer: dict[str, Any] | None = None
+    raw_observer = entry.get("observer")
+    if raw_observer is not None:
+        observer = _validate_observer_config(label, raw_observer, bad)
+
     if len(errors) != before:
         return None
     return {
@@ -316,6 +469,7 @@ def _validate_entry(
         "vram_mb": vram_mb,
         "idle_seconds": idle_seconds,
         "eviction_rank": eviction_rank,
+        "observer": observer,
     }
 
 
@@ -421,6 +575,7 @@ def load_registry() -> dict[str, Any]:
 
     result["configured"] = True
     apps: dict[str, dict[str, Any]] = result["apps"]
+    observer_listeners: dict[tuple[str, int], str] = {}
     for index, (key, entry) in enumerate(items):
         label = str(key) if key is not None else f"apps[{index}]"
         config = _validate_entry(label, key, entry, errors)
@@ -436,8 +591,344 @@ def load_registry() -> dict[str, Any]:
                 )
             )
             continue
+        observer = config["observer"]
+        if observer is not None and observer["enabled"]:
+            listener = (observer["listen_host"], observer["listen_port"])
+            owner = observer_listeners.get(listener)
+            if owner is not None:
+                errors.append(
+                    _error(
+                        "duplicate_observer_listener",
+                        f"observer listener {listener[0]}:{listener[1]} for app "
+                        f"{app_id!r} is already configured by app {owner!r}; the "
+                        "later entry is ignored",
+                        app=app_id,
+                        owner=owner,
+                        listen_host=listener[0],
+                        listen_port=listener[1],
+                    )
+                )
+                continue
+            observer_listeners[listener] = app_id
         apps[app_id] = config
     return result
+
+
+# ── Activity leases, explicit touch, observer lifecycle and ensure guard (3a) ──
+# The store is in-memory and per caretaker process: a restart clears every lease
+# (nothing is persisted). ``_sleep`` is a seam for the bounded opt-in wait; the
+# store's clock is the single time source so a test can advance both together.
+_lease_store = ActivityLeaseStore()
+_sleep = asyncio.sleep
+
+
+def reset_activity_leases() -> None:
+    """Clear every in-memory lease (used at restart and by test isolation)."""
+    _lease_store.clear()
+
+
+class AppLeaseError(Exception):
+    """Base class for typed app-lease/control errors."""
+
+
+class AppRegistryNotConfiguredError(AppLeaseError):
+    """The app registry is unset/blank or could not be loaded."""
+
+
+class AppNotFoundError(AppLeaseError):
+    """The requested app id is not a valid configured app entry."""
+
+    def __init__(self, app_id: str) -> None:
+        self.app_id = app_id
+        super().__init__(
+            f"app {app_id!r} is not configured in the app registry "
+            "(see GET /apps/status errors)"
+        )
+
+
+class AppLeaseBusyError(AppLeaseError):
+    """A competing ensure found at least one active app activity lease.
+
+    Nothing was attempted: the ensure guard runs before any lifecycle action.
+    """
+
+    def __init__(
+        self,
+        blocking_apps: list[dict[str, Any]],
+        retry_after_seconds: int,
+        caller_action: str,
+    ) -> None:
+        self.blocking_apps = blocking_apps
+        self.retry_after_seconds = retry_after_seconds
+        self.caller_action = caller_action
+        names = ", ".join(str(item["app"]) for item in blocking_apps)
+        super().__init__(
+            f"active activity lease(s) on {names}; refusing the ensure without "
+            "touching the app(s)"
+        )
+
+
+def _iso(epoch: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch))
+
+
+def _format_lease(state: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Public (API) lease shape: UTC timestamps plus TTL/remaining seconds."""
+    if state is None:
+        return None
+    return {
+        "active": bool(state["active"]),
+        "source": state["source"],
+        "renewed_at": _iso(state["renewed_at"]),
+        "expires_at": _iso(state["expires_at"]),
+        "ttl_seconds": state["ttl_seconds"],
+        "remaining_seconds": round(float(state["remaining_seconds"]), 3),
+    }
+
+
+def _app_lease_state(
+    app: dict[str, Any], *, now: float | None = None
+) -> dict[str, Any] | None:
+    """Raw lease state for one configured app under its current TTL."""
+    return _lease_store.state(app["id"], app["idle_seconds"], now=now)
+
+
+def touch_app(app_id: str, source: str = "touch") -> dict[str, Any]:
+    """Renew an app's lease and return its public lease state.
+
+    Raises :class:`AppRegistryNotConfiguredError` when the registry is
+    unconfigured/unreadable and :class:`AppNotFoundError` for an unknown app.
+    Only the lease changes: no probe, lifecycle action or system call runs.
+    """
+    registry = load_registry()
+    if not registry["configured"]:
+        raise AppRegistryNotConfiguredError(
+            "app registry is not configured (CARETAKER_APPS_FILE unset/blank or "
+            "unreadable); see GET /apps/status errors"
+        )
+    app = registry["apps"].get(app_id)
+    if app is None:
+        raise AppNotFoundError(app_id)
+    record = _lease_store.touch(app_id, source=source)
+    state = _app_lease_state(app, now=record.last_activity)
+    return {
+        "ok": True,
+        "app": app_id,
+        "name": app["name"],
+        "last_activity": _iso(record.last_activity),
+        "lease": _format_lease(state),
+    }
+
+
+def active_wait_cap_seconds() -> float:
+    """Maximum opt-in wait for an active app lease, read at CALL time.
+
+    Unset/blank, non-numeric, non-finite (``inf``/``nan``) or negative values
+    mean ``0`` (the default): refuse immediately. A blank/invalid knob never
+    silently becomes an unbounded wait.
+    """
+    raw = os.environ.get(APPS_ACTIVE_WAIT_ENV, "").strip()
+    if not raw:
+        return DEFAULT_ACTIVE_WAIT_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        logger.warning(
+            "invalid %s=%r; using 0 (refuse immediately)", APPS_ACTIVE_WAIT_ENV, raw
+        )
+        return DEFAULT_ACTIVE_WAIT_SECONDS
+    if not math.isfinite(value) or value < 0:
+        logger.warning(
+            "invalid %s=%r; using 0 (refuse immediately)", APPS_ACTIVE_WAIT_ENV, raw
+        )
+        return DEFAULT_ACTIVE_WAIT_SECONDS
+    return value
+
+
+def _active_leases(
+    app_configs: dict[str, dict[str, Any]], *, now: float | None = None
+) -> list[tuple[str, dict[str, Any], dict[str, Any]]]:
+    at = _lease_store.now() if now is None else float(now)
+    active: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+    for app_id, app in app_configs.items():
+        state = _app_lease_state(app, now=at)
+        if state is not None and state["active"]:
+            active.append((app_id, app, state))
+    return active
+
+
+async def guard_app_leases(requested_wait_seconds: float | None = None) -> None:
+    """Refuse an ensure while any configured app holds an active activity lease.
+
+    Must be called by every ensure path **before** any lifecycle action or
+    lifecycle-lock acquisition. No app is ever evicted, stopped or touched.
+
+    The caller opts into a bounded wait with ``requested_wait_seconds`` (the
+    ``wait_for_app_lease_seconds`` query parameter). The effective wait is the
+    minimum of the requested wait, ``CARETAKER_APPS_ACTIVE_WAIT_SECONDS`` and
+    the maximum remaining TTL across active leases (with several active apps,
+    waiting past the last one's expiry cannot help). It sleeps without holding
+    the lease lock or any lifecycle lock, then re-checks. Leases that expire
+    during the wait let the ensure continue; leases still active raise
+    :class:`AppLeaseBusyError` with refreshed ``remaining_seconds``.
+
+    Known limits: a lease renewed concurrently *after* the final check can
+    still race the ensure (no lock is held across the check and the lifecycle
+    action), and a caretaker restart clears all leases (so an app can be treated
+    as idle). Neither limit ever causes an eviction or kill here.
+    """
+    try:
+        requested = (
+            0.0 if requested_wait_seconds is None else float(requested_wait_seconds)
+        )
+    except (TypeError, ValueError):
+        requested = 0.0
+    if not math.isfinite(requested) or requested < 0:
+        requested = 0.0
+    app_configs = load_registry()["apps"]
+    if not app_configs:
+        return
+    active = _active_leases(app_configs)
+    if not active:
+        return
+    cap = active_wait_cap_seconds()
+    max_remaining = max(float(state["remaining_seconds"]) for _, _, state in active)
+    effective = min(requested, cap, max_remaining)
+    if effective > 0:
+        deadline = _lease_store.now() + effective
+        while True:
+            active = _active_leases(app_configs)
+            if not active:
+                return
+            budget_left = deadline - _lease_store.now()
+            if budget_left <= 0:
+                break
+            max_remaining = max(
+                float(state["remaining_seconds"]) for _, _, state in active
+            )
+            step = min(budget_left, max_remaining)
+            if step <= 0:
+                break
+            await _sleep(step)
+        active = _active_leases(app_configs)
+        if not active:
+            return
+    blocking_apps = [
+        {
+            "app": app_id,
+            "name": app["name"],
+            "lease": _format_lease(state),
+        }
+        for app_id, app, state in active
+    ]
+    retry_after = max(
+        1,
+        math.ceil(
+            max(float(item["lease"]["remaining_seconds"]) for item in blocking_apps)
+        ),
+    )
+    caller_action = (
+        "wait for the active app lease to expire and retry, or pass the "
+        "wait_for_app_lease_seconds query parameter (bounded by "
+        f"{APPS_ACTIVE_WAIT_ENV}, default 0) to wait"
+    )
+    raise AppLeaseBusyError(blocking_apps, retry_after, caller_action)
+
+
+async def _renew_observer_lease(app_id: str) -> None:
+    """Observer callback: renew one app's lease with source ``observer``."""
+    try:
+        touch_app(app_id, source="observer")
+    except Exception as exc:  # noqa: BLE001 - never block app traffic
+        logger.warning(
+            "apps: observer lease renewal skipped for %s (%s)",
+            app_id,
+            type(exc).__name__,
+        )
+
+
+def _observer_specs(registry: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    specs: dict[str, dict[str, Any]] = {}
+    for app_id, app in registry["apps"].items():
+        observer = app["observer"]
+        if observer is not None and observer["enabled"]:
+            specs[app_id] = {
+                "listen_host": observer["listen_host"],
+                "listen_port": observer["listen_port"],
+                "upstream_url": observer["upstream_url"],
+            }
+    return specs
+
+
+async def start_observers() -> None:
+    """Start one observer per enabled registry entry (from the lifespan).
+
+    A bind/start failure is logged and reported per app in ``/apps/status``
+    (typed error); caretaker keeps serving. Registry edits need a restart to
+    add/remove listeners. Never raises.
+    """
+    try:
+        registry = load_registry()
+        await apps_observer.observer_manager.start_all(
+            _observer_specs(registry),
+            renew=_renew_observer_lease,
+            readiness_header=READINESS_PROBE_HEADER,
+            readiness_value=READINESS_PROBE_HEADER_VALUE,
+        )
+    except Exception as exc:  # noqa: BLE001 - observer startup never crashes API
+        logger.warning(
+            "apps: observer startup failed; continuing without observers (%s)",
+            type(exc).__name__,
+        )
+
+
+async def shutdown_observers() -> None:
+    """Stop every observer listener (lifespan shutdown); never raises."""
+    try:
+        await apps_observer.observer_manager.shutdown()
+    except Exception as exc:  # noqa: BLE001 - shutdown never crashes API
+        logger.warning(
+            "apps: observer shutdown failed (%s)", type(exc).__name__
+        )
+
+
+def _observer_status(
+    app: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Per-app observer state for ``/apps/status`` plus its typed error (if any)."""
+    config = app["observer"]
+    runtime = apps_observer.observer_manager.state(app["id"])
+    if config is None and runtime is None:
+        return (
+            {
+                "configured": False,
+                "enabled": False,
+                "running": False,
+                "listen_host": None,
+                "listen_port": None,
+                "listen": None,
+                "upstream_url": None,
+                "error": None,
+            },
+            None,
+        )
+    listen_host = runtime["listen_host"] if runtime is not None else config["listen_host"]
+    listen_port = runtime["listen_port"] if runtime is not None else config["listen_port"]
+    upstream_url = runtime["upstream_url"] if runtime is not None else config["upstream_url"]
+    error = runtime["error"] if runtime is not None else None
+    return (
+        {
+            "configured": config is not None,
+            "enabled": bool(config is not None and config["enabled"]),
+            "running": bool(runtime is not None and runtime["running"]),
+            "listen_host": listen_host,
+            "listen_port": listen_port,
+            "listen": f"{listen_host}:{listen_port}",
+            "upstream_url": upstream_url,
+            "error": error,
+        },
+        error,
+    )
 
 
 async def _discard_child(proc: Any) -> None:
@@ -853,7 +1344,7 @@ async def _probe_app(app: dict[str, Any]) -> dict[str, Any]:
 
 
 async def status() -> dict[str, Any]:
-    """Return the read-only app monitor snapshot (A1-A4, A8; no lease/eviction)."""
+    """Return the app status snapshot (A1-A6, A8; leases read, never renewed)."""
     registry = load_registry()
     app_configs: dict[str, dict[str, Any]] = registry["apps"]
     errors: list[dict[str, Any]] = list(registry["errors"])
@@ -913,11 +1404,15 @@ async def status() -> dict[str, Any]:
             gpu["compute_apps_mb"] = attributed
             gpu["residual_mb"] = gpu["used_mb"] - attributed
 
+    now_at_end = _lease_store.now()
     apps_state: dict[str, dict[str, Any]] = {}
     for (app_id, app), probe in zip(app_configs.items(), app_probes, strict=True):
         unit_res = probe["unit"]
         ready_res = probe["ready"]
         errors.extend(unit_res["errors"])
+        observer_state, observer_error = _observer_status(app)
+        if observer_error is not None:
+            errors.append(dict(observer_error))
         # Same ownership decision as gpu_residents[].app: each row belongs to
         # at most one app (the first registry entry whose process_match selects
         # it), so overlapping patterns cannot be summed into two apps' VRAM.
@@ -941,6 +1436,14 @@ async def status() -> dict[str, Any]:
             if compute_ok and app["process_match"]
             else None
         )
+        # Reading a lease is never a renewal: the monitor/readiness probes are
+        # excluded from activity. A lease record survives expiry as a visible
+        # inactive state until the clock/TTL no longer covers it.
+        lease_record = _lease_store.record(app_id)
+        last_activity = (
+            _iso(lease_record.last_activity) if lease_record is not None else None
+        )
+        lease_state = _format_lease(_app_lease_state(app, now=now_at_end))
         apps_state[app_id] = {
             "id": app["id"],
             "name": app["name"],
@@ -959,13 +1462,14 @@ async def status() -> dict[str, Any]:
             "process_match": list(app["process_match"]),
             "idle_seconds": app["idle_seconds"],
             "eviction_rank": app["eviction_rank"],
-            "last_activity": None,
-            "lease": None,
+            "last_activity": last_activity,
+            "lease": lease_state,
+            "observer": observer_state,
         }
 
     return {
         "ok": True,
-        "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "at": _iso(now_at_end),
         "configured": registry["configured"],
         "registry_file": registry["path"],
         "apps": apps_state,
