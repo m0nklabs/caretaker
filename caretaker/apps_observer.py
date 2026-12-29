@@ -72,6 +72,9 @@ _UPSTREAM_CONNECT_TIMEOUT_S = 5.0
 #: with a typed 413 instead of buffering without bound.
 _REQUEST_BODY_BUFFER_MAX_BYTES = 64 * 1024 * 1024
 _SHUTDOWN_TIMEOUT_S = 5.0
+#: Per-listener uvicorn graceful-shutdown cap: an open stream is cancelled at
+#: this bound instead of waiting indefinitely for uvicorn's default (none).
+_GRACEFUL_SHUTDOWN_TIMEOUT_S = 1.0
 _LISTEN_BACKLOG = 2048
 _JSON_CONTENT_TYPE = b"application/json"
 
@@ -237,6 +240,35 @@ class _RequestBody:
             with contextlib.suppress(BaseException):
                 await task
         self._task = None
+
+
+async def _next_response_chunk(
+    stream_iter: AsyncIterator[bytes], disconnected: asyncio.Event
+) -> tuple[bool, bytes | None]:
+    """Race the next raw upstream chunk against the client-disconnect event.
+
+    Returns ``(True, None)`` when the client is gone, or ``(False, None)`` at
+    end-of-stream. Both candidate tasks are cancelled and drained on every exit
+    so a cancel of this coroutine cannot leave a pending ``__anext__`` behind.
+    """
+    chunk_task = asyncio.create_task(stream_iter.__anext__())
+    stop_task = asyncio.create_task(disconnected.wait())
+    try:
+        done, _pending = await asyncio.wait(
+            {chunk_task, stop_task}, return_when=asyncio.FIRST_COMPLETED
+        )
+        if stop_task in done:
+            return True, None
+        try:
+            return False, chunk_task.result()
+        except StopAsyncIteration:
+            return False, None
+    finally:
+        for task in (chunk_task, stop_task):
+            if not task.done():
+                task.cancel()
+            with contextlib.suppress(BaseException):
+                await task
 
 
 class AppObserver:
@@ -489,8 +521,14 @@ class AppObserver:
             )
             started = True
             raw_stream = response.aiter_raw()
+            stream_iter = raw_stream.__aiter__()
             try:
-                async for chunk in raw_stream:
+                while True:
+                    disconnected, chunk = await _next_response_chunk(
+                        stream_iter, body.disconnected
+                    )
+                    if disconnected or chunk is None:
+                        break
                     if chunk:
                         await send(
                             {
@@ -509,9 +547,10 @@ class AppObserver:
                 )
             finally:
                 # Close the upstream byte iterator too: on a client disconnect
-                # (send raising) the loop exits before the upstream finishes,
-                # and a generator-backed stream must run its finally immediately
-                # rather than whenever it is garbage-collected.
+                # (the next-chunk race or send raising) the loop exits before
+                # the upstream finishes, and a generator-backed stream must run
+                # its finally immediately rather than whenever it is
+                # garbage-collected.
                 with contextlib.suppress(Exception):
                     await raw_stream.aclose()
             with contextlib.suppress(Exception):
@@ -629,6 +668,7 @@ def _start_observer_server(
         date_header=False,
         proxy_headers=False,
         timeout_keep_alive=5,
+        timeout_graceful_shutdown=_GRACEFUL_SHUTDOWN_TIMEOUT_S,
     )
     server = _NoSignalServer(config)
     task = asyncio.create_task(server.serve(sockets=[sock]))
@@ -770,39 +810,57 @@ class ObserverManager:
             }
             task.add_done_callback(lambda t, a=app_id: self._task_done(a, t))
 
+    async def _shutdown_one(
+        self, app_id: str, state: dict[str, Any]
+    ) -> None:
+        server = state.get("server")
+        task = state.get("task")
+        sock = state.get("socket")
+        if server is not None:
+            with contextlib.suppress(Exception):
+                server.should_exit = True
+        if task is not None:
+            try:
+                await asyncio.wait_for(
+                    asyncio.shield(task), timeout=_SHUTDOWN_TIMEOUT_S
+                )
+            except TimeoutError:
+                task.cancel()
+                with contextlib.suppress(BaseException):
+                    await task
+            except asyncio.CancelledError:
+                if not task.done():
+                    task.cancel()
+                raise
+            except BaseException as exc:  # noqa: BLE001 - shutdown never crashes
+                logger.warning(
+                    "apps observer: listener for %s did not stop cleanly (%s)",
+                    app_id,
+                    type(exc).__name__,
+                )
+        if sock is not None:
+            with contextlib.suppress(Exception):
+                sock.close()
+
     async def shutdown(self) -> None:
-        """Stop every observer listener and clear runtime state (idempotent)."""
+        """Stop all observer listeners concurrently and clear runtime state."""
         states = list(self._states.items())
         self._states.clear()
-        for app_id, state in states:
-            server = state.get("server")
-            task = state.get("task")
-            sock = state.get("socket")
-            if server is not None:
-                with contextlib.suppress(Exception):
-                    server.should_exit = True
-            if task is not None:
-                try:
-                    await asyncio.wait_for(
-                        asyncio.shield(task), timeout=_SHUTDOWN_TIMEOUT_S
-                    )
-                except TimeoutError:
+        if not states:
+            return
+        tasks = [
+            asyncio.create_task(self._shutdown_one(app_id, state))
+            for app_id, state in states
+        ]
+        try:
+            await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                if not task.done():
                     task.cancel()
-                    with contextlib.suppress(BaseException):
-                        await task
-                except asyncio.CancelledError:
-                    if not task.done():
-                        task.cancel()
-                    raise
-                except BaseException as exc:  # noqa: BLE001 - shutdown never crashes
-                    logger.warning(
-                        "apps observer: listener for %s did not stop cleanly (%s)",
-                        app_id,
-                        type(exc).__name__,
-                    )
-            if sock is not None:
-                with contextlib.suppress(Exception):
-                    sock.close()
+            with contextlib.suppress(BaseException):
+                await asyncio.gather(*tasks, return_exceptions=True)
+            raise
 
 
 #: One manager per caretaker process; the lifespan starts/stops it from the

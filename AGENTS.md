@@ -694,7 +694,12 @@ tests/
   true when present), validates host, port 1..65535 and an absolute http(s)
   `upstream_url` (no userinfo/fragment), and rejects duplicate enabled `(host, port)`
   pairs as typed `duplicate_observer_listener` (first entry wins; later entry
-  omitted). `caretaker/apps_observer.py` is an HTTP-only streaming reverse proxy
+  omitted). `observer.listen_host` is loopback-only by default (loopback IPs and
+  `localhost`); any other address is typed `observer_non_loopback_not_allowed`
+  unless the block sets `allow_non_loopback: true` (boolean, default false) —
+  the observer has no auth of its own and renews before upstream auth, so a
+  non-loopback bind needs that explicit opt-in.
+  `caretaker/apps_observer.py` is an HTTP-only streaming reverse proxy
   started from `server._lifespan`: it renews BEFORE forwarding except requests
   carrying `X-Caretaker-Probe` with caretaker's per-process random readiness
   token (exact match; the old public `readiness` literal is forgeable and must
@@ -707,7 +712,10 @@ tests/
   explicit `touch` route still validates. The request-body pump queues without
   blocking (a bounded body queue hid `http.disconnect` behind a stalled
   upstream) and caps queued bytes (exceeding it returns typed 413
-  `app_observer_request_body_too_large`).
+  `app_observer_request_body_too_large`). While streaming, the next-chunk wait
+  races `body.disconnected`, so a client disconnect with an idle upstream closes
+  the raw response stream; observer shutdown is concurrent with a 1 s uvicorn
+  graceful-shutdown timeout so open SSE streams cannot stall teardown.
   Bind/start failures are non-fatal typed errors in `/apps/status` (API stays 200);
   observer registry edits need a restart. `POST /apps/<id>/touch` is the explicit
   renewal (`404 app_not_found` / `400 apps_registry_not_configured`, flat).

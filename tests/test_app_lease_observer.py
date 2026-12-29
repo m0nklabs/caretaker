@@ -1,10 +1,11 @@
 """Activity lease, MCP-request observer and active-lease refusal (caretaker#108 3a).
 
 Hermetic pins: leases use an injected clock, observer forwarding uses
-``httpx.MockTransport``/direct ASGI calls (no sockets), observer listener
-startup uses injected bind/server seams, and the four ensure routes are called
+``httpx.MockTransport``/direct ASGI calls, observer listener startup uses
+injected bind/server seams (one shutdown test uses a test-owned loopback SSE
+listener registered with ``io_guard``), and the four ensure routes are called
 over ``httpx.ASGITransport`` with engine functions mocked. The autouse
-``io_guard`` fails closed on any real process/network I/O.
+``io_guard`` fails closed on any other real process/network I/O.
 
 Pinned here:
 
@@ -12,11 +13,13 @@ Pinned here:
   active, expiry, no persistence across a reset), typed ``touch`` errors and the
   flat ``POST /apps/<id>/touch`` route; status/probes never renew a lease;
 * the optional observer registry block (valid host/port/absolute http(s)
-  upstream, duplicate ``(host, port)`` typed rejection, disabled by default),
+  upstream, loopback-only default with explicit ``allow_non_loopback`` opt-in,
+  duplicate ``(host, port)`` typed rejection, disabled by default),
   the HTTP reverse proxy (method/path/query, header pass-through and hop-by-hop
   drop, Host rewrite, streaming request/response/SSE, upstream 502, readiness
-  marker exclusion, renewal-before-forward, 426 upgrade gap, client disconnect),
-  and non-fatal bind failures reported in ``/apps/status``;
+  marker exclusion, renewal-before-forward, 426 upgrade gap, client disconnect
+  including an idle upstream stream), bounded observer shutdown with an open
+  stream, and non-fatal bind failures reported in ``/apps/status``;
 * the shared active-lease refusal on ``/ensure``, ``/strata/ensure``,
   ``/basalt/ensure`` and ``/comfy/ensure``: flat 409 ``gpu_busy_app_active``
   with blocking app + lease state + ``caller_action`` + ``Retry-After`` and zero
@@ -30,7 +33,9 @@ Pinned here:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
+import time
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -490,7 +495,9 @@ async def test_status_reports_configured_observer_not_started(
 
 
 # ------------------------------------------------------------ observer config
-@pytest.mark.parametrize("host", ["127.0.0.1", "::1", "localhost", "0.0.0.0", "app.internal", "127.0.0.1."])
+@pytest.mark.parametrize(
+    "host", ["127.0.0.1", "127.0.0.2", "::1", "localhost", "localhost.", "127.0.0.1."]
+)
 def test_observer_valid_listen_hosts(monkeypatch, tmp_path, host):
     _configure_one(
         monkeypatch,
@@ -508,6 +515,37 @@ def test_observer_valid_listen_hosts(monkeypatch, tmp_path, host):
         "listen_host": host,
         "listen_port": 19080,
         "upstream_url": "http://127.0.0.1:9080",
+        "allow_non_loopback": False,
+    }
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "::", "app.internal"])
+def test_observer_non_loopback_listen_host_requires_opt_in(monkeypatch, tmp_path, host):
+    observer = {
+        "listen_host": host,
+        "listen_port": 19080,
+        "upstream_url": "http://127.0.0.1:9080",
+    }
+    _configure_one(monkeypatch, tmp_path, observer=observer)
+    result = apps_mod.load_registry()
+    assert result["apps"] == {}
+    error = next(
+        e for e in result["errors"] if e["error"] == "observer_non_loopback_not_allowed"
+    )
+    assert error["app"] == "alpha"
+    assert error["field"] == "observer.listen_host"
+
+    _configure_one(
+        monkeypatch, tmp_path, observer={**observer, "allow_non_loopback": True}
+    )
+    result = apps_mod.load_registry()
+    assert result["errors"] == []
+    assert result["apps"]["alpha"]["observer"] == {
+        "enabled": True,
+        "listen_host": host,
+        "listen_port": 19080,
+        "upstream_url": "http://127.0.0.1:9080",
+        "allow_non_loopback": True,
     }
 
 
@@ -536,6 +574,7 @@ def test_observer_valid_listen_hosts(monkeypatch, tmp_path, host):
         ({"listen_host": "127.0.0.1", "listen_port": 19080, "upstream_url": "http://127.0.0.1:99999"}, "observer.upstream_url"),
         ({"listen_host": "127.0.0.1", "listen_port": 19080, "upstream_url": "http://127.0.0.1:9080/#frag"}, "observer.upstream_url"),
         ({"listen_host": "127.0.0.1", "listen_port": 19080, "upstream_url": "http://127.0.0.1:9080", "enabled": "yes"}, "observer.enabled"),
+        ({"listen_host": "127.0.0.1", "listen_port": 19080, "upstream_url": "http://127.0.0.1:9080", "allow_non_loopback": "yes"}, "observer.allow_non_loopback"),
         ({"listen_host": "127.0.0.1", "listen_port": 19080, "upstream_url": "http://127.0.0.1:9080", "typo": 1}, "observer.typo"),
     ],
 )
@@ -1070,6 +1109,53 @@ async def test_observer_client_disconnect_closes_upstream_response_stream():
     assert messages[-1]["more_body"] is False
 
 
+async def test_observer_client_disconnect_closes_idle_upstream_response_stream():
+    """A disconnect while the upstream SSE stream is silent must not wait for a
+    chunk or upstream close (review finding: disconnect leak)."""
+    harness = _ObserverHarness()
+    first_body_sent = asyncio.Event()
+
+    class _SilentStream(httpx.AsyncByteStream):
+        def __init__(self) -> None:
+            self.closed = False
+
+        async def __aiter__(self):
+            yield b"data: 1\n\n"
+            await asyncio.Event().wait()
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    upstream_stream = _SilentStream()
+    harness.handler = lambda request: httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        stream=upstream_stream,
+    )
+    saw_request = False
+
+    async def receive() -> dict[str, Any]:
+        nonlocal saw_request
+        if not saw_request:
+            saw_request = True
+            return {"type": "http.request", "body": b"", "more_body": False}
+        await first_body_sent.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: dict[str, Any]) -> None:
+        if message["type"] == "http.response.body" and message.get("body"):
+            first_body_sent.set()
+
+    messages = await asyncio.wait_for(
+        _asgi_call(harness.observer(), receive_impl=receive, send_impl=send),
+        timeout=2.0,
+    )
+    assert upstream_stream.closed is True
+    assert harness.renew_calls == ["alpha"]
+    assert messages[-1]["type"] == "http.response.body"
+    assert messages[-1]["more_body"] is False
+
+
 async def test_observer_disconnect_not_blocked_by_request_body_backpressure():
     """A stalled upstream + >8 queued upload chunks must not hide http.disconnect
     (review finding 5)."""
@@ -1367,6 +1453,91 @@ async def test_observer_start_success_shutdown_and_status_running(
     await apps_mod.shutdown_observers()
     assert fake_socket.closed is True
     assert apps_observer.observer_manager.state("alpha") is None
+
+
+async def test_observer_shutdown_with_open_stream_is_bounded(
+    monkeypatch, tmp_path, allow_test_listener
+):
+    """An open SSE stream must not make observer shutdown wait indefinitely."""
+    upstream_headers_sent = asyncio.Event()
+    upstream_closed = asyncio.Event()
+
+    async def sse_handler(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        try:
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: text/event-stream\r\n"
+                b"Transfer-Encoding: chunked\r\n\r\n"
+                b"9\r\ndata: 1\n\n\r\n"
+            )
+            await writer.drain()
+            upstream_headers_sent.set()
+            await reader.read()
+        except (asyncio.IncompleteReadError, ConnectionError, OSError):
+            pass
+        finally:
+            writer.close()
+            with contextlib.suppress(Exception):
+                await writer.wait_closed()
+            upstream_closed.set()
+
+    upstream = await asyncio.start_server(sse_handler, "127.0.0.1", 0)
+    allow_test_listener(upstream)
+    upstream_port = upstream.sockets[0].getsockname()[1]
+    observer_port: int | None = None
+    real_bind = apps_observer._bind_socket
+
+    def bind(host: str, port: int):
+        nonlocal observer_port
+        sock = real_bind(host, 0)
+        observer_port = sock.getsockname()[1]
+        allow_test_listener(SimpleNamespace(sockets=(sock,)))
+        return sock
+
+    monkeypatch.setattr(apps_observer, "_bind_socket", bind)
+    _configure_one(
+        monkeypatch,
+        tmp_path,
+        unit="alpha.service",
+        observer={
+            "listen_host": "127.0.0.1",
+            "listen_port": 19080,
+            "upstream_url": f"http://127.0.0.1:{upstream_port}",
+        },
+    )
+    await apps_mod.start_observers()
+    assert observer_port is not None
+    client_reader, client_writer = await asyncio.open_connection(
+        "127.0.0.1", observer_port
+    )
+    try:
+        client_writer.write(
+            b"GET /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        )
+        await client_writer.drain()
+        received = b""
+        while b"data: 1" not in received:
+            chunk = await asyncio.wait_for(client_reader.read(4096), timeout=3.0)
+            assert chunk
+            received += chunk
+        await asyncio.wait_for(upstream_headers_sent.wait(), timeout=1.0)
+
+        started = time.monotonic()
+        await asyncio.wait_for(
+            apps_observer.observer_manager.shutdown(), timeout=3.0
+        )
+        elapsed = time.monotonic() - started
+        assert elapsed < 2.5
+    finally:
+        client_writer.close()
+        with contextlib.suppress(Exception):
+            await client_writer.wait_closed()
+        upstream.close()
+        await upstream.wait_closed()
+    await asyncio.wait_for(upstream_closed.wait(), timeout=1.0)
 
 
 async def test_observer_renewal_uses_startup_ttl_without_registry_read(

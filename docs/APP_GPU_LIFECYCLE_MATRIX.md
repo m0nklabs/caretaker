@@ -291,16 +291,25 @@ top-level `_observer_example` metadata (with `enabled: false`); no host-local
   "enabled": true,
   "listen_host": "127.0.0.1",
   "listen_port": 19080,
-  "upstream_url": "http://127.0.0.1:9080"
+  "upstream_url": "http://127.0.0.1:9080",
+  "allow_non_loopback": false
 }
 ```
 
-Registry validation (typed `invalid_observer_config` entry errors, entry omitted;
-`observer.enabled` defaults to `true` when the block is present):
+Registry validation (entry omitted; most errors are typed `invalid_observer_config`,
+while a non-loopback bind without opt-in is the distinct typed
+`observer_non_loopback_not_allowed`; `observer.enabled` defaults to `true` when the
+block is present):
 
 - `listen_host`: required non-empty IP literal or DNS hostname (no URL, whitespace,
-  port suffix or path). Loopback is recommended but not enforced; the bind address is
-  configuration.
+  port suffix or path). **Loopback by default:** only loopback IP literals
+  (`127.0.0.0/8`, `::1`) and the name `localhost` (with optional trailing dot) are
+  accepted. Any other address (`0.0.0.0`, `::`, a LAN hostname, ...) is rejected with
+  typed `observer_non_loopback_not_allowed` (field `observer.listen_host`) unless the
+  same observer block sets `"allow_non_loopback": true` (boolean, default `false`).
+  The observer renews a lease before upstream auth and adds no auth of its own, so
+  binding beyond loopback without an explicit opt-in would expose a loopback-only
+  upstream and let any reachable peer pin the app lease with repeated requests.
 - `listen_port`: required integer in **1..65535** (bools/floats/strings rejected).
 - `upstream_url`: required **absolute http/https** URL with a host; userinfo
   (`user:pass@`) and fragments are rejected so a secret cannot be embedded or logged.
@@ -320,7 +329,9 @@ failure (or server-start failure) is logged and recorded as a typed
 `observer.error` plus top-level `errors`) while the API keeps answering 200; caretaker
 never crashes because an observer cannot bind. Registry edits (add/remove/change an
 observer) need a caretaker restart to change listeners; `/apps/status` reports the
-live runtime listener plus configured/enabled state.
+live runtime listener plus configured/enabled state. Observer shutdown is concurrent
+and each listener's uvicorn graceful-shutdown timeout is capped at 1 s, so an open
+SSE stream is cancelled and teardown is bounded instead of waiting indefinitely.
 
 Proxy behaviour (a thin HTTP reverse proxy, not a protocol inspector):
 
@@ -352,8 +363,10 @@ Proxy behaviour (a thin HTTP reverse proxy, not a protocol inspector):
 - Upstream transport error before response headers -> flat `502
   {"error": "app_observer_upstream_error", "message": "upstream request failed",
   "app": "<id>"}`, no upstream exception text or credential in the body/log. A client
-  disconnect before response headers cancels the upstream send; a disconnect while
-  streaming closes the upstream response stream.
+  disconnect before response headers cancels the upstream send. While streaming, the
+  wait for the next upstream chunk races the client-disconnect event, so a disconnect
+  while the upstream stream is idle closes the upstream response stream immediately
+  instead of waiting for another chunk or upstream close.
 - **WebSocket/HTTP Upgrade is a known gap:** it is not proxied. An HTTP Upgrade
   request (or WebSocket scope with the uvicorn denial extension) receives a typed
   `426` flat JSON `{"error": "app_observer_upgrade_not_supported", ...}`; without the

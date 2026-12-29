@@ -187,7 +187,9 @@ def _env_hint() -> str:
 
 
 _HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
-_OBSERVER_FIELDS = frozenset({"enabled", "listen_host", "listen_port", "upstream_url"})
+_OBSERVER_FIELDS = frozenset(
+    {"enabled", "listen_host", "listen_port", "upstream_url", "allow_non_loopback"}
+)
 
 
 def _valid_listen_host(value: str) -> bool:
@@ -202,6 +204,15 @@ def _valid_listen_host(value: str) -> bool:
     candidate = value.removesuffix(".")
     labels = candidate.split(".")
     return bool(labels) and all(_HOST_LABEL_RE.match(label) for label in labels)
+
+
+def _is_loopback_listen_host(value: str) -> bool:
+    """Loopback IP literal or ``localhost``; no DNS lookup or alias resolution."""
+    candidate = value.removesuffix(".")
+    try:
+        return ipaddress.ip_address(candidate).is_loopback
+    except ValueError:
+        return candidate.lower() == "localhost"
 
 
 def _validate_observer_config(
@@ -220,10 +231,12 @@ def _validate_observer_config(
         return None
     invalid = False
 
-    def obad(field: str, message: str) -> None:
+    def obad(
+        field: str, message: str, *, code: str = "invalid_observer_config"
+    ) -> None:
         nonlocal invalid
         invalid = True
-        bad(f"observer.{field}", message, code="invalid_observer_config")
+        bad(f"observer.{field}", message, code=code)
 
     for key in raw:
         if str(key).startswith("_"):
@@ -232,7 +245,7 @@ def _validate_observer_config(
             obad(
                 str(key),
                 f"unknown observer field {key!r}; allowed: "
-                "enabled, listen_host, listen_port, upstream_url",
+                "enabled, listen_host, listen_port, upstream_url, allow_non_loopback",
             )
 
     enabled_raw = raw.get("enabled", True)
@@ -241,6 +254,16 @@ def _validate_observer_config(
         obad("enabled", "'observer.enabled' must be a boolean when set")
     else:
         enabled = enabled_raw
+
+    allow_non_loopback_raw = raw.get("allow_non_loopback", False)
+    allow_non_loopback = False
+    if not isinstance(allow_non_loopback_raw, bool):
+        obad(
+            "allow_non_loopback",
+            "'observer.allow_non_loopback' must be a boolean when set",
+        )
+    else:
+        allow_non_loopback = allow_non_loopback_raw
 
     listen_host_raw = raw.get("listen_host")
     listen_host: str | None = None
@@ -256,6 +279,14 @@ def _validate_observer_config(
             )
         else:
             listen_host = candidate
+            if not _is_loopback_listen_host(candidate) and not allow_non_loopback:
+                obad(
+                    "listen_host",
+                    "'observer.listen_host' may bind a non-loopback address only "
+                    "with 'observer.allow_non_loopback': true; got "
+                    f"{candidate!r}",
+                    code="observer_non_loopback_not_allowed",
+                )
 
     listen_port_raw = raw.get("listen_port")
     listen_port: int | None = None
@@ -307,6 +338,7 @@ def _validate_observer_config(
         "listen_host": listen_host,
         "listen_port": listen_port,
         "upstream_url": upstream_url,
+        "allow_non_loopback": allow_non_loopback,
     }
 
 

@@ -52,8 +52,13 @@ registry cannot disable it (only unset/blank `CARETAKER_APPS_FILE` short-circuit
 The optional per-app MCP-request observer (`observer` block in the registry,
 disabled by default, documented in the example) is an HTTP-only reverse proxy;
 WebSocket upgrades are refused with 426 and bind failures are non-fatal typed
-errors in `/apps/status`. Observer renewal touches the store with the startup
-TTL (no per-request registry read). Idle eviction, graceful unload/save-and-quit,
+errors in `/apps/status`. Its `listen_host` is loopback-only by default
+(`127.0.0.0/8`, `::1`, `localhost`); a non-loopback address requires
+`"allow_non_loopback": true` and is otherwise rejected with typed
+`observer_non_loopback_not_allowed`. Observer renewal touches the store with the
+startup TTL (no per-request registry read); a client disconnect while streaming
+closes an idle upstream stream, and shutdown is bounded (1 s graceful timeout,
+concurrent listeners). Idle eviction, graceful unload/save-and-quit,
 per-app ensure/release routes and `systemctl start/stop` are **slice 3b+** and are
 not implemented.
 
