@@ -113,10 +113,11 @@ Legend (planned notation for the slice 2 test tables; not yet used in the tables
    still active, the ensure returns the same typed refusal `gpu_busy_app_active`.
    **409 is the contract fit** because `caretaker/server.py` already
    returns 409 for `lifecycle_busy`, `strata_engine_running` and
-   `basalt_engine_running` (`_lifecycle_busy` docstring and `HTTP_409_CONFLICT`,
-   server.py:395-425): a 409 means the request was well formed and conflicts with the
-   current device state, nothing was attempted; 503 stays reserved for an operation
-   that ran and failed. The new refusal code and its Guardian mapping are slice-3
+   `basalt_engine_running` (the `_engine_holds_the_gpu` and `_lifecycle_busy`
+   conflict helpers in `caretaker/server.py`, both returning `HTTP_409_CONFLICT`): a
+   409 means the request was well formed and conflicts with the current device state,
+   nothing was attempted; 503 stays reserved for an operation that ran and failed.
+   The new refusal code and its Guardian mapping are slice-3
    items: Guardian's `ensure()` today recognises only the `strata_start_conflict`
    code and treats any other 409 as `CaretakerUnavailable(status_code=409)`. An
    active-lease app is never evicted.
