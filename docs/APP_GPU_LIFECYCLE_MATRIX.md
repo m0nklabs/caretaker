@@ -54,7 +54,7 @@ Four properties, all observed rather than assumed:
 | Frigate + ffmpeg | docker (Frigate) + system ffmpeg | resident 4+ days | — | 150 + 356 MiB GPU0 — **never touched** |
 | Windows game PCs (winpc101 / winpc245) | `studio-launch-service` (`127.0.0.1:8650`, allow-listed SSH+PowerShell scripts) and SSH tunnels `127.0.0.1:18000` → winpc245 UE MCP, `:18002` → winpc101, `:9876` → winpc245 Blender | outside this host | tunnels | — |
 
-Two measured details that are easily lost in an inventory:
+Measured details that are easily lost in an inventory:
 
 - **Blender has two process classes.** The long-lived GUI is `blender-mcp.service`;
   short-lived `blender --background --factory-startup --python scripts/...` runs exist
@@ -62,6 +62,17 @@ Two measured details that are easily lost in an inventory:
   managed apps: count their VRAM in the arithmetic, but never evict them as apps.
 - **Godot's ~1.1 GB is RSS, not VRAM.** Its per-PID VRAM is not measured yet; slice 2
   measures it. All figures in this table are point-in-time snapshots, not budgets.
+- **GPU0's measured 3321 MiB is not fully accounted for by the rows above.** The rows
+  sum to 2286 MiB (Unreal 1436 + Blender 344 + Frigate/ffmpeg 506). At 01:00Z the
+  remaining ~1035 MiB was a transient unmanaged Chromium GPU process (937 MiB,
+  Playwright's `chrome --type=gpu-process` under
+  `/home/gamedev/.cache/ms-playwright/chromium-1255/chrome-linux64/`, PID 1771332)
+  plus ~98 MiB unlisted graphics/X overhead. Re-measured at 01:35Z with Chromium
+  gone: GPU0 used 2370 MiB = 2286 + ~84 MiB graphics/X (GPU1's 14,704 MiB `basalt`
+  process at 01:35Z is on the other card and outside this GPU0 arithmetic). Transient
+  unmanaged GPU consumers such as Playwright Chromium are not apps: count their live
+  VRAM, never evict them as an app. Slice 2 identifies and tracks the remainder, and
+  admission must read live `nvidia-smi` totals rather than these table constants.
 
 ## Observables (columns of state that must end correctly)
 
@@ -76,7 +87,7 @@ Per-app state that `GET /apps/status` must report and that the lifecycle tests p
 | A5 | activity lease | last MCP request timestamp per app; lease valid for `idle_seconds` |
 | A6 | lease source | MCP-request observer only; caretaker's own probe is excluded |
 | A7 | graceful unload evidence | saved-all / quit acknowledged by the app, or a typed refusal when unsaved changes are detected |
-| A8 | fixed residents | Frigate + ffmpeg VRAM (506 MiB GPU0 measured) counted as a constant floor |
+| A8 | fixed residents and live totals | Frigate + ffmpeg VRAM (506 MiB GPU0 measured) counted as a constant floor; admission reads live `nvidia-smi` totals, transient unmanaged consumers included |
 
 Legend (planned notation for the slice 2 test tables; not yet used in the tables below):
 `=1` exactly one unit/PID · `→0` must be zero · `armed` lease timestamp set ·
@@ -127,8 +138,11 @@ Legend (planned notation for the slice 2 test tables; not yet used in the tables
    start the engine. A failed graceful unload refuses the ensure (same conflict family
    as `strata_engine_stop_failed`; exact code fixed in slice 3) and leaves the app
    running: **never SIGKILL unsaved work, never start the engine on top of the app.**
-4. **Fixed residents are a constant.** Frigate + ffmpeg (506 MiB GPU0 measured) are
-   counted in every VRAM arithmetic and are never evicted.
+4. **Fixed residents are a constant, not the whole arithmetic.** Frigate + ffmpeg
+   (506 MiB GPU0 measured) are counted in every VRAM arithmetic and are never evicted.
+   Admission reads live `nvidia-smi` totals, so transient unmanaged consumers (e.g. a
+   Playwright Chromium GPU process) are counted as they exist and are never evicted
+   as apps.
 5. **Eviction priority is configuration.** The operator sets the per-app order
    (`CARETAKER_APP_<ID>_EVICTION_RANK` or the `apps:` registry), never hardcoded in the
    module.
@@ -145,7 +159,7 @@ What an ensure must decide, per situation:
 | app holds an active lease | refuse by default; caller may opt into a bounded wait ≤ remaining lease TTL; never evict | 409 `gpu_busy_app_active`, body names the app, lease state and caller action; wait expiry returns the same refusal |
 | app idle (lease expired, no MCP activity > `idle_seconds`) | graceful unload → verify per-PID VRAM freed → start | `release()` evidence (A7) then VRAM baseline check (A3) before the engine starts |
 | graceful unload failed | refuse; leave the app running | typed refusal naming app + failed step; app PID and VRAM unchanged, never SIGKILL |
-| fixed residents (Frigate + ffmpeg) | count, never evict | constant 506 MiB GPU0 in the arithmetic |
+| fixed residents (Frigate + ffmpeg) | count, never evict; live `nvidia-smi` totals for the rest | constant 506 MiB GPU0 floor; transient unmanaged consumers counted live, never evicted |
 | nothing else holds the GPU | normal start | existing engine/Comfy path unchanged |
 
 ## Code shape
