@@ -105,9 +105,13 @@ Legend (planned notation for the slice 2 test tables; not yet used in the tables
    One lifecycle owner, no second controller.
 2. **Active lease → typed refusal, never kill.** A per-app lease is armed by MCP
    requests on the app's endpoint and stays valid for `idle_seconds` TTL. While a lease
-   is active, a competing ensure gets a typed refusal `gpu_busy_app_active` (flat
-   top-level error body, naming the app and its lease state) or waits a bounded
-   lifecycle wait. **409 is the contract fit** because `caretaker/server.py` already
+   is active, a competing ensure refuses by default with a typed refusal
+   `gpu_busy_app_active` (flat top-level error body, naming the app and its lease
+   state); a caller may opt into a bounded wait instead, capped at the remaining lease
+   TTL and configured by `CARETAKER_APPS_ACTIVE_WAIT_SECONDS` (name fixed in slice 3;
+   default `0` = refuse immediately, no wait). If the wait expires while the lease is
+   still active, the ensure returns the same typed refusal `gpu_busy_app_active`.
+   **409 is the contract fit** because `caretaker/server.py` already
    returns 409 for `lifecycle_busy`, `strata_engine_running` and
    `basalt_engine_running` (`_lifecycle_busy` docstring and `HTTP_409_CONFLICT`,
    server.py:395-425): a 409 means the request was well formed and conflicts with the
@@ -137,7 +141,7 @@ What an ensure must decide, per situation:
 
 | ensure finds | decision | result / evidence |
 | --- | --- | --- |
-| app holds an active lease | refuse or bounded wait; never evict | 409 `gpu_busy_app_active`, body names the app, lease state and caller action |
+| app holds an active lease | refuse by default; caller may opt into a bounded wait ≤ remaining lease TTL; never evict | 409 `gpu_busy_app_active`, body names the app, lease state and caller action; wait expiry returns the same refusal |
 | app idle (lease expired, no MCP activity > `idle_seconds`) | graceful unload → verify per-PID VRAM freed → start | `release()` evidence (A7) then VRAM baseline check (A3) before the engine starts |
 | graceful unload failed | refuse; leave the app running | typed refusal naming app + failed step; app PID and VRAM unchanged, never SIGKILL |
 | fixed residents (Frigate + ffmpeg) | count, never evict | constant 506 MiB GPU0 in the arithmetic |
@@ -190,7 +194,8 @@ What an ensure must decide, per situation:
 3. **Activity lease + arbitration.** MCP-request observer + TTL; active-lease refusal
    `gpu_busy_app_active`; idle eviction with per-app verified graceful unload (Unreal,
    Blender, Godot; Comfy/engines join the same claim). Done when tests pin
-   probe-does-not-renew, active refusal, bounded wait, eviction order, and
+   probe-does-not-renew, active refusal, the opt-in bounded wait (default refuse, wait
+   capped at the remaining TTL), eviction order, and
    failed-unload-refuses; one live app cycle is verified; harness MCP URLs are updated
    if the observer moves the ports.
 4. **Unity editor unit + adapter; Godot adapter.** Add the Unity editor systemd unit
