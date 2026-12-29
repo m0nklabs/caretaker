@@ -668,6 +668,14 @@ class ObserverManager:
                 type(exc).__name__,
             )
             state["running"] = False
+            # uvicorn's serve() does not run shutdown() when startup() raises,
+            # so a socket already bound by _bind_socket would stay in LISTEN
+            # with no acceptor (and block a rebind) until caretaker exits.
+            sock = state.get("socket")
+            if sock is not None:
+                with contextlib.suppress(Exception):
+                    sock.close()
+                state["socket"] = None
             state["error"] = _error(
                 "observer_task_failed",
                 "observer listener task exited unexpectedly: "

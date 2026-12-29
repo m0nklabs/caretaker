@@ -1268,6 +1268,58 @@ async def test_observer_start_failure_is_non_fatal_typed(monkeypatch, tmp_path, 
     await apps_mod.shutdown_observers()
 
 
+async def test_observer_listener_task_failure_after_start_closes_socket(
+    monkeypatch, tmp_path
+):
+    """A task that raises after start_all() bound the socket must close it."""
+    _configure_one(
+        monkeypatch,
+        tmp_path,
+        unit="alpha.service",
+        observer={
+            "listen_host": "127.0.0.1",
+            "listen_port": 19080,
+            "upstream_url": "http://127.0.0.1:9080",
+        },
+    )
+    fake_socket = _FakeSocket()
+    fake_server = _FakeServer()
+    started = asyncio.Event()
+    release = asyncio.Event()
+    tasks: list[asyncio.Task[None]] = []
+
+    async def failing_listener() -> None:
+        started.set()
+        await release.wait()
+        raise RuntimeError("uvicorn startup failed after bind")
+
+    def start_server(asgi_app, sock, *, host: str, port: int):
+        assert sock is fake_socket
+        task = asyncio.create_task(failing_listener())
+        tasks.append(task)
+        return task, fake_server
+
+    monkeypatch.setattr(apps_observer, "_bind_socket", lambda host, port: fake_socket)
+    monkeypatch.setattr(apps_observer, "_start_observer_server", start_server)
+    await apps_mod.start_observers()
+    assert tasks and fake_socket.closed is False
+    await started.wait()
+    release.set()
+    with pytest.raises(RuntimeError):
+        await tasks[0]
+    for _ in range(10):
+        if fake_socket.closed:
+            break
+        await asyncio.sleep(0)
+    assert fake_socket.closed is True
+    assert apps_observer.observer_manager._states["alpha"]["socket"] is None
+    state = apps_observer.observer_manager.state("alpha")
+    assert state is not None
+    assert state["running"] is False
+    assert state["error"]["error"] == "observer_task_failed"
+    await apps_mod.shutdown_observers()
+
+
 async def test_observer_start_success_shutdown_and_status_running(
     monkeypatch, tmp_path, probes
 ):
