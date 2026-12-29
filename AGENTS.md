@@ -674,7 +674,8 @@ tests/
   initialize, `systemctl start/stop`/sudo or eviction. A readiness GET must carry
   `X-Caretaker-Probe: readiness` (the slice-3 observer excludes that marker; MCP SSE
   also uses GET), must never renew the activity lease, and is wall-clock bounded by
-  `asyncio.timeout`; admission reads live `nvidia-smi` totals (the
+  `asyncio.timeout`; its client sets `trust_env=False` so env proxies cannot fake
+  readiness; admission reads live `nvidia-smi` totals (the
   per-GPU residual needs the `gpu_uuid` column; fixed Frigate/ffmpeg and transient
   non-app residents are reported, never evicted), not the matrix table's constants.
   A compute-app row is owned by the first matching registry entry (no double count),

@@ -17,7 +17,9 @@ every probe is read-only:
   MCP initialize) carrying ``X-Caretaker-Probe: readiness``. Slice 3's observer
   must exclude that marker from lease renewal: MCP-over-HTTP also uses GET for
   SSE, so the method alone cannot distinguish caretaker's probe from client
-  activity. The streamed GET is wrapped in a wall-clock
+  activity. The probe client sets ``trust_env=False`` so environment proxies
+  (``HTTP_PROXY``/``ALL_PROXY``) cannot divert a loopback probe and fake a
+  proxy answer as readiness. The streamed GET is wrapped in a wall-clock
   ``asyncio.timeout(_READY_PROBE_TIMEOUT_S)``, not merely httpx's per-operation
   timeout. Any HTTP status means the endpoint answered; connection error,
   timeout or wall-clock expiry is ``ready: false`` with a reason; no
@@ -384,8 +386,21 @@ def load_registry() -> dict[str, Any]:
 
     # Canonical shape is {"apps": {...}} (object keyed by app id, or a list of
     # entries carrying "id"). A bare object map of id -> entry is accepted too;
-    # "_"-prefixed top-level metadata keys are ignored in both forms.
+    # "_"-prefixed top-level metadata keys are ignored in both forms. In the
+    # {"apps": ...} form any other non-"_" top-level key is a typed
+    # "unexpected_registry_key" error (never silently dropped); in the bare map
+    # form every non-"_" key is an entry and gets entry validation.
     if "apps" in data:
+        for stray in (k for k in data if k != "apps" and not str(k).startswith("_")):
+            errors.append(
+                _error(
+                    "unexpected_registry_key",
+                    f"stray top-level key {stray!r} in {path}; only 'apps' and "
+                    "'_'-prefixed metadata keys are allowed alongside it",
+                    key=stray,
+                    path=str(path),
+                )
+            )
         raw_apps = data["apps"]
         if isinstance(raw_apps, dict):
             items: list[tuple[str | None, Any]] = [(str(k), v) for k, v in raw_apps.items()]
@@ -605,8 +620,16 @@ async def _probe_unit(unit: str, app_id: str) -> dict[str, Any]:
 
 
 def _http_client(timeout_s: float) -> httpx.AsyncClient:
-    """Readiness probe client factory (a hermetic-test seam; the call stays GET)."""
-    return httpx.AsyncClient(timeout=timeout_s, follow_redirects=False)
+    """Readiness probe client factory (a hermetic-test seam; the call stays GET).
+
+    ``trust_env=False`` ignores ``HTTP_PROXY``/``ALL_PROXY`` and friends: the
+    probe is a direct connection to ``ready_url``. A proxy reply of 407/502 would
+    otherwise count as "the endpoint answered" and report an app ready while its
+    endpoint is not listening.
+    """
+    return httpx.AsyncClient(
+        timeout=timeout_s, follow_redirects=False, trust_env=False
+    )
 
 
 async def _probe_ready(ready_url: str | None) -> dict[str, Any]:

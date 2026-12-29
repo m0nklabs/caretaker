@@ -539,6 +539,59 @@ def test_bare_id_keyed_registry_and_metadata_key_are_accepted(monkeypatch, tmp_p
     assert set(result["apps"]) == {"alpha"}
 
 
+@pytest.mark.asyncio
+async def test_stray_top_level_key_in_apps_shape_is_a_typed_error(
+    monkeypatch, tmp_path, probes
+):
+    script, http = probes
+    path = _write_registry(
+        tmp_path,
+        {
+            "_meta": "allowed metadata",
+            "stray": 1,
+            "apps": {"alpha": _entry(unit="alpha.service")},
+        },
+    )
+    monkeypatch.setenv(apps_mod.APPS_FILE_ENV, str(path))
+    result = apps_mod.load_registry()
+    assert result["configured"] is True
+    assert set(result["apps"]) == {"alpha"}
+    assert result["apps"]["alpha"]["unit"] == "alpha.service"
+    stray = [e for e in result["errors"] if e["error"] == "unexpected_registry_key"]
+    assert len(stray) == 1
+    assert stray[0]["key"] == "stray"
+    assert all(e.get("key") != "_meta" for e in result["errors"])
+    script.set_unit("alpha.service", main_pid="123")
+    monkeypatch.setenv("CARETAKER_KEY", "test-secret")
+    response = await _route_get("/apps/status", AUTH)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["configured"] is True
+    assert set(body["apps"]) == {"alpha"}
+    assert [e["error"] for e in body["errors"]] == ["unexpected_registry_key"]
+    assert body["errors"][0]["key"] == "stray"
+    assert http.requests == []
+
+
+def test_bare_map_keeps_validating_non_metadata_keys_as_entries(
+    monkeypatch, tmp_path
+):
+    path = _write_registry(
+        tmp_path,
+        {
+            "_meta": "allowed metadata",
+            "alpha": _entry(unit="alpha.service"),
+            "stray": 1,
+        },
+    )
+    monkeypatch.setenv(apps_mod.APPS_FILE_ENV, str(path))
+    result = apps_mod.load_registry()
+    assert result["configured"] is True
+    assert set(result["apps"]) == {"alpha"}
+    assert ("invalid_app_entry", "stray", "entry") in _codes(result)
+    assert all(e["error"] != "unexpected_registry_key" for e in result["errors"])
+
+
 def test_minimal_entry_defaults(monkeypatch, tmp_path):
     path = _write_registry(
         tmp_path, {"apps": {"minimal": {"unit": "minimal.service"}}}
@@ -1115,6 +1168,36 @@ async def test_a4_hanging_probe_is_wall_clock_bounded(monkeypatch, tmp_path, pro
     assert "TimeoutError" in reason or "timeout" in reason.lower()
     assert http.requests == [("GET", url)]
     assert http.probe_headers == ["readiness"]
+
+
+@pytest.mark.asyncio
+async def test_readiness_probe_ignores_env_proxies(monkeypatch):
+    url = "http://127.0.0.1:18001/mcp"
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("ALL_PROXY", "http://127.0.0.1:9")
+    seen: list[tuple[str, str, str | None]] = []
+    seen_kwargs: dict[str, Any] = {}
+    real_client = httpx.AsyncClient
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(
+            (request.method, str(request.url), request.headers.get("X-Caretaker-Probe"))
+        )
+        return httpx.Response(401)
+
+    def factory(**kwargs: Any) -> httpx.AsyncClient:
+        seen_kwargs.update(kwargs)
+        return real_client(transport=httpx.MockTransport(handler), **kwargs)
+
+    # Exercise the production `_http_client` constructor while intercepting the
+    # transport: a dead env proxy must not divert the request away from ready_url.
+    monkeypatch.setattr(apps_mod.httpx, "AsyncClient", factory)
+    result = await apps_mod._probe_ready(url)
+    assert seen_kwargs.get("trust_env") is False
+    assert seen_kwargs.get("follow_redirects") is False
+    assert result == {"ready": True, "http_status": 401, "ready_reason": None}
+    assert seen == [("GET", url, "readiness")]
 
 
 # --------------------------------------------------------- A8 live GPU arithmetic

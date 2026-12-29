@@ -108,7 +108,11 @@ brackets and invalid IPv6 literals) and an unresolvable `~user` in the registry 
 are caught and reported as typed errors (the literal path then yields
 `apps_file_not_found`), never an HTTP 500. Unparseable JSON — including an integer
 over CPython's `int_max_str_digits` limit and deeply nested JSON — is a typed
-`apps_file_invalid_json` error, never a crashed snapshot.
+`apps_file_invalid_json` error, never a crashed snapshot. In the canonical
+`{"apps": {...}}` form, any other non-`_` top-level key is reported as a typed
+`unexpected_registry_key` error rather than silently dropped (valid entries still
+report); `_`-prefixed metadata keys are ignored in both forms, while the bare
+id-keyed map keeps validating every non-`_` key as an entry.
 
 **Probes.**
 
@@ -136,7 +140,9 @@ over CPython's `int_max_str_digits` limit and deeply nested JSON — is a typed
   for SSE and the method alone cannot distinguish caretaker's probe from client
   activity. The streamed GET is wrapped in a wall-clock
   `asyncio.timeout(_READY_PROBE_TIMEOUT_S)` total deadline (httpx's timeout is only
-  per operation, so a trickling endpoint cannot hold the status call open). Any HTTP
+  per operation, so a trickling endpoint cannot hold the status call open), and its
+  client sets `trust_env=False` so `HTTP_PROXY`/`ALL_PROXY` cannot divert the probe
+  and fake a proxy 407/502 as readiness. Any HTTP
   status means the endpoint answered (`ready: true`, `http_status` recorded) —
   401/405/406 are normal for an unauthenticated GET on an alive MCP surface; a
   connection error, timeout or wall-clock expiry is `ready: false` with a reason; an
@@ -350,7 +356,7 @@ What an ensure must decide, per situation:
    state + MainPID, nvidia-smi per PID + live GPU totals/residuals, GET ready probe
    (non-renewing); no lease and no eviction. Done when hermetic tests with fakes pin
    A1–A4/A8 and a live read-only snapshot on aikvm3 matches the table — pinned by
-   `tests/test_app_lifecycle_monitor.py` (71 tests) and the 06:09:10Z snapshot above.
+   `tests/test_app_lifecycle_monitor.py` (74 tests) and the 06:09:10Z snapshot above.
 3. **Activity lease + arbitration (not implemented).** MCP-request observer + TTL; active-lease refusal
    `gpu_busy_app_active`; idle eviction with per-app verified graceful unload (Unreal,
    Blender, Godot; Comfy/engines join the same claim). Done when tests pin
