@@ -1049,18 +1049,56 @@ async def test_missing_process_match_reports_unknown_vram_not_zero(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("gpu_totals", "compute_apps", "probe"),
+    ("gpu_totals", "compute_apps", "probe", "expected_error"),
     [
-        (_ok("0, GPU-A, lots, 12288\n"), _ok(""), "gpus"),
-        (_ok("not, enough, columns\n"), _ok(""), "gpus"),
-        (_ok("0, GPU-A, 0, 12288\n"), _ok("1, TestApp, 5\n"), "compute_apps"),
-        (_ok("0, GPU-A, 0, 12288\n"), _ok("1, TestApp, lots, GPU-A\n"), "compute_apps"),
-        (_ok("0, GPU-A, 0, 12288\n"), _ok("bad-pid, TestApp, 5, GPU-A\n"), "compute_apps"),
-        (_ok("0, GPU-A, 0, 12288\n"), _ok("1, TestApp, 5, \n"), "compute_apps"),
+        (_ok("0, GPU-A, lots, 12288\n"), _ok(""), "gpus", "nvidia_smi_parse_error"),
+        (
+            _ok("not, enough, columns\n"),
+            _ok(""),
+            "gpus",
+            "nvidia_smi_parse_error",
+        ),
+        (_ok(""), _ok(""), "gpus", "nvidia_smi_no_gpus"),
+        (
+            _ok("0, GPU-A, 0, 12288\n1, GPU-A, 0, 12288\n"),
+            _ok(""),
+            "gpus",
+            "nvidia_smi_parse_error",
+        ),
+        (
+            _ok("0, GPU-A, 0, 12288\n0, GPU-B, 0, 12288\n"),
+            _ok(""),
+            "gpus",
+            "nvidia_smi_parse_error",
+        ),
+        (
+            _ok("0, GPU-A, 0, 12288\n"),
+            _ok("1, TestApp, 5\n"),
+            "compute_apps",
+            "nvidia_smi_parse_error",
+        ),
+        (
+            _ok("0, GPU-A, 0, 12288\n"),
+            _ok("1, TestApp, lots, GPU-A\n"),
+            "compute_apps",
+            "nvidia_smi_parse_error",
+        ),
+        (
+            _ok("0, GPU-A, 0, 12288\n"),
+            _ok("bad-pid, TestApp, 5, GPU-A\n"),
+            "compute_apps",
+            "nvidia_smi_parse_error",
+        ),
+        (
+            _ok("0, GPU-A, 0, 12288\n"),
+            _ok("1, TestApp, 5, \n"),
+            "compute_apps",
+            "nvidia_smi_parse_error",
+        ),
     ],
 )
-async def test_malformed_nvidia_smi_output_is_a_typed_parse_error(
-    monkeypatch, tmp_path, probes, gpu_totals, compute_apps, probe
+async def test_malformed_nvidia_smi_output_is_a_typed_error(
+    monkeypatch, tmp_path, probes, gpu_totals, compute_apps, probe, expected_error
 ):
     script, _http = probes
     _configure_one(monkeypatch, tmp_path, unit="alpha.service", process_match=["TestApp"])
@@ -1069,7 +1107,7 @@ async def test_malformed_nvidia_smi_output_is_a_typed_parse_error(
     script.compute_apps = compute_apps
     snapshot = await apps_mod.status()
     assert any(
-        e["error"] == "nvidia_smi_parse_error" and e.get("probe") == probe
+        e["error"] == expected_error and e.get("probe") == probe
         for e in snapshot["errors"]
     )
     if probe == "compute_apps":
@@ -1078,6 +1116,24 @@ async def test_malformed_nvidia_smi_output_is_a_typed_parse_error(
         assert snapshot["gpus"][0]["residual_mb"] is None
     else:
         assert snapshot["gpus"] == []
+
+
+@pytest.mark.asyncio
+async def test_empty_compute_apps_output_is_valid_empty(
+    monkeypatch, tmp_path, probes
+):
+    script, _http = probes
+    _configure_one(monkeypatch, tmp_path, unit="alpha.service", process_match=["TestApp"])
+    script.set_unit("alpha.service", main_pid="100")
+    script.gpu_totals = _ok("0, GPU-A, 500, 12288\n")
+    script.compute_apps = _ok("")  # empty resident list is valid, not an error
+    snapshot = await apps_mod.status()
+    assert snapshot["errors"] == []
+    assert snapshot["gpu_residents"] == []
+    assert snapshot["apps"]["alpha"]["processes"] == []
+    assert snapshot["apps"]["alpha"]["vram_mb"] == 0  # process_match configured
+    assert snapshot["gpus"][0]["compute_apps_mb"] == 0
+    assert snapshot["gpus"][0]["residual_mb"] == 500
 
 
 # ----------------------------------------------------------------- A4 readiness
