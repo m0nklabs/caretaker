@@ -39,8 +39,9 @@ Slice 2 (the read-only monitor) is implemented: `caretaker/apps.py` serves
 `GET /apps/status` from the JSON registry named by `CARETAKER_APPS_FILE` (unset/blank
 means unconfigured; the tracked example [config/apps.example.json](config/apps.example.json)
 is never auto-loaded), reporting unit state + MainPID, per-PID VRAM, a non-renewing
-HTTP GET readiness probe and live GPU totals/residents. The MCP-request activity
-lease, observer and eviction remain slice 3+ and are not implemented.
+HTTP GET readiness probe (marked `X-Caretaker-Probe: readiness`) and live GPU
+totals/residents. The MCP-request activity lease, observer and eviction remain slice
+3+ and are not implemented.
 
 ## Development checks
 

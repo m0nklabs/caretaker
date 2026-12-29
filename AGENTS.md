@@ -671,8 +671,10 @@ tests/
 - **App monitor probes are read-only and totals are live (caretaker#108 slice 2):**
   `GET /apps/status` (`caretaker/apps.py`) may only run `systemctl is-active`/`show`,
   read-only `nvidia-smi` queries and HTTP **GET** readiness probes — never POST/MCP
-  initialize, `systemctl start/stop`/sudo or eviction. A readiness GET must never
-  renew the slice-3 activity lease, and admission reads live `nvidia-smi` totals (the
+  initialize, `systemctl start/stop`/sudo or eviction. A readiness GET must carry
+  `X-Caretaker-Probe: readiness` (the slice-3 observer excludes that marker; MCP SSE
+  also uses GET), must never renew the activity lease, and is wall-clock bounded by
+  `asyncio.timeout`; admission reads live `nvidia-smi` totals (the
   per-GPU residual needs the `gpu_uuid` column; fixed Frigate/ffmpeg and transient
   non-app residents are reported, never evicted), not the matrix table's constants.
   A compute-app row is owned by the first matching registry entry (no double count),

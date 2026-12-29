@@ -9,13 +9,18 @@ every probe is read-only:
   sudo, no shell.
 * A2 process identity: the unit's MainPID plus the app/GPU PIDs matched from
   ``nvidia-smi`` by the app's ``process_match`` substrings.
-* A3 per-PID VRAM: every compute-app row is reported per PID; an app's
-  ``vram_mb`` is the sum of the rows its ``process_match`` selects, never a GPU
-  total.
+* A3 per-PID VRAM: every compute-app row is reported per PID and owned by at
+  most one app (first matching registry entry); an app's ``vram_mb`` is the
+  sum of its owned rows, never a GPU total, and is ``null`` when no
+  ``process_match`` pattern is configured.
 * A4 readiness: a plain HTTP **GET** to ``ready_url`` (never POST and never an
-  MCP initialize), so it can never be mistaken for — or, once slice 3 observes
-  requests, renew — activity. Any HTTP status means the endpoint answered;
-  connection error or timeout is ``ready: false`` with a reason; no
+  MCP initialize) carrying ``X-Caretaker-Probe: readiness``. Slice 3's observer
+  must exclude that marker from lease renewal: MCP-over-HTTP also uses GET for
+  SSE, so the method alone cannot distinguish caretaker's probe from client
+  activity. The streamed GET is wrapped in a wall-clock
+  ``asyncio.timeout(_READY_PROBE_TIMEOUT_S)``, not merely httpx's per-operation
+  timeout. Any HTTP status means the endpoint answered; connection error,
+  timeout or wall-clock expiry is ``ready: false`` with a reason; no
   ``ready_url`` is ``ready: null``.
 * A8 live GPU totals and the full compute-app resident list (fixed residents
   such as Frigate + ffmpeg and transient consumers such as Playwright Chromium
@@ -84,6 +89,12 @@ _UNIT_PROBE_TIMEOUT_S = 5.0
 _NVIDIA_PROBE_TIMEOUT_S = 5.0
 _READY_PROBE_TIMEOUT_S = 3.0
 _PROBE_REAP_TIMEOUT_S = 1.0
+
+# Identifies caretaker's own readiness probe. Slice 3's observer must exclude
+# this marker from lease renewal: MCP-over-HTTP also uses GET for SSE, so the
+# method alone does not distinguish the probe from client activity.
+READINESS_PROBE_HEADER = "X-Caretaker-Probe"
+READINESS_PROBE_HEADER_VALUE = "readiness"
 
 # systemd states we report verbatim. Anything else (empty output, a token we do
 # not recognise) becomes ``unknown`` with a reason; never a guess.
@@ -347,7 +358,11 @@ def load_registry() -> dict[str, Any]:
         return result
     try:
         data = json.loads(text)
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
+        # ``JSONDecodeError`` is a ``ValueError``; an integer over CPython's
+        # ``int_max_str_digits`` limit raises plain ValueError and deeply nested
+        # JSON raises RecursionError. Both are a typed invalid-JSON error, not
+        # a crashed snapshot.
         errors.append(
             _error(
                 "apps_file_invalid_json",
@@ -595,13 +610,18 @@ def _http_client(timeout_s: float) -> httpx.AsyncClient:
 
 
 async def _probe_ready(ready_url: str | None) -> dict[str, Any]:
-    """Read-only readiness probe: plain HTTP GET, headers only, bounded timeout.
+    """Read-only readiness probe: GET only, headers only, wall-clock bounded.
 
-    MUST stay GET. A POST (or an MCP ``initialize``) could be indistinguishable
-    from real work and would renew the activity lease once slice 3 adds the
-    observer; the monitor probe must never do that. Any HTTP status counts as
-    "the endpoint answered" — 401/405/406 are normal for unauthenticated GETs
-    to an alive MCP surface — and only a transport failure or timeout is
+    MUST stay GET and MUST carry ``X-Caretaker-Probe: readiness``. A POST (or an
+    MCP ``initialize``) could be indistinguishable from real work and would
+    renew the activity lease once slice 3 adds the observer; MCP-over-HTTP also
+    uses GET for SSE, so the explicit marker (not the method alone) lets that
+    observer exclude caretaker's own probe from lease renewal. httpx's timeout
+    is per operation (connect/read/write/pool), so the streamed GET is wrapped
+    in ``asyncio.timeout(_READY_PROBE_TIMEOUT_S)`` for a total deadline; a
+    trickling endpoint cannot hold the status call open. Any HTTP status counts
+    as "the endpoint answered" — 401/405/406 are normal for unauthenticated
+    GETs to an alive MCP surface — and only a transport failure or timeout is
     unreachable. The body is never read or parsed.
     """
     if not ready_url:
@@ -612,8 +632,13 @@ async def _probe_ready(ready_url: str | None) -> dict[str, Any]:
         }
     try:
         async with (
+            asyncio.timeout(_READY_PROBE_TIMEOUT_S),
             _http_client(_READY_PROBE_TIMEOUT_S) as client,
-            client.stream("GET", ready_url) as response,
+            client.stream(
+                "GET",
+                ready_url,
+                headers={READINESS_PROBE_HEADER: READINESS_PROBE_HEADER_VALUE},
+            ) as response,
         ):
             status_code = response.status_code
     except Exception as exc:  # noqa: BLE001 — unreachable is a valid status

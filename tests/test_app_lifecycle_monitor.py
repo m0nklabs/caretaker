@@ -8,14 +8,16 @@ in ``tests/conftest.py`` fails closed on any real process/network I/O.
 Pinned here:
 
 * registry ``CARETAKER_APPS_FILE`` read at call time, unset/blank unconfigured
-  and never auto-loading the tracked example; missing/malformed JSON or an
-  invalid entry is a typed error while valid entries still report;
+  and never auto-loading the tracked example; missing/malformed JSON
+  (oversized integers and deep nesting included) or an invalid entry is a typed
+  error while valid entries still report;
 * A1 unit state + MainPID, including timeout/failure -> ``unknown`` with reason;
 * A2/A3 per-PID matching (Blender GUI vs ``--background`` rows as far as
   nvidia-smi pid/process_name data allows) and per-app VRAM as the sum of
   matched rows, never a GPU total; nvidia-smi failure -> ``vram_mb: null``;
 * A4 readiness is a GET (never POST), any HTTP status answers, transport
-  failure/timeout is unreachable with a reason, unset URL is ``ready: null``;
+  failure/timeout is unreachable with a reason, unset URL is ``ready: null``,
+  the probe carries ``X-Caretaker-Probe: readiness`` and is wall-clock bounded;
 * A8 live GPU totals, the full compute-app resident list (fixed/transient
   non-app consumers included) and the per-GPU residual arithmetic;
 * the route's Bearer gate and a side-effect-free, read-only probe surface with
@@ -24,7 +26,9 @@ Pinned here:
 
 from __future__ import annotations
 
+import asyncio
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -106,10 +110,11 @@ class ProbeScript:
 
 
 class FakeHttp:
-    """``httpx.MockTransport`` readiness double; records method + URL."""
+    """``httpx.MockTransport`` readiness double; records method, URL and header."""
 
     def __init__(self) -> None:
         self.requests: list[tuple[str, str]] = []
+        self.probe_headers: list[str | None] = []
         self.responses: dict[str, Any] = {}
         self.default: Any = 200
 
@@ -118,6 +123,7 @@ class FakeHttp:
 
         def handler(request: httpx.Request) -> httpx.Response:
             self.requests.append((request.method, str(request.url)))
+            self.probe_headers.append(request.headers.get("X-Caretaker-Probe"))
             action = self.responses.get(str(request.url), self.default)
             if isinstance(action, BaseException):
                 raise action
@@ -332,6 +338,36 @@ def test_malformed_registry_json_is_a_typed_error(monkeypatch, tmp_path):
     assert result["apps"] == {}
     assert [e["error"] for e in result["errors"]] == ["apps_file_invalid_json"]
     assert result["errors"][0]["path"] == str(path)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '{"apps": {"huge": {"unit": "huge.service", "vram_mb": '
+        + "9" * 5000
+        + "}}}",
+        "[" * 100_000 + "]" * 100_000,
+    ],
+)
+async def test_unparseable_registry_json_is_a_typed_error_not_a_crash(
+    monkeypatch, tmp_path, probes, raw
+):
+    _script, http = probes
+    path = _write_raw(tmp_path, raw)
+    monkeypatch.setenv(apps_mod.APPS_FILE_ENV, str(path))
+    result = apps_mod.load_registry()
+    assert result["configured"] is False
+    assert result["apps"] == {}
+    assert [e["error"] for e in result["errors"]] == ["apps_file_invalid_json"]
+    monkeypatch.setenv("CARETAKER_KEY", "test-secret")
+    response = await _route_get("/apps/status", AUTH)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["configured"] is False
+    assert body["apps"] == {}
+    assert [e["error"] for e in body["errors"]] == ["apps_file_invalid_json"]
+    assert http.requests == []
 
 
 @pytest.mark.parametrize(
@@ -1009,6 +1045,7 @@ async def test_a4_ready_probe_is_get_and_any_http_status_answers(
     assert app["ready_reason"] is None
     assert http.requests == [("GET", url)]
     assert all(method == "GET" for method, _ in http.requests)
+    assert http.probe_headers == ["readiness"]
     assert snapshot["apps"]["alpha"]["ready_url"] == url
 
 
@@ -1036,6 +1073,7 @@ async def test_a4_unreachable_or_timed_out_probe_is_false_with_reason(
     assert needle in (app["ready_reason"] or "")
     # Even a failed probe was a GET, never a POST/MCP initialize.
     assert http.requests == [("GET", url)]
+    assert http.probe_headers == ["readiness"]
 
 
 @pytest.mark.asyncio
@@ -1051,6 +1089,32 @@ async def test_a4_unset_ready_url_is_null_with_reason_and_no_http_probe(
     assert app["http_status"] is None
     assert app["ready_reason"] == "no ready_url configured"
     assert http.requests == []
+    assert http.probe_headers == []
+
+
+@pytest.mark.asyncio
+async def test_a4_hanging_probe_is_wall_clock_bounded(monkeypatch, tmp_path, probes):
+    script, http = probes
+    monkeypatch.setattr(apps_mod, "_READY_PROBE_TIMEOUT_S", 0.05)
+    url = "http://127.0.0.1:18001/mcp"
+    _configure_one(monkeypatch, tmp_path, unit="alpha.service", ready_url=url)
+    script.set_unit("alpha.service", main_pid="111")
+
+    async def trickle(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(60)  # never answers headers within the wall-clock bound
+        return httpx.Response(200)
+
+    http.responses[url] = trickle
+    started = time.monotonic()
+    snapshot = await asyncio.wait_for(apps_mod.status(), timeout=1.0)
+    assert time.monotonic() - started < 1.0
+    app = snapshot["apps"]["alpha"]
+    assert app["ready"] is False
+    assert app["http_status"] is None
+    reason = app["ready_reason"] or ""
+    assert "TimeoutError" in reason or "timeout" in reason.lower()
+    assert http.requests == [("GET", url)]
+    assert http.probe_headers == ["readiness"]
 
 
 # --------------------------------------------------------- A8 live GPU arithmetic

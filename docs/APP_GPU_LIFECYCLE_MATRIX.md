@@ -106,7 +106,9 @@ valid entries still report, and `/apps/status` still answers 200 with
 probe result. A malformed bracketed `ready_url` (`urlparse` rejects unbalanced
 brackets and invalid IPv6 literals) and an unresolvable `~user` in the registry path
 are caught and reported as typed errors (the literal path then yields
-`apps_file_not_found`), never an HTTP 500.
+`apps_file_not_found`), never an HTTP 500. Unparseable JSON — including an integer
+over CPython's `int_max_str_digits` limit and deeply nested JSON — is a typed
+`apps_file_invalid_json` error, never a crashed snapshot.
 
 **Probes.**
 
@@ -127,12 +129,18 @@ are caught and reported as typed errors (the literal path then yields
   unknown, not a fabricated zero); a configured `process_match` with no owned rows is
   a measured `0`. `nvidia-smi` failure or malformed output gives `vram_mb: null` plus
   a typed error, never `0`.
-- A4: readiness is a plain HTTP **GET** to `ready_url` with a short timeout, reading
-  headers only (`client.stream("GET", ...)`, `follow_redirects=False`); never POST and
-  never an MCP initialize. Any HTTP status means the endpoint answered (`ready: true`,
-  `http_status` recorded) — 401/405/406 are normal for an unauthenticated GET on an
-  alive MCP surface; a connection error or timeout is `ready: false` with a reason;
-  an unset URL is `ready: null` with `"no ready_url configured"`.
+- A4: readiness is a plain HTTP **GET** to `ready_url`, reading headers only
+  (`client.stream("GET", ...)`, `follow_redirects=False`); never POST and never an MCP
+  initialize. The GET carries `X-Caretaker-Probe: readiness`; the slice-3 observer
+  must exclude that marker from lease renewal, because MCP-over-HTTP also uses GET
+  for SSE and the method alone cannot distinguish caretaker's probe from client
+  activity. The streamed GET is wrapped in a wall-clock
+  `asyncio.timeout(_READY_PROBE_TIMEOUT_S)` total deadline (httpx's timeout is only
+  per operation, so a trickling endpoint cannot hold the status call open). Any HTTP
+  status means the endpoint answered (`ready: true`, `http_status` recorded) —
+  401/405/406 are normal for an unauthenticated GET on an alive MCP surface; a
+  connection error, timeout or wall-clock expiry is `ready: false` with a reason; an
+  unset URL is `ready: null` with `"no ready_url configured"`.
 - A8: `--query-gpu=index,uuid,memory.used,memory.total` plus the full compute-apps
   resident list (per PID, including non-app rows). Each GPU reports `used_mb`,
   `total_mb`, `compute_apps_mb` and `residual_mb = used_mb - compute_apps_mb`
@@ -342,7 +350,7 @@ What an ensure must decide, per situation:
    state + MainPID, nvidia-smi per PID + live GPU totals/residuals, GET ready probe
    (non-renewing); no lease and no eviction. Done when hermetic tests with fakes pin
    A1–A4/A8 and a live read-only snapshot on aikvm3 matches the table — pinned by
-   `tests/test_app_lifecycle_monitor.py` (68 tests) and the 06:09:10Z snapshot above.
+   `tests/test_app_lifecycle_monitor.py` (71 tests) and the 06:09:10Z snapshot above.
 3. **Activity lease + arbitration (not implemented).** MCP-request observer + TTL; active-lease refusal
    `gpu_busy_app_active`; idle eviction with per-app verified graceful unload (Unreal,
    Blender, Godot; Comfy/engines join the same claim). Done when tests pin
