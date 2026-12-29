@@ -34,9 +34,13 @@ describes what caretaker does when they are absent (no release path, one arm-tim
 report) and how a failing configured stop is retried.
 
 The app GPU lifecycle matrix ([docs/APP_GPU_LIFECYCLE_MATRIX.md](docs/APP_GPU_LIFECYCLE_MATRIX.md))
-is a proposal (slice 2+) for managing Unreal Editor, Blender, Unity and Godot as GPU
-workloads with monitor/load/unload methods and an MCP-request activity lease; nothing
-in it is implemented yet.
+is the proposal for managing Unreal Editor, Blender, Unity and Godot as GPU workloads.
+Slice 2 (the read-only monitor) is implemented: `caretaker/apps.py` serves
+`GET /apps/status` from the JSON registry named by `CARETAKER_APPS_FILE` (unset/blank
+means unconfigured; the tracked example [config/apps.example.json](config/apps.example.json)
+is never auto-loaded), reporting unit state + MainPID, per-PID VRAM, a non-renewing
+HTTP GET readiness probe and live GPU totals/residents. The MCP-request activity
+lease, observer and eviction remain slice 3+ and are not implemented.
 
 ## Development checks
 

@@ -91,3 +91,12 @@ def server_url() -> str:
 # systemd unit caretaker controls for the SystemdServerProcess (default
 # ``llama-server`` — the same unit guardian controls today).
 SYSTEMD_SERVICE = os.getenv("CARETAKER_SYSTEMD_SERVICE", "llama-server")
+
+# App GPU lifecycle registry (caretaker#108 slice 2). The knob
+# ``CARETAKER_APPS_FILE`` is read at CALL time by ``caretaker/apps.py``; unset
+# or blank means unconfigured and never auto-loads the tracked example
+# ``config/apps.example.json``. The operator's live registry belongs beside it
+# (recommended ``config/apps.json``, gitignored) or wherever the env names.
+APPS_FILE_ENV = "CARETAKER_APPS_FILE"
+APPS_EXAMPLE_FILE = CONFIG_DIR / "apps.example.json"
+APPS_DEFAULT_FILE = CONFIG_DIR / "apps.json"
