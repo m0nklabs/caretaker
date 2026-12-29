@@ -356,7 +356,7 @@ What an ensure must decide, per situation:
    state + MainPID, nvidia-smi per PID + live GPU totals/residuals, GET ready probe
    (non-renewing); no lease and no eviction. Done when hermetic tests with fakes pin
    A1–A4/A8 and a live read-only snapshot on aikvm3 matches the table — pinned by
-   `tests/test_app_lifecycle_monitor.py` (78 tests) and the 06:09:10Z snapshot above.
+   `tests/test_app_lifecycle_monitor.py` (83 tests) and the 06:09:10Z snapshot above.
 3. **Activity lease + arbitration (not implemented).** MCP-request observer + TTL; active-lease refusal
    `gpu_busy_app_active`; idle eviction with per-app verified graceful unload (Unreal,
    Blender, Godot; Comfy/engines join the same claim). Done when tests pin

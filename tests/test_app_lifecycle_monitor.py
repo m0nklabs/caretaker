@@ -1136,6 +1136,127 @@ async def test_empty_compute_apps_output_is_valid_empty(
     assert snapshot["gpus"][0]["residual_mb"] == 500
 
 
+# ---------------------------------------------- _run_command subprocess runner
+class FakeProbeProcess:
+    """Minimal process double for exercising ``apps._run_command`` directly."""
+
+    def __init__(
+        self,
+        *,
+        stdout: bytes = b"",
+        stderr: bytes = b"",
+        returncode: int = 0,
+        hang: bool = False,
+    ) -> None:
+        self.stdout = stdout
+        self.stderr = stderr
+        self.returncode = returncode
+        self.hang = hang
+        self.killed = 0
+        self.wait_calls = 0
+        self.started: asyncio.Event | None = None
+
+    async def communicate(self) -> tuple[bytes, bytes]:
+        if self.started is not None:
+            self.started.set()
+        if self.hang:
+            await asyncio.Event().wait()
+        return self.stdout, self.stderr
+
+    def kill(self) -> None:
+        self.killed += 1
+
+    async def wait(self) -> int:
+        self.wait_calls += 1
+        return self.returncode
+
+
+@pytest.mark.asyncio
+async def test_run_command_timeout_kills_and_reaps_hung_child(monkeypatch):
+    proc = FakeProbeProcess(hang=True)
+    exec_calls: list[tuple[str, ...]] = []
+
+    async def fake_exec(*args, **kwargs):
+        exec_calls.append(args)
+        return proc
+
+    monkeypatch.setattr(apps_mod.asyncio, "create_subprocess_exec", fake_exec)
+    argv = (
+        "nvidia-smi",
+        "--query-gpu=index,uuid,memory.used,memory.total",
+        "--format=csv,noheader",
+    )
+    result = await apps_mod._run_command(argv, timeout_s=0.01)
+    assert result["ok"] is False
+    assert result["error_code"] == "timeout"
+    assert result["returncode"] is None
+    assert result["stdout"] == ""
+    assert result["stderr"] == ""
+    assert "nvidia-smi" in result["error"]
+    assert "did not answer within 0.01s" in result["error"]
+    assert proc.killed == 1
+    assert proc.wait_calls == 1
+    assert exec_calls == [argv]
+
+
+@pytest.mark.asyncio
+async def test_run_command_spawn_failure_is_typed(monkeypatch):
+    async def fake_exec(*args, **kwargs):
+        raise FileNotFoundError("nvidia-smi")
+
+    monkeypatch.setattr(apps_mod.asyncio, "create_subprocess_exec", fake_exec)
+    result = await apps_mod._run_command(("nvidia-smi", "--query-gpu=index"), timeout_s=0.01)
+    assert result["ok"] is False
+    assert result["error_code"] == "spawn_failed"
+    assert result["returncode"] is None
+    assert "could not run nvidia-smi" in result["error"]
+    assert "nvidia-smi" in result["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("returncode", [0, 3])
+async def test_run_command_preserves_output_and_returncode(monkeypatch, returncode):
+    proc = FakeProbeProcess(
+        stdout=b"out\n", stderr=b"warn\n", returncode=returncode
+    )
+
+    async def fake_exec(*args, **kwargs):
+        return proc
+
+    monkeypatch.setattr(apps_mod.asyncio, "create_subprocess_exec", fake_exec)
+    result = await apps_mod._run_command(
+        ("systemctl", "is-active", "alpha.service"), timeout_s=1.0
+    )
+    assert result == {
+        "ok": True,
+        "returncode": returncode,
+        "stdout": "out\n",
+        "stderr": "warn\n",
+        "error": None,
+        "error_code": None,
+    }
+    assert proc.killed == 0
+    assert proc.wait_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_run_command_cancellation_kills_child_and_propagates(monkeypatch):
+    proc = FakeProbeProcess(hang=True)
+    proc.started = asyncio.Event()
+
+    async def fake_exec(*args, **kwargs):
+        return proc
+
+    monkeypatch.setattr(apps_mod.asyncio, "create_subprocess_exec", fake_exec)
+    task = asyncio.create_task(apps_mod._run_command(("nvidia-smi",), timeout_s=60.0))
+    await asyncio.wait_for(proc.started.wait(), timeout=1.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert proc.killed == 1
+    assert proc.wait_calls == 1
+
+
 # ----------------------------------------------------------------- A4 readiness
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status_code", [200, 401, 405, 406])
