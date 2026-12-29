@@ -33,6 +33,11 @@ The ComfyUI lifecycle commands are optional; [docs/COMFY_LIFECYCLE.md](docs/COMF
 describes what caretaker does when they are absent (no release path, one arm-time
 report) and how a failing configured stop is retried.
 
+The app GPU lifecycle matrix ([docs/APP_GPU_LIFECYCLE_MATRIX.md](docs/APP_GPU_LIFECYCLE_MATRIX.md))
+is a proposal (slice 2+) for managing Unreal Editor, Blender, Unity and Godot as GPU
+workloads with monitor/load/unload methods and an MCP-request activity lease; nothing
+in it is implemented yet.
+
 ## Development checks
 
 Use a dedicated virtual environment rather than system or shared-runner packages:
