@@ -17,11 +17,14 @@ Pinned here:
   matched rows, never a GPU total; nvidia-smi failure -> ``vram_mb: null``;
 * A4 readiness is a GET (never POST), any HTTP status answers, transport
   failure/timeout is unreachable with a reason, unset URL is ``ready: null``,
-  the probe carries ``X-Caretaker-Probe: readiness`` and is wall-clock bounded;
+  the probe carries ``X-Caretaker-Probe`` with the per-process random readiness
+  token and is wall-clock bounded;
 * A8 live GPU totals, the full compute-app resident list (fixed/transient
   non-app consumers included) and the per-GPU residual arithmetic;
 * the route's Bearer gate and a side-effect-free, read-only probe surface with
-  no lease and no systemctl mutation.
+  no lease renewal/creation and no systemctl mutation. Slice 3a adds the lease
+  and observer fields; an untouched app still reports ``last_activity: null``
+  and ``lease: null``.
 """
 
 from __future__ import annotations
@@ -256,6 +259,8 @@ async def test_status_with_unset_registry_reports_no_apps_and_no_error(monkeypat
     ]
     assert snapshot["gpu_residents"] == []
     assert "slice 3" in snapshot["slice"]
+    assert "slice 3a" in snapshot["slice"]
+    assert "slice 3b" in snapshot["slice"]
     # Unset means unconfigured: no per-app probes, only the live GPU queries.
     assert all(argv[0] == "nvidia-smi" for argv in script.calls)
 
@@ -608,6 +613,7 @@ def test_minimal_entry_defaults(monkeypatch, tmp_path):
         "vram_mb": None,
         "idle_seconds": None,
         "eviction_rank": None,
+        "observer": None,
     }
 
 
@@ -1275,7 +1281,7 @@ async def test_a4_ready_probe_is_get_and_any_http_status_answers(
     assert app["ready_reason"] is None
     assert http.requests == [("GET", url)]
     assert all(method == "GET" for method, _ in http.requests)
-    assert http.probe_headers == ["readiness"]
+    assert http.probe_headers == [apps_mod.READINESS_PROBE_HEADER_VALUE]
     assert snapshot["apps"]["alpha"]["ready_url"] == url
 
 
@@ -1303,7 +1309,7 @@ async def test_a4_unreachable_or_timed_out_probe_is_false_with_reason(
     assert needle in (app["ready_reason"] or "")
     # Even a failed probe was a GET, never a POST/MCP initialize.
     assert http.requests == [("GET", url)]
-    assert http.probe_headers == ["readiness"]
+    assert http.probe_headers == [apps_mod.READINESS_PROBE_HEADER_VALUE]
 
 
 @pytest.mark.asyncio
@@ -1344,7 +1350,7 @@ async def test_a4_hanging_probe_is_wall_clock_bounded(monkeypatch, tmp_path, pro
     reason = app["ready_reason"] or ""
     assert "TimeoutError" in reason or "timeout" in reason.lower()
     assert http.requests == [("GET", url)]
-    assert http.probe_headers == ["readiness"]
+    assert http.probe_headers == [apps_mod.READINESS_PROBE_HEADER_VALUE]
 
 
 @pytest.mark.asyncio
@@ -1374,7 +1380,7 @@ async def test_readiness_probe_ignores_env_proxies(monkeypatch):
     assert seen_kwargs.get("trust_env") is False
     assert seen_kwargs.get("follow_redirects") is False
     assert result == {"ready": True, "http_status": 401, "ready_reason": None}
-    assert seen == [("GET", url, "readiness")]
+    assert seen == [("GET", url, apps_mod.READINESS_PROBE_HEADER_VALUE)]
 
 
 # --------------------------------------------------------- A8 live GPU arithmetic
@@ -1491,7 +1497,7 @@ async def test_gpu_residual_never_negative_clamped_or_fabricated(
 
 # ------------------------------------------------------------- read-only surface
 @pytest.mark.asyncio
-async def test_monitor_is_read_only_side_effect_free_and_has_no_lease(
+async def test_monitor_is_read_only_side_effect_free_and_creates_no_lease(
     monkeypatch, tmp_path, probes
 ):
     script, http = probes
@@ -1540,6 +1546,16 @@ async def test_monitor_is_read_only_side_effect_free_and_has_no_lease(
         for app in snapshot["apps"].values():
             assert app["lease"] is None
             assert app["last_activity"] is None
+            assert app["observer"] == {
+                "configured": False,
+                "enabled": False,
+                "running": False,
+                "listen_host": None,
+                "listen_port": None,
+                "listen": None,
+                "upstream_url": None,
+                "error": None,
+            }
         assert snapshot["apps"]["alpha"]["vram_mb"] == 200
         assert snapshot["apps"]["beta"]["vram_mb"] == 100
     # Repeated calls are side-effect free: same structural snapshot (minus "at").
@@ -1550,7 +1566,7 @@ async def test_monitor_is_read_only_side_effect_free_and_has_no_lease(
 
 
 @pytest.mark.asyncio
-async def test_idle_seconds_and_eviction_rank_are_recorded_but_unused(
+async def test_idle_seconds_and_eviction_rank_are_recorded_without_creating_a_lease(
     monkeypatch, tmp_path, probes
 ):
     script, _http = probes
@@ -1568,7 +1584,7 @@ async def test_idle_seconds_and_eviction_rank_are_recorded_but_unused(
     assert app["eviction_rank"] == 2
     assert app["lease"] is None
     assert app["last_activity"] is None
-    # The monitor never writes lease/idle state; the probe surface has no
+    # Status never writes lease/idle state; the probe surface has no
     # touch/evict call (all recorded commands are read-only).
     _assert_read_only_commands(script.calls)
 
@@ -1603,6 +1619,7 @@ async def test_apps_status_route_requires_bearer_and_is_flat(
     }
     assert body["gpus"][0]["index"] == 0
     assert "slice 3" in body["slice"]
+    assert "slice 3a" in body["slice"]
 
 
 @pytest.mark.asyncio
@@ -1652,6 +1669,8 @@ async def test_apps_status_route_returns_monitor_snapshot(
     assert app["http_status"] == 405
     assert app["lease"] is None
     assert app["last_activity"] is None
+    assert app["observer"]["configured"] is False
+    assert app["observer"]["running"] is False
     assert app["idle_seconds"] == 600
     assert app["eviction_rank"] == 1
     assert app["processes"] == [

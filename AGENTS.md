@@ -672,8 +672,9 @@ tests/
   `GET /apps/status` (`caretaker/apps.py`) may only run `systemctl is-active`/`show`,
   read-only `nvidia-smi` queries and HTTP **GET** readiness probes — never POST/MCP
   initialize, `systemctl start/stop`/sudo or eviction. A readiness GET must carry
-  `X-Caretaker-Probe: readiness` (the slice-3 observer excludes that marker; MCP SSE
-  also uses GET), must never renew the activity lease, and is wall-clock bounded by
+  `X-Caretaker-Probe` with the per-process random readiness token (the observer
+  excludes exactly that token; MCP SSE also uses GET), must never renew the
+  activity lease, and is wall-clock bounded by
   `asyncio.timeout`; its client sets `trust_env=False` so env proxies cannot fake
   readiness; admission reads live `nvidia-smi` totals (the
   per-GPU residual needs the `gpu_uuid` column; fixed Frigate/ffmpeg and transient
@@ -682,6 +683,60 @@ tests/
   and an entry without `process_match` reports `vram_mb: null` (unknown, not 0).
   `CARETAKER_APPS_FILE` is read at call time; unset/blank is unconfigured and the
   example `config/apps.example.json` is never auto-loaded.
+- **App activity lease, observer and `gpu_busy_app_active` (caretaker#108 slice 3a):**
+  activity leases live in memory per caretaker process (`caretaker/apps_lease.py`); a
+  restart clears them. TTL is the entry's `idle_seconds` captured on the lease at
+  renew/touch time (unset -> 600 s; `0` is a zero-length lease that is never
+  active); active is strictly
+  `now < last_activity + TTL`; sources are `observer` and `touch`. `GET /apps/status`
+  and every readiness probe only READ leases and never renew one. The optional
+  per-app `observer` registry block is disabled unless present (`enabled` defaults
+  true when present), validates host, port 1..65535 and an absolute http(s)
+  `upstream_url` (no userinfo/fragment), and rejects duplicate enabled `(host, port)`
+  pairs as typed `duplicate_observer_listener` (first entry wins; later entry
+  omitted). `observer.listen_host` is loopback-only by default (loopback IPs and
+  `localhost`); any other address is typed `observer_non_loopback_not_allowed`
+  unless the block sets `allow_non_loopback: true` (boolean, default false) —
+  the observer has no auth of its own and renews before upstream auth, so a
+  non-loopback bind needs that explicit opt-in.
+  `caretaker/apps_observer.py` is an HTTP-only streaming reverse proxy
+  started from `server._lifespan`: it renews BEFORE forwarding except requests
+  carrying `X-Caretaker-Probe` with caretaker's per-process random readiness
+  token (exact match; the old public `readiness` literal is forgeable and must
+  not be used), preserves `Authorization`, drops
+  hop-by-hop headers, sets Host to the upstream, never parses/logs bodies, returns
+  flat 502 for upstream transport errors and typed 426 for WebSocket/Upgrade.
+  The observer callback touches the lease store directly with the TTL captured
+  from the startup registry — no per-request registry read/validation, so a
+  partial write or temporarily invalid entry cannot silence renewal; the
+  explicit `touch` route still validates. The request-body pump queues without
+  blocking (a bounded body queue hid `http.disconnect` behind a stalled
+  upstream) and caps queued bytes (exceeding it returns typed 413
+  `app_observer_request_body_too_large`). While streaming, the next-chunk wait
+  races `body.disconnected`, so a client disconnect with an idle upstream closes
+  the raw response stream; observer shutdown is concurrent with a 1 s uvicorn
+  graceful-shutdown timeout so open SSE streams cannot stall teardown.
+  Bind/start failures are non-fatal typed errors in `/apps/status` (API stays 200);
+  observer registry edits need a restart. `POST /apps/<id>/touch` is the explicit
+  renewal (`404 app_not_found` / `400 apps_registry_not_configured`, flat).
+  All four ensure routes (`/ensure`, `/strata/ensure`, `/basalt/ensure`,
+  `/comfy/ensure`) call the shared guard BEFORE any lifecycle action or lock:
+  an active app lease returns flat 409 `gpu_busy_app_active` with `blocking_apps`
+  (app + lease), `caller_action`, `retry_after_seconds` and `Retry-After`; default
+  is immediate refusal. The guard evaluates leases from the store with the TTL
+  captured at renewal, so an unreadable/malformed registry or an invalid/omitted
+  app entry cannot disable it; only unset/blank `CARETAKER_APPS_FILE`
+  short-circuits. The Comfy wake proxy guards before its pre-start VRAM gate and
+  `start_comfy()` itself takes the same zero-wait guard (the `/comfy/ensure`
+  route catches the zero-wait recheck and keeps its flat 409, no double wait).
+  TTS/STT wake paths are not wired on aikvm3 (caretaker#32), out of scope until
+  wired. The opt-in `wait_for_app_lease_seconds` query parameter is
+  capped by `CARETAKER_APPS_ACTIVE_WAIT_SECONDS` (read at call time, blank/invalid
+  -> 0) and the remaining TTL (maximum across active apps); the guard sleeps
+  without holding any lock and re-checks; invalid wait values are a flat 400
+  `invalid_wait_for_app_lease_seconds`. Slice 3a does NOT evict, gracefully unload,
+  add `/apps/<id>/ensure|release`, SIGKILL, sudo or touch systemctl; harness MCP URLs
+  are not moved. Regression coverage: `tests/test_app_lease_observer.py`.
 
 ## References
 
