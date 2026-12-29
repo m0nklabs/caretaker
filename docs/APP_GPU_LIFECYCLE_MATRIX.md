@@ -48,6 +48,7 @@ Four properties, all observed rather than assumed:
 | Blender 5.3.1 GUI | `blender-mcp.service` (system, `User=gamedev`, `xvfb-run ... /opt/blender/5.3.1/blender`) | active, PID 2988412 | addon + uvx `mcp-for-blender` bridges (no fixed port scan done yet) | 344 MiB GPU0 |
 | Unity 6.7 (kvm3) | no editor unit yet; only `unity-mcp-kvm3.service` (`User=gamedev`, mcp-for-unity 10.4.0) | MCP server active, no editor | `127.0.0.1:18003` | 0 GPU (server only) |
 | Godot 4.8 (kiem) | `godot-mcp-kiem.service` (system, `User=gamedev`, xvfb-run Godot editor) | active, PID 1550788 | `127.0.0.1:9080` (401 without token) | ~1.1 GB RSS |
+| TTS/STT | — (adapters exist; no wired unit on aikvm3) | not configured on aikvm3 (caretaker#32) — out of scope until wired | — | — |
 | ComfyUI | `comfyui.service` (system, user `flip`) | idle-stopped | — | dynamic (already managed) |
 | llama / strata / basalt | caretaker-managed units/processes | unloaded | — | model-sized (already managed) |
 | Frigate + ffmpeg | docker (Frigate) + system ffmpeg | resident 4+ days | — | 150 + 356 MiB GPU0 — **never touched** |
@@ -77,7 +78,8 @@ Per-app state that `GET /apps/status` must report and that the lifecycle tests p
 | A7 | graceful unload evidence | saved-all / quit acknowledged by the app, or a typed refusal when unsaved changes are detected |
 | A8 | fixed residents | Frigate + ffmpeg VRAM (506 MiB GPU0 measured) counted as a constant floor |
 
-Legend: `=1` exactly one unit/PID · `→0` must be zero · `armed` lease timestamp set ·
+Legend (planned notation for the slice 2 test tables; not yet used in the tables below):
+`=1` exactly one unit/PID · `→0` must be zero · `armed` lease timestamp set ·
 `—` not applicable · **`undefined`** not established, with the reason stated.
 
 ## The matrix
@@ -97,17 +99,22 @@ Legend: `=1` exactly one unit/PID · `→0` must be zero · `armed` lease timest
 
 1. **One GPU claim per ensure.** Every wake path — `/ensure`, `/strata/ensure`,
    `/basalt/ensure`, `/comfy/ensure` and `/apps/<id>/ensure` — takes the same claim
-   before allocating VRAM. `VramScheduler` remains the accounting seat; apps contribute
-   claims, and fixed residents are a constant floor. One lifecycle owner, no second
-   controller.
+   before allocating VRAM. TTS/STT wake paths are not wired on aikvm3 yet
+   (caretaker#32) and are out of scope until they exist. `VramScheduler` remains the
+   accounting seat; apps contribute claims, and fixed residents are a constant floor.
+   One lifecycle owner, no second controller.
 2. **Active lease → typed refusal, never kill.** A per-app lease is armed by MCP
    requests on the app's endpoint and stays valid for `idle_seconds` TTL. While a lease
    is active, a competing ensure gets a typed refusal `gpu_busy_app_active` (flat
    top-level error body, naming the app and its lease state) or waits a bounded
-   lifecycle wait. **409 is the contract fit**: as `caretaker/server.py` already states for
-   `lifecycle_busy`, `strata_engine_running` and `basalt_engine_running`, a 409 means
-   the request was well formed and conflicts with the current device state, nothing
-   was started; 503 stays reserved for an operation that ran and failed. An
+   lifecycle wait. **409 is the contract fit** because `caretaker/server.py` already
+   returns 409 for `lifecycle_busy`, `strata_engine_running` and
+   `basalt_engine_running` (`_lifecycle_busy` docstring and `HTTP_409_CONFLICT`,
+   server.py:395-425): a 409 means the request was well formed and conflicts with the
+   current device state, nothing was attempted; 503 stays reserved for an operation
+   that ran and failed. The new refusal code and its Guardian mapping are slice-3
+   items: Guardian's `ensure()` today recognises only the `strata_start_conflict`
+   code and treats any other 409 as `CaretakerUnavailable(status_code=409)`. An
    active-lease app is never evicted.
 3. **Idle app → evict gracefully.** No lease and no MCP request for more than
    `idle_seconds` (with caretaker's own probe excluded) means an engine or ComfyUI
@@ -124,7 +131,7 @@ Legend: `=1` exactly one unit/PID · `→0` must be zero · `armed` lease timest
    excluded from the observer, so a health check never keeps an idle app alive.
 7. **Guardian only surfaces.** Guardian makes no app lifecycle decision; it passes
    caretaker's typed refusal (`gpu_busy_app_active` and the failed-unload refusal) to
-   the client like its other typed answers.
+   the client like its other typed answers (the client mapping is added in slice 3).
 
 What an ensure must decide, per situation:
 
@@ -168,9 +175,10 @@ What an ensure must decide, per situation:
   units; `flip` currently has NOPASSWD ALL (measured), and the least-privilege
   allow-list is the target. Whether units running as other users (`unreal`, `gamedev`)
   need additional allow-list entries or polkit rules is an open verification item.
-- **Guardian**: no new control surface. It surfaces caretaker's typed refusal
-  (`gpu_busy_app_active` and the failed-unload refusal) to the client like other typed
-  answers.
+- **Guardian**: no new control surface. Once slice 3 adds the mapping, it surfaces
+  caretaker's typed refusal (`gpu_busy_app_active` and the failed-unload refusal) to
+  the client like other typed answers; today its `ensure()` treats any 409 other than
+  `strata_start_conflict` as `CaretakerUnavailable(status_code=409)`.
 
 ## Slices
 
