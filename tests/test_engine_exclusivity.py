@@ -139,18 +139,26 @@ class _FakeStrataEngine:
 
 
 class _StrataManagerStub:
-    """Manager double for the Strata surface: ``unload()`` plus a catalog."""
+    """Manager double for the Strata surface: admission/unload plus a catalog."""
 
     def __init__(self, events: list[str], models: dict[str, Any]) -> None:
         self.events = events
         self.models = models
         self.unloads = 0
 
+    @contextlib.asynccontextmanager
+    async def admit_unload(self, *, wait_budget: float | None = None):
+        async def _unload_now() -> None:
+            self.events.append("unload")
+            self.unloads += 1
+
+        yield _unload_now
+
     async def unload(self, *, wait_budget: float | None = None) -> None:
         # The real ``Caretaker.unload`` takes the ensure's admission budget
         # (caretaker#65); a double that cannot accept it is a stale double.
-        self.events.append("unload")
-        self.unloads += 1
+        async with self.admit_unload(wait_budget=wait_budget) as unload_now:
+            await unload_now()
 
 
 class _FakeBasaltProcess:

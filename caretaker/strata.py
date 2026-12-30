@@ -1314,8 +1314,14 @@ async def _unload_llama(budget: AdmissionBudget | None = None) -> None:
     Not a policy switch: there is no env var that turns this off, because the
     overlap does not work (measured CUDA0 allocation failure in llama-server
     while Strata holds ~11 GB), and a switch would only offer a way to make a
-    working host fail differently. ``unload()`` is idempotent, so the no-model
+    working host fail differently. ``unload_now()`` is idempotent, so the no-model
     case is free.
+
+    Admission is reserved **before** the diagnostics-only VRAM probe
+    (caretaker#93 item 3): a probe can spend its whole timeout without gating a
+    start, so a request refused for a busy llama lifecycle lock must answer
+    ``lifecycle_busy`` without waiting for it. The measurement still runs under
+    the held reservation and before ``unload_now()``.
 
     ``budget`` is the ensure's request-scoped admission budget (caretaker#65):
     only what is LEFT of it goes to the llama lifecycle lock, because this
@@ -1329,15 +1335,19 @@ async def _unload_llama(budget: AdmissionBudget | None = None) -> None:
     # Resolved outside the ``try``: a missing accessor is already a typed refusal,
     # and wrapping it would bury that message under "did not unload".
     manager = _manager()
-    # Measure first, and only then unload: the free VRAM at this moment cannot be
-    # reconstructed afterwards, and it is the number that explains whether this
-    # start had room. Diagnostics only — the unload below is unconditional and
-    # never waits on, gates on or refuses because of it.
-    await _record_vram_before_unload()
     try:
-        await manager.unload(
+        # Reserve first: a busy lifecycle lock refuses here, before the probe can
+        # spend its timeout. The measurement then runs under the held reservation.
+        async with manager.admit_unload(
             wait_budget=None if budget is None else budget.remaining()
-        )
+        ) as unload_now:
+            # Measure only after admission and before the unload: the free VRAM at
+            # this moment cannot be reconstructed afterwards, and it is the number
+            # that explains whether this start had room. Diagnostics only — the
+            # unload below is unconditional and never waits on, gates on or refuses
+            # because of it.
+            await _record_vram_before_unload()
+            await unload_now()
     except LifecycleBusyError:
         raise
     except Exception as exc:  # any failure means the engine may still be running
