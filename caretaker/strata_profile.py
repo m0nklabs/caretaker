@@ -26,11 +26,11 @@ Contract:
   The Qwen4 entries use ``exe: component:strata-q4-lite/strata`` and
   ``arch: qwen4exp_q4_lite``. ``strata-q4-lite`` is the *shape component* name, not
   the removed second program: its active installed package contains the main
-  ``strata`` binary (and ``strata-vision``), and a ``component:`` reference resolves
-  to whichever engine package is active (currently ``0.1.97``). Do not pin a
-  version path: Strata's signed-feed updates switch the active package, so a pinned
-  path would go stale. ``STRATA_QWEN4_ON_MAIN`` was retired by Strata v0.2.34 and
-  is not emitted (caretaker#95; Guardian #233).
+  ``strata`` binary (and ``strata-vision``), and Strata's own component resolver
+  maps a ``component:`` reference to the active installed engine package. The
+  version therefore follows Strata's signed-feed updates; do not pin a version
+  path, because it would go stale. ``STRATA_QWEN4_ON_MAIN`` was retired by Strata
+  v0.2.34 and is not emitted (caretaker#95; Guardian #233).
 - **The engine's two start inputs are required.** ``strata.tokenizer`` and
   ``strata.cwd`` are engine inputs, not entry-side launch options: the engine
   refuses a run config with no tokenizer path, and needs the working directory

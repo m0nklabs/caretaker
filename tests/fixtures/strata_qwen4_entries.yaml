@@ -1,0 +1,111 @@
+# Committed canonical pin for the two Qwen4 catalog entries (caretaker#95).
+#
+# These are real-shaped entries from the operator-owned, gitignored
+# models.local.settings.yaml: an engines-shaped catalog entry with a ``strata``
+# variant. Hermetic tests must not read that host file; this fixture is the
+# source the profile tests load.
+#
+# The generator copies ``strata.exe`` and ``strata.arch`` verbatim and never
+# resolves a component. ``strata-q4-lite`` is the Qwen4 shape component whose
+# active package holds the main ``strata`` binary (and ``strata-vision``);
+# Strata's own component resolver maps ``component:strata-q4-lite/strata`` to the
+# active installed engine package. The version follows signed-feed updates, so
+# do not pin a version path. Guardian #233 records the distinction from the
+# removed second program.
+#
+# ``qwen4_loop`` is a placeholder (``__QWEN4_LOOP_FILE__``): the generator stats
+# the loop path and requires an existing absolute file, so the test replaces it
+# with a temp file it owns.
+qwen4-35b-a3b:
+  default_engine: strata
+  engines:
+    strata:
+      engine: strata
+      strata:
+        model: UD-Q4_K_XL
+        data_dir: /home/flip/models/strata
+        gpu: [0, 1]
+        layer_split: '18'
+        exe: component:strata-q4-lite/strata
+        arch: qwen4exp_q4_lite
+        host: 127.0.0.1
+        port: 11460
+        tokenizer: /home/flip/models/strata/packs/qwen4-35b-a3b-ud-q4_k_xl/tokenizer
+        cwd: /home/flip/strata/control
+        model_name: qwen4-35b-a3b-ud-q4_k_xl
+        log: /home/flip/.local/state/caretaker/strata/qwen4-35b-a3b-strata.log
+        args:
+          - '--pack'
+          - '/home/flip/models/strata/packs/qwen4-35b-a3b-ud-q4_k_xl'
+          - '--native'
+          - '/home/flip/models/strata/models/qwen4-35b-a3b/trunk40.gguf'
+          - '--native-dense-gguf'
+          - '/home/flip/models/strata/models/qwen4-35b-a3b/trunk40.gguf'
+          - '--ple-gguf'
+          - '/home/flip/models/strata/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf'
+          - '--expert-profile'
+          - '/home/flip/models/strata/models/qwen4-35b-a3b/expert-profile-40x256.bin'
+          - '--expert-cache'
+          - 'auto'
+          - '--prefill'
+          - '4096'
+          - '--vram-reserve-mib'
+          - '512'
+          - '--kv'
+          - 'int8'
+          - '--vision'
+          - '--mtp'
+          - /home/flip/models/strata/models/qwen4-35b-a3b/mtp-rt
+          - '--spec'
+          - '3'
+          - '--spec-min-p'
+          - '0.5'
+          - '--max-context'
+          - '262144'
+          - '--kv-resident'
+          - '16384'
+qwen4-35b-a3b-loop:
+  default_engine: strata
+  engines:
+    strata:
+      engine: strata
+      strata:
+        arch: qwen4exp_q4_lite
+        args:
+          - --pack
+          - /home/flip/models/strata/packs/qwen4-35b-a3b-ud-q4_k_xl
+          - --native
+          - /home/flip/models/strata/models/qwen4-35b-a3b/trunk40.gguf
+          - --native-dense-gguf
+          - /home/flip/models/strata/models/qwen4-35b-a3b/trunk40.gguf
+          - --ple-gguf
+          - /home/flip/models/strata/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf
+          - --expert-profile
+          - /home/flip/models/strata/models/qwen4-35b-a3b/expert-profile-40x256.bin
+          - --expert-cache
+          - auto
+          - --prefill
+          - '4096'
+          - --vram-reserve-mib
+          - '512'
+          - --kv
+          - int8
+          - --vision
+          - --spec
+          - '2'
+          - --max-context
+          - '262144'
+          - --kv-resident
+          - '16384'
+        cwd: /home/flip/strata/control
+        data_dir: /home/flip/models/strata
+        exe: component:strata-q4-lite/strata
+        gpu: [0, 1]
+        host: 127.0.0.1
+        layer_split: auto
+        log: /home/flip/.local/state/caretaker/strata/qwen4-35b-a3b-loop-strata.log
+        model: UD-Q4_K_XL
+        model_name: qwen4-35b-a3b-ud-q4_k_xl
+        port: 11460
+        qwen4_loop: __QWEN4_LOOP_FILE__
+        tokenizer: /home/flip/models/strata/packs/qwen4-35b-a3b-ud-q4_k_xl/tokenizer

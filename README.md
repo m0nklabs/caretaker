@@ -70,9 +70,10 @@ invents or rewrites an engine route. The Qwen4 entries (`qwen4-35b-a3b` and
 `qwen4-35b-a3b-loop`) keep `exe: component:strata-q4-lite/strata` and
 `arch: qwen4exp_q4_lite`. `strata-q4-lite` is the **shape component** name, not the
 removed second program: its active package contains the main `strata` binary (and
-`strata-vision`), and `component:` resolution follows the active installed engine,
-so signed-feed updates switch it without a caretaker change. Do not pin a version
-path, and the retired `STRATA_QWEN4_ON_MAIN` switch is not emitted. Background:
+`strata-vision`), and Strata's own component resolver maps a `component:`
+reference to the active installed engine package. The version follows signed-feed
+updates, so do not pin a version path; the switch needs no caretaker change. The
+retired `STRATA_QWEN4_ON_MAIN` switch is not emitted. Background:
 [caretaker#95](https://github.com/m0nklabs/caretaker/issues/95) and
 [Guardian #233](https://github.com/m0nklabs/guardian-llmprovider-gateway/issues/233).
 

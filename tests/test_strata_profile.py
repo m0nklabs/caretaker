@@ -31,8 +31,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
 
 import pytest
+import yaml
+from caretaker.strata import _strata_variant
 from caretaker.strata_profile import (
     FILENAME_MAX_BYTES,
     LOOP_PROFILE_FIELD,
@@ -60,13 +63,13 @@ QWEN4_TOKENIZER = "/home/flip/models/strata/packs/qwen4-35b-a3b-ud-q4_k_xl/token
 #: The engine's working directory, from the same working run config.
 QWEN4_CWD = "/home/flip/strata/control"
 
-#: The engine route the two Qwen4 entries use (caretaker#95): ``strata-q4-lite`` is
-#: the shape component whose active package holds the main ``strata`` binary (and
-#: ``strata-vision``), not the removed second program. ``component:`` resolves to
-#: whichever engine package the signed feed activates, so the values are kept
-#: verbatim and never rewritten to a version-pinned path.
-QWEN4_STRATA_EXE = "component:strata-q4-lite/strata"
-QWEN4_STRATA_ARCH = "qwen4exp_q4_lite"
+#: Committed source entries for the two Qwen4 catalog entries (caretaker#95). The
+#: operator's real models file is operator-owned and gitignored, so hermetic tests
+#: read this fixture instead; it is the canonical pin. The loop entry carries a
+#: placeholder path the test replaces with a temp file, because the generator
+#: stats the loop file and requires an existing absolute path.
+QWEN4_FIXTURE = Path(__file__).with_name("fixtures") / "strata_qwen4_entries.yaml"
+QWEN4_LOOP_PLACEHOLDER = "__QWEN4_LOOP_FILE__"
 
 #: The engine *inputs* every valid Strata entry must carry — without a tokenizer
 #: path ``strata serve`` refuses the config, and it needs ``cwd`` alongside it.
@@ -662,48 +665,103 @@ def test_a_loop_path_that_cannot_be_inspected_is_a_typed_error(tmp_path, monkeyp
 # ---------------------------------------------------------------------------
 
 
-def _assert_qwen4_shape_component_route(profile, raw):
-    """Both Qwen4 profiles keep the shape-component route, copied verbatim.
+def _qwen4_fixture_entries(tmp_path):
+    """Load the committed Qwen4 entries and resolve the Loop-file placeholder.
+
+    The real catalog file (``models.local.settings.yaml``) is operator-owned and
+    gitignored, so hermetic tests read the committed fixture instead. The loop
+    entry's ``qwen4_loop`` is a placeholder because the generator stats that path
+    and requires an existing absolute file; the test materializes it in its own
+    temp dir.
+    """
+    entries = yaml.safe_load(QWEN4_FIXTURE.read_text(encoding="utf-8"))
+    loop_file = _loop_file(tmp_path)
+    for entry in entries.values():
+        block = entry["engines"]["strata"]["strata"]
+        if block.get(LOOP_PROFILE_FIELD) == QWEN4_LOOP_PLACEHOLDER:
+            block[LOOP_PROFILE_FIELD] = str(loop_file)
+    return entries, loop_file
+
+
+def _assert_qwen4_shape_component_route(profile, raw, source_block):
+    """The Qwen4 source entry and generated profile keep the component route.
 
     The shape component is not the removed second program: its active package
-    holds the main ``strata`` binary, and ``component:`` resolves to the engine
-    package the signed feed activates. A version-pinned path would go stale, and
-    the retired ``STRATA_QWEN4_ON_MAIN`` switch must not reappear in the profile.
+    holds the main ``strata`` binary, and Strata's own component resolver maps
+    ``component:`` to the active installed engine package. A version-pinned path
+    would go stale, and the retired ``STRATA_QWEN4_ON_MAIN`` switch must not
+    reappear in the profile.
     """
+    assert source_block["exe"] == "component:strata-q4-lite/strata"
+    assert source_block["arch"] == "qwen4exp_q4_lite"
     exe = profile["exe"]
-    assert exe == QWEN4_STRATA_EXE
+    assert exe == source_block["exe"]
     assert exe.startswith("component:")
     assert "/engine/0." not in exe
     assert "/engine/" not in exe
-    assert profile["arch"] == QWEN4_STRATA_ARCH
+    assert profile["arch"] == source_block["arch"]
     assert "STRATA_QWEN4_ON_MAIN" not in raw
     assert all("STRATA_QWEN4_ON_MAIN" not in arg for arg in profile["args"])
 
 
-def test_qwen4_35b_a3b_keeps_the_shape_component_route(tmp_path):
-    entry = _entry()
-    entry["strata"]["exe"] = QWEN4_STRATA_EXE
-    entry["strata"]["arch"] = QWEN4_STRATA_ARCH
+def test_qwen4_35b_a3b_fixture_pins_the_shape_component_route(tmp_path):
+    entries, _ = _qwen4_fixture_entries(tmp_path)
+    entry = _strata_variant(entries["qwen4-35b-a3b"])
 
-    path = generate_profile(entry, "qwen4-35b-a3b", tmp_path)
-    raw = path.read_text(encoding="utf-8")
-
-    _assert_qwen4_shape_component_route(json.loads(raw), raw)
-
-
-def test_qwen4_35b_a3b_loop_keeps_the_shape_component_route_and_loop(tmp_path):
-    loop_file = _loop_file(tmp_path)
-    entry = _entry()
-    entry["strata"]["exe"] = QWEN4_STRATA_EXE
-    entry["strata"]["arch"] = QWEN4_STRATA_ARCH
-    entry["strata"][LOOP_PROFILE_FIELD] = str(loop_file)
-
-    path = generate_profile(entry, "qwen4-35b-a3b-loop", tmp_path)
+    path = generate_profile(entry, "qwen4-35b-a3b", tmp_path / "state")
     raw = path.read_text(encoding="utf-8")
     profile = json.loads(raw)
 
-    _assert_qwen4_shape_component_route(profile, raw)
+    _assert_qwen4_shape_component_route(profile, raw, entry["strata"])
+    assert LOOP_PROFILE_FIELD not in profile
+
+
+def test_qwen4_35b_a3b_loop_fixture_pins_the_shape_component_route_and_loop(tmp_path):
+    entries, loop_file = _qwen4_fixture_entries(tmp_path)
+    entry = _strata_variant(entries["qwen4-35b-a3b-loop"])
+
+    path = generate_profile(entry, "qwen4-35b-a3b-loop", tmp_path / "state")
+    raw = path.read_text(encoding="utf-8")
+    profile = json.loads(raw)
+
+    _assert_qwen4_shape_component_route(profile, raw, entry["strata"])
     assert profile[LOOP_PROFILE_FIELD] == str(loop_file)
+    assert entry["strata"][LOOP_PROFILE_FIELD] == str(loop_file)
+
+
+@pytest.mark.parametrize("model_name", ["qwen4-35b-a3b", "qwen4-35b-a3b-loop"])
+def test_qwen4_fixture_keeps_the_component_route_without_a_host_engine_route(
+    tmp_path, monkeypatch, model_name
+):
+    """No generic main-engine component exists; generation never looks for one.
+
+    The generator reads only the entry (plus the Loop file's stat), so an empty
+    HOME/XDG/components tree cannot change the component reference or inject a
+    fallback main-engine route. Per the engine-owner decision (caretaker#95)
+    there is no main-engine route to migrate to: ``strata-q4-lite`` is the shape
+    component whose active package holds the main ``strata`` binary.
+    """
+    home = tmp_path / "empty-home"
+    home.mkdir()
+    components = tmp_path / "empty-components"
+    components.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "empty-xdg-data"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "empty-xdg-state"))
+    monkeypatch.setenv("STRATA_COMPONENTS_DIR", str(components))
+
+    entries, _ = _qwen4_fixture_entries(tmp_path)
+    entry = _strata_variant(entries[model_name])
+
+    path = generate_profile(entry, model_name, tmp_path / "state")
+    raw = path.read_text(encoding="utf-8")
+    profile = json.loads(raw)
+
+    _assert_qwen4_shape_component_route(profile, raw, entry["strata"])
+    assert list(components.iterdir()) == []
+    assert not (tmp_path / "empty-xdg-data").exists()
+    assert not (tmp_path / "empty-xdg-state").exists()
 
 
 # ---------------------------------------------------------------------------
