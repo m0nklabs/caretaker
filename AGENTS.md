@@ -748,6 +748,15 @@ tests/
   `caretaker/strata_profile.py` copies both fields verbatim. Background:
   caretaker#95, Guardian #233.
 
+- **Strata manager doubles mirror `admit_unload` (caretaker#93):** `_unload_llama`
+  reserves llama lifecycle admission before the diagnostics-only VRAM probe, so a
+  busy lock answers `lifecycle_busy` without waiting for the probe timeout. Every
+  `Caretaker` double driving the strata surface (`test_strata_surface.py::_FakeManager`,
+  `test_strata_model_targets.py`, `test_engine_exclusivity.py::_StrataManagerStub`,
+  `test_lifecycle_busy.py`) must implement the same `admit_unload`/`unload` pair, and
+  the admission-before-probe order is pinned with a held lifecycle lock plus a slow
+  `_measure_free_vram` probe.
+
 ## References
 
 - **Dit repo: gefaseerd plan** → `./PLAN.md` (canoniek voor caretaker-werk)

@@ -473,6 +473,52 @@ async def test_api_strata_ensure_refuses_fast_while_the_llama_lifecycle_is_busy(
     assert strata_surface.starts == 0
 
 
+async def test_api_strata_ensure_refuses_busy_before_the_vram_diagnostic(
+    tmp_path: Path,
+    patch_paths: None,
+    monkeypatch: pytest.MonkeyPatch,
+    strata_surface: Any,
+) -> None:
+    """A busy llama lifecycle lock is answered before the diagnostics-only probe.
+
+    The VRAM probe can spend its own timeout (2 s default, 30 s configured) and
+    never gates a start. A request that will be refused for a busy lifecycle must
+    not wait for that probe first (caretaker#93 item 3).
+    """
+    monkeypatch.setenv("CARETAKER_LIFECYCLE_WAIT_SECONDS", "0.05")
+    measured: list[str] = []
+
+    async def _slow_probe() -> dict:
+        measured.append("measure")
+        await asyncio.sleep(2.0)
+        return {
+            "at": "1970-01-01T00:00:00Z",
+            "cards": [{"index": 0, "free_mb": 8000}],
+            "total_free_mb": 8000,
+            "reason": None,
+        }
+
+    monkeypatch.setattr(strata, "_measure_free_vram", _slow_probe)
+    mgr, _proc = _manager(tmp_path, models=dict(STRATA_CATALOG))
+    server.init(mgr)
+
+    async with _holding(mgr), _client() as client:
+        started = time.monotonic()
+        resp = await client.post("/strata/ensure", headers=AUTH)
+        elapsed = time.monotonic() - started
+
+    assert resp.status_code == 409, resp.text
+    body = resp.json()
+    assert body["error"] == "lifecycle_busy"
+    assert body["holder"] == SWITCH_HOLDER
+    assert resp.headers["Retry-After"] == str(server.BUSY_RETRY_AFTER_SECONDS)
+    assert elapsed < 1.0, (
+        f"the busy refusal must come before the probe, took {elapsed:.3f}s"
+    )
+    assert measured == [], "the diagnostics-only VRAM probe ran before admission"
+    assert strata_surface.starts == 0
+
+
 async def test_api_basalt_ensure_refuses_fast_while_the_llama_lifecycle_is_busy(
     tmp_path: Path,
     patch_paths: None,
@@ -510,11 +556,17 @@ async def test_strata_ensure_hands_its_budget_to_the_llama_unload(
     class _Manager:
         models = STRATA_CATALOG
 
-        async def unload(self, *, wait_budget: float | None = None) -> None:
+        @contextlib.asynccontextmanager
+        async def admit_unload(self, *, wait_budget: float | None = None):
             seen.append(wait_budget)
             raise LifecycleBusyError(
                 "busy", holder=SWITCH_HOLDER, wait_budget=wait_budget or 0.0
             )
+            yield  # pragma: no cover - the admission refuses before yielding
+
+        async def unload(self, *, wait_budget: float | None = None) -> None:
+            async with self.admit_unload(wait_budget=wait_budget):
+                pass  # pragma: no cover - the admission refuses before yielding
 
     monkeypatch.setattr(strata, "_manager_getter", lambda: _Manager())
 
@@ -705,11 +757,17 @@ async def test_only_the_remaining_budget_reaches_the_llama_stage(
     class _Manager:
         models = STRATA_CATALOG
 
-        async def unload(self, *, wait_budget: float | None = None) -> None:
+        @contextlib.asynccontextmanager
+        async def admit_unload(self, *, wait_budget: float | None = None):
             seen.append(wait_budget)
             raise LifecycleBusyError(
                 "busy", holder=SWITCH_HOLDER, wait_budget=wait_budget or 0.0
             )
+            yield  # pragma: no cover - the admission refuses before yielding
+
+        async def unload(self, *, wait_budget: float | None = None) -> None:
+            async with self.admit_unload(wait_budget=wait_budget):
+                pass  # pragma: no cover - the admission refuses before yielding
 
     monkeypatch.setattr(strata, "_manager_getter", lambda: _Manager())
     release = asyncio.Event()

@@ -31,6 +31,7 @@ from pathlib import Path
 
 import pytest
 from caretaker import server, strata
+from caretaker.manager_llamacpp import LifecycleBusyError
 from caretaker.manager_strata import (
     StrataAlreadyRunningError,
     StrataConfigError,
@@ -186,7 +187,7 @@ _CATALOG: dict = {
 
 
 class _FakeManager:
-    """Stand-in for ``Caretaker``: ``unload()`` plus the model catalog to resolve."""
+    """Stand-in for ``Caretaker``: admission/unload plus the model catalog to resolve."""
 
     def __init__(
         self,
@@ -199,11 +200,21 @@ class _FakeManager:
         self.models = _CATALOG if models is None else models
         self.unloads = 0
 
+    @contextlib.asynccontextmanager
+    async def admit_unload(self, *, wait_budget: float | None = None):
+        """Mirror ``Caretaker.admit_unload``: reserve, then hand back "unload now"."""
+
+        async def _unload_now() -> None:
+            self.events.append("unload")
+            self.unloads += 1
+            if self.error is not None:
+                raise self.error
+
+        yield _unload_now
+
     async def unload(self, *, wait_budget: float | None = None) -> None:
-        self.events.append("unload")
-        self.unloads += 1
-        if self.error is not None:
-            raise self.error
+        async with self.admit_unload(wait_budget=wait_budget) as unload_now:
+            await unload_now()
 
 
 # ----------------------------------------------------------------- fixtures
@@ -354,6 +365,91 @@ async def test_ensure_refuses_to_start_when_the_unload_fails(monkeypatch):
     assert "did not unload" in str(info.value)
     assert fake_engine.starts == 0
     assert strata._last_use_monotonic is None
+
+
+async def test_a_busy_llama_admission_refuses_before_the_vram_diagnostic(monkeypatch):
+    """The llama lifecycle reservation precedes the diagnostics-only VRAM probe.
+
+    The probe gates nothing and may spend its whole timeout. A request refused for
+    a busy lifecycle lock must not pay that diagnostic first (caretaker#93 item 3).
+    """
+    fake_engine = _FakeEngine(health=(False, True))
+    measured: list[str] = []
+
+    async def _measure() -> dict:
+        measured.append("measure")
+        return {
+            "at": "1970-01-01T00:00:00Z",
+            "cards": [{"index": 0, "free_mb": 8000}],
+            "total_free_mb": 8000,
+            "reason": None,
+        }
+
+    class _BusyManager:
+        models = _CATALOG
+
+        @contextlib.asynccontextmanager
+        async def admit_unload(self, *, wait_budget: float | None = None):
+            raise LifecycleBusyError(
+                "busy",
+                holder="switch_model qwen4-35b-a3b",
+                wait_budget=wait_budget or 0.0,
+            )
+            yield  # pragma: no cover - the admission refuses before yielding
+
+        async def unload(self, *, wait_budget: float | None = None) -> None:
+            async with self.admit_unload(wait_budget=wait_budget):
+                pass  # pragma: no cover - the admission refuses before yielding
+
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
+    monkeypatch.setattr(strata, "_manager_getter", lambda: _BusyManager())
+    monkeypatch.setattr(strata, "_measure_free_vram", _measure)
+
+    with pytest.raises(LifecycleBusyError) as caught:
+        await strata.ensure_strata()
+
+    assert caught.value.holder == "switch_model qwen4-35b-a3b"
+    assert measured == [], "the diagnostics-only VRAM probe ran before admission"
+    assert fake_engine.starts == 0
+
+
+async def test_a_non_busy_admission_error_is_wrapped_as_unload_failed(monkeypatch):
+    """Admission failures other than busy keep the existing typed unload refusal."""
+    fake_engine = _FakeEngine(health=(False, True))
+    measured: list[str] = []
+
+    async def _measure() -> dict:
+        measured.append("measure")
+        return {
+            "at": "1970-01-01T00:00:00Z",
+            "cards": [{"index": 0, "free_mb": 8000}],
+            "total_free_mb": 8000,
+            "reason": None,
+        }
+
+    class _BrokenAdmissionManager:
+        models = _CATALOG
+
+        @contextlib.asynccontextmanager
+        async def admit_unload(self, *, wait_budget: float | None = None):
+            raise RuntimeError("lifecycle guard broke")
+            yield  # pragma: no cover - the admission fails before yielding
+
+        async def unload(self, *, wait_budget: float | None = None) -> None:
+            async with self.admit_unload(wait_budget=wait_budget):
+                pass  # pragma: no cover - the admission fails before yielding
+
+    monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
+    monkeypatch.setattr(strata, "_manager_getter", lambda: _BrokenAdmissionManager())
+    monkeypatch.setattr(strata, "_measure_free_vram", _measure)
+
+    with pytest.raises(StrataLifecycleError) as info:
+        await strata.ensure_strata()
+
+    assert info.value.code == strata.CODE_UNLOAD_FAILED
+    assert "did not unload" in str(info.value)
+    assert measured == []
+    assert fake_engine.starts == 0
 
 
 async def test_ensure_refuses_to_start_without_a_manager_accessor(monkeypatch):

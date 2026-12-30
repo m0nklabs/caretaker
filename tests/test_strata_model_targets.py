@@ -33,6 +33,7 @@ What that buys, per behaviour:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from pathlib import Path
 
@@ -158,9 +159,19 @@ class _FakeManager:
         self.models = dict(models or {})
         self.unloads = 0
 
+    @contextlib.asynccontextmanager
+    async def admit_unload(self, *, wait_budget: float | None = None):
+        """Mirror ``Caretaker.admit_unload``: reserve, then hand back "unload now"."""
+
+        async def _unload_now() -> None:
+            self.unloads += 1
+
+        yield _unload_now
+
     async def unload(self, *, wait_budget: float | None = None) -> None:
         # Mirrors the real ``Caretaker.unload`` signature (caretaker#65).
-        self.unloads += 1
+        async with self.admit_unload(wait_budget=wait_budget) as unload_now:
+            await unload_now()
 
 
 # ----------------------------------------------------------------- fixtures
