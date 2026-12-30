@@ -60,6 +60,14 @@ QWEN4_TOKENIZER = "/home/flip/models/strata/packs/qwen4-35b-a3b-ud-q4_k_xl/token
 #: The engine's working directory, from the same working run config.
 QWEN4_CWD = "/home/flip/strata/control"
 
+#: The engine route the two Qwen4 entries use (caretaker#95): ``strata-q4-lite`` is
+#: the shape component whose active package holds the main ``strata`` binary (and
+#: ``strata-vision``), not the removed second program. ``component:`` resolves to
+#: whichever engine package the signed feed activates, so the values are kept
+#: verbatim and never rewritten to a version-pinned path.
+QWEN4_STRATA_EXE = "component:strata-q4-lite/strata"
+QWEN4_STRATA_ARCH = "qwen4exp_q4_lite"
+
 #: The engine *inputs* every valid Strata entry must carry — without a tokenizer
 #: path ``strata serve`` refuses the config, and it needs ``cwd`` alongside it.
 #: Defined once, in the file that owns the engine's shape, and imported by
@@ -647,6 +655,55 @@ def test_a_loop_path_that_cannot_be_inspected_is_a_typed_error(tmp_path, monkeyp
 
     assert "cannot be inspected" in str(excinfo.value)
     assert not target_dir.exists()
+
+
+# ---------------------------------------------------------------------------
+# The Qwen4 entries keep the strata-q4-lite shape-component engine route (#95)
+# ---------------------------------------------------------------------------
+
+
+def _assert_qwen4_shape_component_route(profile, raw):
+    """Both Qwen4 profiles keep the shape-component route, copied verbatim.
+
+    The shape component is not the removed second program: its active package
+    holds the main ``strata`` binary, and ``component:`` resolves to the engine
+    package the signed feed activates. A version-pinned path would go stale, and
+    the retired ``STRATA_QWEN4_ON_MAIN`` switch must not reappear in the profile.
+    """
+    exe = profile["exe"]
+    assert exe == QWEN4_STRATA_EXE
+    assert exe.startswith("component:")
+    assert "/engine/0." not in exe
+    assert "/engine/" not in exe
+    assert profile["arch"] == QWEN4_STRATA_ARCH
+    assert "STRATA_QWEN4_ON_MAIN" not in raw
+    assert all("STRATA_QWEN4_ON_MAIN" not in arg for arg in profile["args"])
+
+
+def test_qwen4_35b_a3b_keeps_the_shape_component_route(tmp_path):
+    entry = _entry()
+    entry["strata"]["exe"] = QWEN4_STRATA_EXE
+    entry["strata"]["arch"] = QWEN4_STRATA_ARCH
+
+    path = generate_profile(entry, "qwen4-35b-a3b", tmp_path)
+    raw = path.read_text(encoding="utf-8")
+
+    _assert_qwen4_shape_component_route(json.loads(raw), raw)
+
+
+def test_qwen4_35b_a3b_loop_keeps_the_shape_component_route_and_loop(tmp_path):
+    loop_file = _loop_file(tmp_path)
+    entry = _entry()
+    entry["strata"]["exe"] = QWEN4_STRATA_EXE
+    entry["strata"]["arch"] = QWEN4_STRATA_ARCH
+    entry["strata"][LOOP_PROFILE_FIELD] = str(loop_file)
+
+    path = generate_profile(entry, "qwen4-35b-a3b-loop", tmp_path)
+    raw = path.read_text(encoding="utf-8")
+    profile = json.loads(raw)
+
+    _assert_qwen4_shape_component_route(profile, raw)
+    assert profile[LOOP_PROFILE_FIELD] == str(loop_file)
 
 
 # ---------------------------------------------------------------------------

@@ -738,6 +738,15 @@ tests/
   add `/apps/<id>/ensure|release`, SIGKILL, sudo or touch systemctl; harness MCP URLs
   are not moved. Regression coverage: `tests/test_app_lease_observer.py`.
 
+- **Strata component vs program (#95):** `strata-q4-lite` is the Qwen4 *shape
+  component*, not the removed second program. Its active package holds the main
+  `strata` binary (and `strata-vision`), and `component:strata-q4-lite/strata`
+  resolves to the active installed engine, so the Qwen4 entries keep
+  `exe: component:strata-q4-lite/strata` and `arch: qwen4exp_q4_lite`. Never pin a
+  version path (signed-feed updates switch the package) or emit the retired
+  `STRATA_QWEN4_ON_MAIN`; `caretaker/strata_profile.py` copies both fields verbatim.
+  Background: caretaker#95, Guardian #233.
+
 ## References
 
 - **Dit repo: gefaseerd plan** → `./PLAN.md` (canoniek voor caretaker-werk)

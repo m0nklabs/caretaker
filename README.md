@@ -62,6 +62,20 @@ concurrent listeners). Idle eviction, graceful unload/save-and-quit,
 per-app ensure/release routes and `systemctl start/stop` are **slice 3b+** and are
 not implemented.
 
+## Strata model profiles
+
+Caretaker generates a `strata serve --profile` run config from each `kind: strata`
+model entry and copies the entry's `strata.exe` and `strata.arch` verbatim; it never
+invents or rewrites an engine route. The Qwen4 entries (`qwen4-35b-a3b` and
+`qwen4-35b-a3b-loop`) keep `exe: component:strata-q4-lite/strata` and
+`arch: qwen4exp_q4_lite`. `strata-q4-lite` is the **shape component** name, not the
+removed second program: its active package contains the main `strata` binary (and
+`strata-vision`), and `component:` resolution follows the active installed engine,
+so signed-feed updates switch it without a caretaker change. Do not pin a version
+path, and the retired `STRATA_QWEN4_ON_MAIN` switch is not emitted. Background:
+[caretaker#95](https://github.com/m0nklabs/caretaker/issues/95) and
+[Guardian #233](https://github.com/m0nklabs/guardian-llmprovider-gateway/issues/233).
+
 ## Development checks
 
 Use a dedicated virtual environment rather than system or shared-runner packages:
