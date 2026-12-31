@@ -23,9 +23,11 @@ A–E history remains there, explicitly historical. Unit CI does not certify nat
 services or GPUs; untested cells remain explicit.
 
 See [AGENTS.md](AGENTS.md) for engineering rules and [the handoff](docs/HANDOFF.md)
-for dated evidence and open work. Deployment drift [#19](https://github.com/m0nklabs/caretaker-llamacpp/issues/19),
-review infrastructure [#21](https://github.com/m0nklabs/caretaker-llamacpp/issues/21)
-and local coverage [#22](https://github.com/m0nklabs/caretaker-llamacpp/issues/22)
+for dated evidence and open work. Current Linux deployment topology and the
+running-head check are in [docs/deployment.md](docs/deployment.md). Deployment
+drift [#19](https://github.com/m0nklabs/caretaker/issues/19),
+review infrastructure [#21](https://github.com/m0nklabs/caretaker/issues/21)
+and local coverage [#22](https://github.com/m0nklabs/caretaker/issues/22)
 remain distinct from the mission documentation; merged source is not proof of
 running deployment. No runtime/service change follows from this roadmap.
 
