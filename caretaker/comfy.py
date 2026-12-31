@@ -72,10 +72,13 @@ Two mechanisms live here:
    Comfy UI (``GET /``), ``POST /interrupt``, ``POST /free``, ... — keeps the
    wake path: the proxy runs ``CARETAKER_COMFY_START_COMMAND`` (e.g.
    ``schtasks /Run /tn ComfyUIServer``), waits until the internal ``/queue``
-   answers (up to ``CARETAKER_COMFY_WAKE_TIMEOUT``, default 90 s — Comfy's
-   python startup is slow), then pumps bytes both ways transparently (HTTP and
-   the ``/ws`` websocket flow through the raw TCP pipe); non-probe requests are
-   replayed into the pump byte-identically and exactly once, so
+   answers (one active wake deadline from before the pre-wake probe through
+   the typed ``comfy_wake_timeout`` 503, derived from
+   ``CARETAKER_COMFY_WAKE_TIMEOUT``, default 90 s — Comfy's python startup is
+   slow; the request-head read is bounded separately by
+   ``CARETAKER_COMFY_HEAD_TIMEOUT``), then pumps bytes both ways transparently
+   (HTTP and the ``/ws`` websocket flow through the raw TCP pipe); non-probe
+   requests are replayed into the pump byte-identically and exactly once, so
    ``_WorkSniffer`` and the idle hold still see them. A client that sends no
    request head within the bound is closed quietly without waking ComfyUI.
 
@@ -106,7 +109,16 @@ Config (env, mirrors the TTS/STT module idiom):
                                     the bound is closed without waking ComfyUI
                                     (caretaker#104).
 - ``CARETAKER_COMFY_INTERNAL_URL``  the real Comfy URL behind the proxy
-- ``CARETAKER_COMFY_WAKE_TIMEOUT``  max seconds to wait for a cold start
+- ``CARETAKER_COMFY_WAKE_TIMEOUT``  total seconds for one active wake, from
+                                    before the proxy's pre-wake probe through
+                                    the typed ``comfy_wake_timeout`` 503
+                                    (default 90). It covers the pre-wake probe,
+                                    the app-lease guard and pre-start eviction,
+                                    the ``_start_lock`` wait, the start command,
+                                    the readiness poll and the cancelled child's
+                                    kill/reap cleanup. The request-head read is
+                                    bounded separately by
+                                    ``CARETAKER_COMFY_HEAD_TIMEOUT``.
 - ``CARETAKER_COMFY_CLOSE_GRACE``   seconds a *complete* request's answer may
                                     still land after the client's side ended
                                     (default 2; 0 = close at once). A client
@@ -180,6 +192,7 @@ import math
 import os
 import time
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from typing import Any
 from urllib.parse import urlparse
 
@@ -190,14 +203,28 @@ from . import config as config_mod
 
 logger = logging.getLogger("caretaker.comfy")
 
+# One active wake's absolute deadline is propagated into start_comfy() and the
+# cancelled start child's reap through ContextVars rather than new keyword
+# arguments, so direct callers and existing start_comfy()/_shell() test doubles
+# keep their signatures while each proxied connection still carries its own
+# deadline.
+_wake_deadline: ContextVar[float | None] = ContextVar(
+    "caretaker_comfy_wake_deadline", default=None
+)
+_shell_reap_deadline: ContextVar[float | None] = ContextVar(
+    "caretaker_comfy_shell_reap_deadline", default=None
+)
+
 
 class ComfyWakeTimeout(TimeoutError):
-    """Comfy did not become ready within the total wake budget.
+    """Comfy did not become ready within the total wake deadline.
 
-    Raised by :func:`start_comfy` when waiting for the start lock, running the
-    start command and polling readiness together exceed
-    ``CARETAKER_COMFY_WAKE_TIMEOUT``. Callers translate it to the typed 503
-    ``comfy_wake_timeout`` refusal (caretaker#58).
+    Raised when the active wake — the proxy's pre-wake probe, app-lease guard,
+    pre-start eviction, the ``_start_lock`` wait, the start command, the
+    readiness poll and child cleanup — exceeds one deadline derived from
+    ``CARETAKER_COMFY_WAKE_TIMEOUT``. The request-head read is bounded
+    separately by ``CARETAKER_COMFY_HEAD_TIMEOUT``. Callers translate it to the
+    typed 503 ``comfy_wake_timeout`` refusal (caretaker#58).
     """
 
 
@@ -342,6 +369,13 @@ def _wake_timeout_seconds() -> float:
     return value
 
 
+def _wake_timeout_error(budget: float) -> ComfyWakeTimeout:
+    """Build the typed wake-timeout error carrying the configured budget."""
+    return ComfyWakeTimeout(
+        f"Comfy did not become ready within the wake timeout ({budget:g} s)"
+    )
+
+
 def comfy_url() -> str:
     """Internal probe URL: env override, else the settings-yaml comfyui_url."""
     override = _env("CARETAKER_COMFY_URL", "").strip()
@@ -395,27 +429,54 @@ async def _queue_snapshot(timeout_s: float = 5.0) -> dict[str, Any] | None:
 _SHELL_REAP_TIMEOUT_S = 1.0
 
 
+def _shell_reap_reserve(remaining: float) -> float:
+    """Part of the wake budget kept back for killing/reaping a cancelled child.
+
+    Ordinary budgets keep the full ``_SHELL_REAP_TIMEOUT_S``; a sub-second
+    remaining budget scales the reserve to a quarter so the cleanup still fits
+    inside the total deadline."""
+    return min(_SHELL_REAP_TIMEOUT_S, max(0.0, remaining) * 0.25)
+
+
+def _shell_reap_timeout_s() -> float:
+    """Reap bound for a cancelled lifecycle child (wake-deadline aware)."""
+    deadline = _shell_reap_deadline.get()
+    if deadline is None:
+        return _SHELL_REAP_TIMEOUT_S
+    return min(_SHELL_REAP_TIMEOUT_S, max(0.0, deadline - time.monotonic()))
+
+
 async def _discard_shell_child(proc: asyncio.subprocess.Process, *, label: str) -> None:
     """Kill a cancelled lifecycle shell child and reap it briefly.
 
     Same cleanup shape as ``apps._discard_child``: cancellation of a start or
     stop command must not leave its direct child running (caretaker#58). The
-    reap is bounded so cleanup never holds the caller forever."""
+    reap is bounded (by the wake cleanup deadline when one is reserved) so
+    cleanup never holds the caller forever or past its wake budget."""
     try:
         proc.kill()
     except ProcessLookupError:
         pass
     except Exception as exc:  # noqa: BLE001 — cleanup never becomes the failure
         logger.debug("Comfy %s: could not kill shell child: %r", label, exc)
+    reap_timeout = _shell_reap_timeout_s()
+    if reap_timeout <= 0:
+        logger.warning(
+            "⚠️ Comfy %s: no cleanup time left in the wake budget for child %s — "
+            "leaving its exit to the child watcher",
+            label,
+            proc.pid,
+        )
+        return
     try:
-        await asyncio.wait_for(proc.wait(), timeout=_SHELL_REAP_TIMEOUT_S)
+        await asyncio.wait_for(proc.wait(), timeout=reap_timeout)
     except TimeoutError:
         logger.warning(
             "⚠️ Comfy %s: child %s survived SIGKILL within %gs — leaving its exit to "
             "the child watcher",
             label,
             proc.pid,
-            _SHELL_REAP_TIMEOUT_S,
+            reap_timeout,
         )
     except ProcessLookupError:
         pass
@@ -454,40 +515,59 @@ async def start_comfy() -> bool:
 
     One total budget (``CARETAKER_COMFY_WAKE_TIMEOUT``, default 90 s) bounds
     the whole cold-start critical section: waiting for ``_start_lock``, the
-    start command and the readiness polling. Expiry raises
-    :class:`ComfyWakeTimeout` instead of returning False (caretaker#58).
+    start command and the readiness polling. A caller that already set an
+    absolute wake deadline (the proxy, from before its pre-wake probe) passes
+    it through the ``_wake_deadline`` context; a no-argument call derives the
+    deadline from the budget here. Part of the remaining budget is reserved
+    for killing/reaping a cancelled start child, so cleanup cannot push the
+    total past the deadline. Expiry raises :class:`ComfyWakeTimeout` instead
+    of returning False (caretaker#58).
 
     Takes the same active-app-lease claim as every ensure path (zero wait) so
     the Comfy wake proxy and any other caller cannot start a GPU workload while
     an app holds an active lease. Raises ``apps.AppLeaseBusyError``; callers
     translate it to the flat ``gpu_busy_app_active`` refusal.
     """
-    await apps_mod.guard_app_leases(0)
     budget = _wake_timeout_seconds()
+    deadline = _wake_deadline.get()
+    if deadline is None:
+        deadline = time.monotonic() + budget
+    if deadline - time.monotonic() <= 0:
+        logger.warning("⚠️ Comfy did not answer within the wake timeout (%.3g s)", budget)
+        raise _wake_timeout_error(budget)
+    await apps_mod.guard_app_leases(0)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        logger.warning("⚠️ Comfy did not answer within the wake timeout (%.3g s)", budget)
+        raise _wake_timeout_error(budget)
+    reserve = _shell_reap_reserve(remaining)
+    operation_deadline = deadline - reserve
+    reap_token = _shell_reap_deadline.set(deadline)
     try:
-        async with asyncio.timeout(budget) as cm:
-            async with _start_lock:
-                if await _queue_snapshot(timeout_s=3.0) is not None:
-                    return True  # already up (race with another waker)
-                started = await _shell(
-                    _env("CARETAKER_COMFY_START_COMMAND", ""), label="start"
-                )
-                if not started:
-                    return False
-                while True:
+        try:
+            async with asyncio.timeout_at(operation_deadline) as cm:
+                async with _start_lock:
                     if await _queue_snapshot(timeout_s=3.0) is not None:
-                        logger.info("✅ Comfy up after wake — serving")
-                        return True
-                    await asyncio.sleep(2.0)
-    except TimeoutError:
-        if cm.expired():
-            logger.warning(
-                "⚠️ Comfy did not answer within the wake timeout (%.3g s)", budget
-            )
-            raise ComfyWakeTimeout(
-                f"Comfy did not become ready within the wake timeout ({budget:g} s)"
-            ) from None
-        raise
+                        return True  # already up (race with another waker)
+                    started = await _shell(
+                        _env("CARETAKER_COMFY_START_COMMAND", ""), label="start"
+                    )
+                    if not started:
+                        return False
+                    while True:
+                        if await _queue_snapshot(timeout_s=3.0) is not None:
+                            logger.info("✅ Comfy up after wake — serving")
+                            return True
+                        await asyncio.sleep(2.0)
+        except TimeoutError:
+            if cm.expired():
+                logger.warning(
+                    "⚠️ Comfy did not answer within the wake timeout (%.3g s)", budget
+                )
+                raise _wake_timeout_error(budget) from None
+            raise
+    finally:
+        _shell_reap_deadline.reset(reap_token)
 
 
 async def stop_comfy() -> bool:
@@ -1787,10 +1867,14 @@ async def _probe_free_vram_mb() -> int | None:
 
 
 async def _synthetic_503(
-    reader: asyncio.StreamReader, writer: asyncio.StreamWriter, body: dict[str, Any]
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    body: dict[str, Any],
+    *,
+    deadline: float | None = None,
 ) -> None:
     """Answer a not-yet-piped connection with a minimal HTTP 503 + JSON body."""
-    await _synthetic_response(reader, writer, body)
+    await _synthetic_response(reader, writer, body, deadline=deadline)
 
 
 async def _synthetic_response(
@@ -1801,13 +1885,16 @@ async def _synthetic_response(
     status_code: int = 503,
     reason: str = "Service Unavailable",
     headers: dict[str, str] | None = None,
+    deadline: float | None = None,
 ) -> None:
     """Answer a not-yet-piped connection with a minimal HTTP response + JSON body.
 
     The proxy speaks raw bytes; this is only ever sent BEFORE forwarding
     starts, so no HTTP parsing is involved. Inbound bytes are drained first
     (bounded): closing a socket with unread client data makes the TCP stack
-    emit RST, which can discard the response before the client ever reads it."""
+    emit RST, which can discard the response before the client ever reads it.
+    ``deadline`` caps that drain so an active-wake refusal still lands within
+    the shared wake budget."""
     payload = json.dumps(body).encode()
     extra = "".join(f"{name}: {value}\r\n" for name, value in (headers or {}).items())
     head = (
@@ -1819,9 +1906,16 @@ async def _synthetic_response(
     ).encode()
     try:
         drain_deadline = time.monotonic() + 2.0
-        while time.monotonic() < drain_deadline:
+        if deadline is not None:
+            drain_deadline = min(drain_deadline, deadline)
+        while True:
+            remaining = drain_deadline - time.monotonic()
+            if remaining <= 0:
+                break
             try:
-                if not await asyncio.wait_for(reader.read(65536), timeout=0.25):
+                if not await asyncio.wait_for(
+                    reader.read(65536), timeout=min(0.25, remaining)
+                ):
                     break  # EOF — the client is already gone
             except TimeoutError:
                 break  # nothing more inbound within the read budget
@@ -1839,6 +1933,8 @@ async def _synthetic_app_lease_refusal(
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
     exc: apps_mod.AppLeaseBusyError,
+    *,
+    deadline: float | None = None,
 ) -> None:
     """Flat 409 ``gpu_busy_app_active`` on the raw wake-proxy connection."""
     await _synthetic_response(
@@ -1848,6 +1944,7 @@ async def _synthetic_app_lease_refusal(
         status_code=409,
         reason="Conflict",
         headers={"Retry-After": str(exc.retry_after_seconds)},
+        deadline=deadline,
     )
 
 
@@ -2428,7 +2525,16 @@ async def _prepare_upstream(session: _ProxySession) -> bool:
 
     Nothing here marks work: the prefetched head is only classified for the
     wake/gate decision; ``_WorkSniffer`` in the pump still decides what counts
-    as work once the complete request has arrived."""
+    as work once the complete request has arrived.
+
+    The active non-probe wake runs under one absolute deadline derived from
+    ``CARETAKER_COMFY_WAKE_TIMEOUT``, set BEFORE the pre-wake probe: the capped
+    probe, the app-lease guard, the ``evict`` pre-start gate, ``start_comfy()``
+    (lock wait, start command, readiness poll, child cleanup) and the final
+    typed 503 share it. An exhausted deadline answers the typed 503 without
+    starting or waiting. The request-head read above is bounded separately by
+    ``CARETAKER_COMFY_HEAD_TIMEOUT``; the post-start slot wait and VRAM gate
+    keep their own budgets."""
     client_reader = session.client_reader
     client_writer = session.client_writer
     head, kind = await _prefetch_request_head(client_reader)
@@ -2473,51 +2579,114 @@ async def _prepare_upstream(session: _ProxySession) -> bool:
             return False
         session.attach_upstream(upstream_reader, upstream_writer)
         return True
-    comfy_up = await _queue_snapshot() is not None
-    if not comfy_up:
-        # The wake proxy starts Comfy directly (not via /comfy/ensure): take the
-        # same active-app-lease claim BEFORE the pre-start VRAM gate can release
-        # another engine or any start command can run. No opt-in wait here; the
-        # raw proxy answers the flat typed refusal and never starts Comfy.
+    # One absolute wake deadline covers the whole active wake from BEFORE the
+    # pre-wake probe through the typed 503 (caretaker#58): the probe, guard,
+    # pre-start eviction, start lock/command/poll/cleanup and the response
+    # drain all share it. The request-head read above is a separate bound.
+    budget = _wake_timeout_seconds()
+    wake_deadline = time.monotonic() + budget
+    deadline_token = _wake_deadline.set(wake_deadline)
+    try:
         try:
-            await apps_mod.guard_app_leases(0)
-        except apps_mod.AppLeaseBusyError as exc:
-            logger.info("Comfy wake proxy: active app lease — not starting comfy")
-            await _synthetic_app_lease_refusal(client_reader, client_writer, exc)
-            return False
-        # Under ``evict`` the GPU must be free BEFORE Comfy claims it. The
-        # wake's own release is done here, ahead of the start, because (a)
-        # comfy has no cache to nudge while it is down, and (b) a release that
-        # fails or cannot be confirmed must reject the wake rather than start
-        # comfy on top of the engine that still holds the VRAM. ``wait`` and
-        # ``fail`` deliberately keep the historical start-then-gate order: they
-        # never release another engine, and a client's 503 is the same either
-        # way. Gate off (threshold 0) makes this a no-op.
-        if _vram_policy() == "evict":
-            gate_error = await _vram_gate(comfy_running=False)
-            if gate_error is not None:
-                logger.warning(
-                    "⚠️ Comfy wake proxy: not starting comfy — %s", gate_error["message"]
+            remaining = wake_deadline - time.monotonic()
+            if remaining <= 0:
+                raise _wake_timeout_error(budget)
+            try:
+                comfy_up = (
+                    await asyncio.wait_for(_queue_snapshot(), timeout=remaining)
+                ) is not None
+            except TimeoutError:
+                # The capped pre-wake probe consumed the remaining budget.
+                raise _wake_timeout_error(budget) from None
+            if not comfy_up:
+                if wake_deadline - time.monotonic() <= 0:
+                    raise _wake_timeout_error(budget)
+                # The wake proxy starts Comfy directly (not via /comfy/ensure): take the
+                # same active-app-lease claim BEFORE the pre-start VRAM gate can release
+                # another engine or any start command can run. No opt-in wait here; the
+                # raw proxy answers the flat typed refusal and never starts Comfy.
+                try:
+                    await apps_mod.guard_app_leases(0)
+                except apps_mod.AppLeaseBusyError as exc:
+                    logger.info("Comfy wake proxy: active app lease — not starting comfy")
+                    await _synthetic_app_lease_refusal(
+                        client_reader, client_writer, exc, deadline=wake_deadline
+                    )
+                    return False
+                if wake_deadline - time.monotonic() <= 0:
+                    raise _wake_timeout_error(budget)
+                # Under ``evict`` the GPU must be free BEFORE Comfy claims it. The
+                # wake's own release is done here, ahead of the start, because (a)
+                # comfy has no cache to nudge while it is down, and (b) a release that
+                # fails or cannot be confirmed must reject the wake rather than start
+                # comfy on top of the engine that still holds the VRAM. ``wait`` and
+                # ``fail`` deliberately keep the historical start-then-gate order: they
+                # never release another engine, and a client's 503 is the same either
+                # way. Gate off (threshold 0) makes this a no-op. The pre-start gate
+                # runs under the remaining wake deadline: its configured wait budget
+                # is capped by the wake deadline so eviction time counts.
+                if _vram_policy() == "evict":
+                    remaining = wake_deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise _wake_timeout_error(budget)
+                    try:
+                        gate_error = await asyncio.wait_for(
+                            _vram_gate(comfy_running=False), timeout=remaining
+                        )
+                    except TimeoutError:
+                        raise _wake_timeout_error(budget) from None
+                    if gate_error is not None:
+                        if wake_deadline - time.monotonic() <= 0:
+                            raise _wake_timeout_error(budget)
+                        logger.warning(
+                            "⚠️ Comfy wake proxy: not starting comfy — %s",
+                            gate_error["message"],
+                        )
+                        await _synthetic_503(
+                            client_reader,
+                            client_writer,
+                            gate_error,
+                            deadline=wake_deadline,
+                        )
+                        return False
+                if wake_deadline - time.monotonic() <= 0:
+                    raise _wake_timeout_error(budget)
+                logger.info(
+                    "Comfy wake proxy: connection on the public port — starting Comfy"
                 )
-                await _synthetic_503(client_reader, client_writer, gate_error)
-                return False
-        logger.info("Comfy wake proxy: connection on the public port — starting Comfy")
-        try:
-            if not await start_comfy():
-                return False
-        except apps_mod.AppLeaseBusyError as exc:
-            # A lease appeared between the pre-gate check and start_comfy's
-            # own zero-wait guard: answer the same typed refusal.
-            await _synthetic_app_lease_refusal(client_reader, client_writer, exc)
-            return False
+                remaining = wake_deadline - time.monotonic()
+                try:
+                    woke = await asyncio.wait_for(start_comfy(), timeout=remaining)
+                except ComfyWakeTimeout:
+                    raise
+                except TimeoutError:
+                    # start_comfy() itself is deadline-bound; this outer bound also
+                    # covers a caller double or guard that ignores the context.
+                    raise _wake_timeout_error(budget) from None
+                except apps_mod.AppLeaseBusyError as exc:
+                    # A lease appeared between the pre-gate check and start_comfy's
+                    # own zero-wait guard: answer the same typed refusal.
+                    await _synthetic_app_lease_refusal(
+                        client_reader, client_writer, exc, deadline=wake_deadline
+                    )
+                    return False
+                if not woke:
+                    return False
         except ComfyWakeTimeout:
-            # The cold start exhausted its total budget (caretaker#58): answer
+            # The active wake exhausted its total deadline (caretaker#58): answer
             # a typed 503 instead of closing the client silently.
             logger.warning("⚠️ Comfy wake proxy: wake timeout — answering 503")
             if session.client_gone():
                 return False
-            await _synthetic_503(client_reader, client_writer, wake_timeout_body())
+            await _synthetic_503(
+                client_reader,
+                client_writer,
+                wake_timeout_body(),
+                deadline=wake_deadline,
+            )
             return False
+    finally:
+        _wake_deadline.reset(deadline_token)
     if session.client_gone():
         return False  # a cold start can take a minute; the client may be gone
     ok, _sem = await _acquire_slot(

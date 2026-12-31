@@ -808,6 +808,21 @@ tests/
   warn+default). Regression coverage: `tests/test_comfy_lifecycle.py`,
   `tests/test_app_lease_observer.py`.
 
+- **The whole active wake shares one absolute deadline (caretaker#58):** the
+  proxy sets `wake_deadline = time.monotonic() + _wake_timeout_seconds()`
+  BEFORE its pre-wake probe and carries it through the guard, pre-start
+  eviction and `start_comfy()` via the `_wake_deadline` ContextVar (keeps
+  existing zero-arg `start_comfy()`/`_shell()` doubles working; a no-arg
+  `start_comfy()` still derives its own deadline). `start_comfy()` reserves
+  `_shell_reap_reserve()` inside the deadline and `_discard_shell_child()`
+  reads `_shell_reap_deadline` so a cancelled child's kill/reap cannot outlive
+  the budget. Cap the pre-probe with `asyncio.wait_for` and cap
+  `_synthetic_response()`'s inbound drain by the same deadline, or the typed
+  503 lands ~0.25 s late. The head read and post-start slot/VRAM gate keep
+  their own bounds. Pin the total from pre-probe to 503 with sub-second
+  budgets; mutation checks: removing the reserve, reap bound, propagation or
+  drain cap must fail.
+
 ## References
 
 - **Dit repo: gefaseerd plan** → `./PLAN.md` (canoniek voor caretaker-werk)

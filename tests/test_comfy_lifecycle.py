@@ -5209,3 +5209,316 @@ async def test_proxy_real_wake_budget_answers_typed_503_within_budget(
     assert status == 503
     assert json.loads(body)["error"] == "comfy_wake_timeout"
     assert elapsed < 1.5, f"proxy answered after {elapsed:.2f}s for a 0.3s budget"
+
+
+@pytest.mark.asyncio
+async def test_proxy_wake_deadline_starts_before_pre_probe(
+    monkeypatch, proxy_listener
+):
+    """The wake budget starts BEFORE the pre-wake probe, not at start_comfy().
+
+    A slow pre-probe must eat into the budget: with a 0.3 s budget, a 0.25 s
+    probe and a held start lock the typed 503 has to arrive within the budget
+    measured from before the probe, not ~0.55 s later.
+    """
+    _env(
+        monkeypatch,
+        CARETAKER_COMFY_WAKE_TIMEOUT="0.3",
+        CARETAKER_COMFY_START_COMMAND="echo start",
+    )
+    probe_calls: list[int] = []
+
+    async def slow_down(*, timeout_s=5.0):
+        probe_calls.append(1)
+        await asyncio.sleep(0.25)
+
+    monkeypatch.setattr(comfy_mod, "_queue_snapshot", slow_down)
+    port = await proxy_listener()
+    async with comfy_mod._start_lock:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        try:
+            started = time.monotonic()
+            writer.write(b"POST /prompt HTTP/1.0\r\nContent-Length: 0\r\n\r\n")
+            await writer.drain()
+            try:
+                status, body = await asyncio.wait_for(_read_response(reader), timeout=2.0)
+            except TimeoutError:
+                pytest.fail("the wake proxy held the connection past the wake budget")
+            elapsed = time.monotonic() - started
+        finally:
+            writer.close()
+    assert status == 503
+    assert json.loads(body)["error"] == "comfy_wake_timeout"
+    assert probe_calls, "the pre-wake probe never ran"
+    assert elapsed <= 0.45, (
+        f"proxy answered after {elapsed:.2f}s for a 0.3s budget that starts "
+        "before the pre-wake probe"
+    )
+
+
+@pytest.mark.asyncio
+async def test_proxy_wake_deadline_covers_pre_probe_and_hanging_start_cleanup(
+    monkeypatch, proxy_listener, io_guard
+):
+    """The whole active wake (pre-probe through child cleanup) fits the budget.
+
+    A 0.4 s budget: the pre-probe spends 0.15 s, the start command hangs (its
+    child must be killed/reaped inside the remaining budget), and the typed 503
+    still arrives within ~0.4 s from before the probe.
+    """
+    if sys.platform == "win32":
+        pytest.skip("POSIX shell child cleanup test")
+    _env(
+        monkeypatch,
+        CARETAKER_COMFY_WAKE_TIMEOUT="0.4",
+        CARETAKER_COMFY_START_COMMAND="exec sleep 10",
+    )
+
+    async def slow_down(*, timeout_s=5.0):
+        await asyncio.sleep(0.15)
+
+    monkeypatch.setattr(comfy_mod, "_queue_snapshot", slow_down)
+    with _allow_shell_child(monkeypatch, io_guard, "exec sleep 10") as children:
+        port = await proxy_listener()
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        try:
+            started = time.monotonic()
+            writer.write(b"POST /prompt HTTP/1.0\r\nContent-Length: 0\r\n\r\n")
+            await writer.drain()
+            try:
+                status, body = await asyncio.wait_for(_read_response(reader), timeout=2.0)
+            except TimeoutError:
+                pytest.fail("the wake proxy held the connection past the wake budget")
+            elapsed = time.monotonic() - started
+        finally:
+            writer.close()
+        assert children, "the start command was never spawned"
+        assert all(child.poll() is not None for child in children), (
+            "the cancelled start command child was left running"
+        )
+    assert status == 503
+    assert json.loads(body)["error"] == "comfy_wake_timeout"
+    assert elapsed <= 0.55, (
+        f"proxy answered after {elapsed:.2f}s for a 0.4s budget that starts "
+        "before the pre-wake probe"
+    )
+
+
+@pytest.mark.asyncio
+async def test_prepare_upstream_guard_elapsed_counts_toward_wake_budget(monkeypatch):
+    """Guard time before start_comfy() eats into the same absolute wake deadline."""
+    _env(
+        monkeypatch,
+        CARETAKER_COMFY_WAKE_TIMEOUT="0.3",
+        CARETAKER_COMFY_START_COMMAND="echo start",
+    )
+
+    async def snap(*, timeout_s=5.0):
+        return None
+
+    guard_calls: list[int] = []
+
+    async def slow_guard(wait):
+        guard_calls.append(wait)
+        if len(guard_calls) == 1:
+            await asyncio.sleep(0.25)
+
+    monkeypatch.setattr(comfy_mod, "_queue_snapshot", snap)
+    monkeypatch.setattr(comfy_mod.apps_mod, "guard_app_leases", slow_guard)
+    writer = _FakeWriter()
+    session = comfy_mod._ProxySession(_HeadReader(), writer)
+    async with comfy_mod._start_lock:
+        started = time.monotonic()
+        assert await asyncio.wait_for(
+            comfy_mod._prepare_upstream(session), timeout=2.0
+        ) is False
+        elapsed = time.monotonic() - started
+    body = writer.body()
+    assert b"503 Service Unavailable" in body
+    assert b"comfy_wake_timeout" in body
+    assert elapsed <= 0.45, (
+        f"wake answered after {elapsed:.2f}s for a 0.3s budget including 0.25s guard"
+    )
+
+
+@pytest.mark.asyncio
+async def test_prepare_upstream_evict_elapsed_counts_toward_wake_budget(monkeypatch):
+    """Pre-start eviction elapsed time eats into the same absolute wake deadline."""
+    _env(
+        monkeypatch,
+        CARETAKER_COMFY_WAKE_TIMEOUT="0.3",
+        CARETAKER_COMFY_VRAM_MIN_FREE_MB="1000",
+        CARETAKER_COMFY_VRAM_POLICY="evict",
+        CARETAKER_COMFY_VRAM_WAIT_SECONDS="60",
+    )
+
+    async def snap(*, timeout_s=5.0):
+        return None
+
+    gate_calls: list[object] = []
+
+    async def slow_gate(*, comfy_running=None):
+        gate_calls.append(comfy_running)
+        await asyncio.sleep(0.25)
+
+    monkeypatch.setattr(comfy_mod, "_queue_snapshot", snap)
+    monkeypatch.setattr(comfy_mod, "_vram_gate", slow_gate)
+    writer = _FakeWriter()
+    session = comfy_mod._ProxySession(_HeadReader(), writer)
+    async with comfy_mod._start_lock:
+        started = time.monotonic()
+        assert await asyncio.wait_for(
+            comfy_mod._prepare_upstream(session), timeout=2.0
+        ) is False
+        elapsed = time.monotonic() - started
+    body = writer.body()
+    assert gate_calls == [False]
+    assert b"503 Service Unavailable" in body
+    assert b"comfy_wake_timeout" in body
+    assert elapsed <= 0.45, (
+        f"wake answered after {elapsed:.2f}s for a 0.3s budget including 0.25s evict"
+    )
+
+
+@pytest.mark.asyncio
+async def test_prepare_upstream_exhausted_wake_budget_fails_without_start_or_wait(
+    monkeypatch,
+):
+    """A pre-probe that exhausts the budget answers typed 503 without guard/start."""
+    _env(
+        monkeypatch,
+        CARETAKER_COMFY_WAKE_TIMEOUT="0.2",
+        CARETAKER_COMFY_START_COMMAND="echo start",
+    )
+
+    async def slow_down(*, timeout_s=5.0):
+        await asyncio.sleep(0.5)  # ignores its own timeout on purpose
+
+    guard_calls: list[int] = []
+
+    async def recording_guard(wait):
+        guard_calls.append(wait)
+
+    start_calls: list[int] = []
+
+    async def recording_start():
+        start_calls.append(1)
+        return True
+
+    monkeypatch.setattr(comfy_mod, "_queue_snapshot", slow_down)
+    monkeypatch.setattr(comfy_mod.apps_mod, "guard_app_leases", recording_guard)
+    monkeypatch.setattr(comfy_mod, "start_comfy", recording_start)
+    writer = _FakeWriter()
+    session = comfy_mod._ProxySession(_HeadReader(), writer)
+    started = time.monotonic()
+    assert await asyncio.wait_for(comfy_mod._prepare_upstream(session), timeout=2.0) is False
+    elapsed = time.monotonic() - started
+    body = writer.body()
+    assert b"503 Service Unavailable" in body
+    assert b"comfy_wake_timeout" in body
+    assert guard_calls == [], "guarded after the wake deadline was already exhausted"
+    assert start_calls == [], "started after the wake deadline was already exhausted"
+    assert elapsed <= 0.35, (
+        f"exhausted wake answered after {elapsed:.2f}s for a 0.2s budget"
+    )
+
+
+@pytest.mark.asyncio
+async def test_start_comfy_hanging_start_cleanup_stays_within_wake_budget(monkeypatch):
+    """Cleanup after a cancelled start command is reserved inside the budget."""
+    budget = 0.5
+    _env(
+        monkeypatch,
+        CARETAKER_COMFY_WAKE_TIMEOUT=str(budget),
+        CARETAKER_COMFY_START_COMMAND="echo start",
+    )
+
+    async def snap(*, timeout_s=5.0):
+        return None
+
+    cancelled: list[int] = []
+
+    async def hanging_shell(command, *, label):
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            cancelled.append(1)
+            await asyncio.sleep(0.1)  # simulated kill/reap cleanup
+            raise
+
+    monkeypatch.setattr(comfy_mod, "_queue_snapshot", snap)
+    monkeypatch.setattr(comfy_mod, "_shell", hanging_shell)
+    started = time.monotonic()
+    with pytest.raises(TimeoutError) as info:
+        await asyncio.wait_for(comfy_mod.start_comfy(), timeout=2.0)
+    elapsed = time.monotonic() - started
+    assert type(info.value).__name__ == "ComfyWakeTimeout"
+    assert cancelled == [1], "the start command was never cancelled"
+    assert elapsed <= budget + 0.05, (
+        f"cancelled start total {elapsed:.2f}s exceeded the {budget}s budget; "
+        "cleanup was not reserved inside the deadline"
+    )
+
+
+@pytest.mark.asyncio
+async def test_start_comfy_uses_propagated_absolute_wake_deadline(monkeypatch):
+    """An incoming absolute deadline wins over a fresh full budget."""
+    _env(
+        monkeypatch,
+        CARETAKER_COMFY_WAKE_TIMEOUT="5",
+        CARETAKER_COMFY_START_COMMAND="echo start",
+    )
+
+    async def snap(*, timeout_s=5.0):
+        return None
+
+    async def hanging_shell(command, *, label):
+        await asyncio.sleep(10)
+
+    monkeypatch.setattr(comfy_mod, "_queue_snapshot", snap)
+    monkeypatch.setattr(comfy_mod, "_shell", hanging_shell)
+    token = comfy_mod._wake_deadline.set(time.monotonic() + 0.2)
+    try:
+        started = time.monotonic()
+        with pytest.raises(TimeoutError) as info:
+            await asyncio.wait_for(comfy_mod.start_comfy(), timeout=1.5)
+        elapsed = time.monotonic() - started
+    finally:
+        comfy_mod._wake_deadline.reset(token)
+    assert type(info.value).__name__ == "ComfyWakeTimeout"
+    assert "5" in str(info.value)  # reports the configured budget
+    assert elapsed < 0.35, (
+        f"start_comfy ran for {elapsed:.2f}s instead of the propagated 0.2s deadline"
+    )
+
+
+@pytest.mark.asyncio
+async def test_discard_shell_child_reap_respects_cleanup_deadline(monkeypatch, caplog):
+    """The killed child's reap waits only until the reserved cleanup deadline."""
+    token = comfy_mod._shell_reap_deadline.set(time.monotonic() + 0.05)
+
+    class SlowProc:
+        pid = 424242
+
+        def __init__(self):
+            self.killed = False
+
+        def kill(self):
+            self.killed = True
+
+        async def wait(self):
+            await asyncio.sleep(5)
+
+    proc = SlowProc()
+    started = time.monotonic()
+    try:
+        with caplog.at_level(logging.WARNING, logger="caretaker.comfy"):
+            await comfy_mod._discard_shell_child(proc, label="start")
+    finally:
+        comfy_mod._shell_reap_deadline.reset(token)
+    elapsed = time.monotonic() - started
+    assert proc.killed is True
+    assert elapsed < 0.3, (
+        f"reap waited {elapsed:.2f}s despite a 0.05s cleanup deadline"
+    )
+    assert "survived SIGKILL" in caplog.text
