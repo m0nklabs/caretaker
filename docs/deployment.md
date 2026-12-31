@@ -96,6 +96,10 @@ A live `PASS` requires the `ExecStart` executable path(s) and the running
 Path comparison is lexical (`abspath(normpath)`) so a venv's `python` symlink to
 `/usr/bin/python3.14` still counts as the checkout's `.venv/bin/python`;
 `/proc/<pid>/exe` is deliberately not used because it resolves that symlink.
+The lexical root is the unit's `WorkingDirectory` when present, else the git
+checkout root, else the process cwd, so a symlinked checkout path stays
+consistent between `ExecStart` and the process; a real unit/process cwd mismatch
+still `FAIL`s independently.
 An entrypoint under another checkout or venv is `FAIL`. Shell/wrapper
 entrypoints (`sh`, `bash`, `dash`, `zsh`, `fish`, `ksh`, `env`, ...), relative
 paths, a missing/unparseable `ExecStart`, or an unreadable `/proc/<pid>/cmdline`

@@ -748,3 +748,88 @@ def test_exec_start_paths_parses_blocks_and_rejects_garbage():
     assert error == ""
     paths, error = deployment._exec_start_paths("ExecStart=garbage")
     assert paths == () and error
+
+
+def test_non_utf8_proc_cwd_mismatch_prints_fail_line(
+    monkeypatch, git_work, tmp_path, capsys
+):
+    raw = os.path.join(os.fsencode(tmp_path), b"bad-\xff-cwd")
+    os.mkdir(raw)
+    proc_cwd = os.fsdecode(raw)
+    unit = _active_unit(git_work.work)
+    monkeypatch.setattr(deployment, "read_unit_state", lambda _unit: unit)
+    monkeypatch.setattr(deployment, "read_process_cwd", lambda _pid: (proc_cwd, ""))
+    monkeypatch.setattr(
+        deployment, "read_process_cmdline", lambda _pid: _proc_cmdline(git_work.work)
+    )
+    rc = deployment.main(["--no-fetch"])
+    out = capsys.readouterr().out
+    assert rc == 1, out
+    assert out.startswith("FAIL — deployment head: ")
+    assert "differs from running process cwd" in out
+    assert "\udcff" not in out
+    out.encode("utf-8")
+
+
+def test_non_utf8_unit_name_skips_with_output(monkeypatch, capsys):
+    bad_unit = os.fsdecode(b"bad-\xff-unit")
+
+    def unit_reader(unit):
+        return deployment.UnitState(unit=unit, error="Unit could not be found.")
+
+    monkeypatch.setattr(deployment, "read_unit_state", unit_reader)
+    rc = deployment.main(["--unit", bad_unit, "--no-fetch"])
+    out = capsys.readouterr().out
+    assert rc == 2, out
+    assert out.startswith("SKIP — deployment head: ")
+    assert "unresolved" in out
+    assert "\udcff" not in out
+    out.encode("utf-8")
+
+
+def test_exec_start_paths_ignores_path_equals_arguments():
+    exe = "/srv/example/caretaker/.venv/bin/python"
+    raw = (
+        f"ExecStart={{ path={exe} ; argv[]={exe} -m caretaker "
+        "--config-path=/etc/caretaker.yaml path=/x ; ignore_errors=no ; "
+        "pid=0 ; code=(null) ; status=0/0 }"
+    )
+    paths, error = deployment._exec_start_paths(raw)
+    assert paths == (exe,)
+    assert error == ""
+
+
+def test_path_named_argument_still_passes(git_work):
+    exe = str(git_work.work / ".venv" / "bin" / "python")
+    unit = _active_unit(
+        git_work.work,
+        exec_start=(
+            f"ExecStart={{ path={exe} ; argv[]={exe} -m caretaker "
+            "--config-path=/etc/caretaker.yaml ; ignore_errors=no ; pid=0 ; "
+            "code=(null) ; status=0/0 }"
+        ),
+    )
+    evidence = _live_evidence(
+        git_work.work,
+        unit,
+        (exe, "-m", "caretaker", "--config-path=/etc/caretaker.yaml"),
+    )
+    status, line = deployment.judge_deployment(evidence)
+    assert status == deployment.PASS, line
+
+
+def test_symlinked_checkout_root_passes(git_work, tmp_path):
+    link = tmp_path / "checkout-link"
+    link.symlink_to(git_work.work, target_is_directory=True)
+    unit = _active_unit(link)
+    evidence = deployment.collect_live(
+        "caretaker",
+        None,
+        fetch=False,
+        unit_reader=lambda _unit: unit,
+        cwd_reader=lambda _pid: (str(git_work.work), ""),
+        cmdline_reader=lambda _pid: _proc_cmdline(link),
+    )
+    status, line = deployment.judge_deployment(evidence)
+    assert status == deployment.PASS, line
+    assert "exec_start" in line

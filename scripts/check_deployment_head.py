@@ -304,7 +304,7 @@ def read_unit_state(
     )
 
 
-_EXEC_START_PATH_RE = re.compile(r"\bpath=([^;{}]+?)\s*(?:;|})")
+_EXEC_START_PATH_RE = re.compile(r"(?:^|\{)\s*path=([^;{}]+?)\s*(?:;|})")
 
 #: Entrypoints that wrap another command; their code root is not provable
 #: from the unit/process path alone, so they must never turn into PASS.
@@ -601,11 +601,12 @@ def _judge_process(
                         f"root {_squash(head.toplevel)}"
                     )
 
-    root_path = (
-        head.toplevel
-        if head is not None and head.is_repo and head.toplevel
-        else proc_cwd
-    )
+    if unit.working_directory:
+        root_path = unit.working_directory
+    elif head is not None and head.is_repo and head.toplevel:
+        root_path = head.toplevel
+    else:
+        root_path = proc_cwd
     entry_statuses, entry_issues = _judge_entrypoints(
         unit, proc_cmdline, proc_cmdline_error, root_path
     )
@@ -788,8 +789,12 @@ def judge_deployment(evidence: DeploymentEvidence) -> tuple[str, str]:
 
     status = worst(*statuses) if statuses else PASS
     if status == PASS:
-        return PASS, f"PASS — {label}: {'; '.join(facts)}"
-    return status, f"{status} — {label}: {'; '.join(facts + issues)}"
+        line = f"PASS — {label}: {'; '.join(facts)}"
+    else:
+        line = f"{status} — {label}: {'; '.join(facts + issues)}"
+    # Replace surrogate escapes from os.readlink/sys.argv so the verdict is
+    # always printable, regardless of which interpolation produced it.
+    return status, line.encode("utf-8", "replace").decode("utf-8")
 
 
 def _default_marker() -> Path | None:
