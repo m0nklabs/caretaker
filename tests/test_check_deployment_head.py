@@ -872,3 +872,60 @@ def test_newline_proc_cwd_mismatch_verdict_is_one_fail_line(
     assert "differs from running process cwd" in lines[0]
     assert "bad cwd" in lines[0]
     assert captured.err == ""
+
+
+def test_fetch_failure_with_stale_different_origin_main_skips(git_work, tmp_path, capsys):
+    _commit(git_work.seed, "print('v2')\n", "second")
+    _git(["push", "-q", "origin", "main"], git_work.seed)
+    _git(["fetch", "-q", "origin"], git_work.work)
+    stale = deployment.read_head_state(repo=git_work.work, fetch=False)
+    assert stale.origin_main and stale.origin_main != stale.head
+    _git(["remote", "set-url", "origin", str(tmp_path / "missing.git")], git_work.work)
+    rc = deployment.main(["--repo", str(git_work.work)])
+    captured = capsys.readouterr()
+    assert rc == 2, captured.out
+    assert captured.out.startswith(
+        "SKIP — deployment head (static tree check; running process not inspected):"
+    )
+    assert "origin/main unknown" in captured.out
+    assert "could not be fetched" in captured.out
+    assert not captured.out.startswith("FAIL")
+
+
+def test_non_git_with_marker_reports_head_unknown(git_env, tmp_path):
+    plain = tmp_path / "not-a-repo"
+    plain.mkdir()
+    marker = _write_marker(tmp_path, "a" * 40)
+    evidence = deployment.collect_static(plain, marker, fetch=False)
+    status, line = deployment.judge_deployment(evidence)
+    assert status == deployment.SKIP, line
+    assert "(HEAD unknown)" in line
+    assert "(MISMATCH)" not in line
+
+
+def test_unborn_head_with_marker_reports_head_unknown(git_env, tmp_path):
+    unborn = tmp_path / "unborn"
+    unborn.mkdir()
+    _git(["-c", "init.defaultBranch=main", "init", "-q"], unborn)
+    marker = _write_marker(tmp_path, "b" * 40)
+    evidence = deployment.collect_static(unborn, marker, fetch=False)
+    assert evidence.head.is_repo and evidence.head.head == ""
+    status, line = deployment.judge_deployment(evidence)
+    assert status == deployment.SKIP, line
+    assert "(HEAD unknown)" in line
+    assert "(MISMATCH)" not in line
+
+
+def test_unresolved_unit_with_marker_reports_head_unknown(monkeypatch, tmp_path, capsys):
+    marker = _write_marker(tmp_path, "c" * 40)
+
+    def unit_reader(unit):
+        return deployment.UnitState(unit=unit, error="Unit could not be found.")
+
+    monkeypatch.setattr(deployment, "read_unit_state", unit_reader)
+    rc = deployment.main(["--marker", str(marker), "--no-fetch"])
+    captured = capsys.readouterr()
+    assert rc == 2, captured.out
+    assert captured.out.startswith("SKIP — deployment head: ")
+    assert "(HEAD unknown)" in captured.out
+    assert "(MISMATCH)" not in captured.out

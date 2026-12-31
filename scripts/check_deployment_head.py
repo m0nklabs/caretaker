@@ -510,7 +510,9 @@ def _marker_fact(marker: MarkerState, head: str) -> str:
         return f"marker {_squash(str(marker.path))} unreadable ({_squash(marker.error)})"
     if not marker.exists:
         return f"marker {_squash(str(marker.path))} absent"
-    if head and marker.value == head.lower():
+    if not head:
+        return f"marker {marker.value[:12] or '?'} (HEAD unknown)"
+    if marker.value == head.lower():
         return f"marker {marker.value[:12]} matches HEAD"
     return f"marker {marker.value[:12] or '?'} (MISMATCH)"
 
@@ -713,7 +715,7 @@ def _judge_repo(
         statuses.append(FAIL)
         issues.append(f"{len(head.dirty)} dirty path(s): {_squash(shown + more)}")
 
-    if head.origin_main_known and head.head != head.origin_main:
+    if head.origin_main_known and not head.fetch_error and head.head != head.origin_main:
         statuses.append(FAIL)
         if head.ahead_of_main and head.behind_main:
             issues.append(
