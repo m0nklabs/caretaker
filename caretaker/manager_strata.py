@@ -1333,9 +1333,10 @@ class StrataServerProcess(ServerProcess):
         # Down from the moment the shutdown begins, not when it completes: the
         # SIGTERM below goes out before the next await, so a cancelled or failed
         # drain cannot undo it, and a ready file or buffered 200 that outlives it
-        # must not be trusted. ``finally`` releases ``_stopping`` only; the down
-        # state does not depend on it. The handle is kept until the group is
-        # confirmed gone, so a second stop() retries what this one abandoned.
+        # must not be trusted. ``finally`` releases ``_stopping`` only after the
+        # bounded probe cleanup; the down state does not depend on it. The handle
+        # is kept until the group is confirmed gone, so a second stop() retries
+        # what this one abandoned.
         self._engine_down = True
         self._generation += 1         # a probe in flight now describes a dead engine
         try:
@@ -1397,10 +1398,16 @@ class StrataServerProcess(ServerProcess):
             # so the engine is down *and* stoppable rather than neither.
             self._proc = None
         finally:
-            self._stopping = False
-            # No pending death-VRAM probe may outlive the adapter: cancel and
-            # await it here (a record's reason is written before the task ends).
-            await self._stop_exit_vram_tasks()
+            try:
+                # No pending death-VRAM probe may outlive the adapter: cancel and
+                # await it here (a record's reason is written before the task ends).
+                # Keep ``_stopping`` true until this cleanup finishes: a failed or
+                # cancelled stop retains the handle for retry, and a health probe or
+                # reader finalizer landing during the grace must not record that
+                # deliberate stop as an unexpected engine death.
+                await self._stop_exit_vram_tasks()
+            finally:
+                self._stopping = False
 
     async def _sweep_group(self, proc: asyncio.subprocess.Process, deadline: float) -> None:
         """Terminate what the leader left behind, within what is left of the budget."""

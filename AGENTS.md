@@ -807,9 +807,10 @@ tests/
   probe/finalizer path — and updates the record in place when it lands; failure,
   timeout or cancellation stores the unmeasured shape with a `reason` and null
   numbers; `stop()` gives pending probes a bounded `EXIT_VRAM_STOP_GRACE` (1 s) to
-  land, then cancels/awaits survivors. `manager_strata` imports `caretaker.strata`
-  lazily inside that task because `strata` imports `manager_strata` at top level.
-  Regression coverage: `tests/test_strata_adapter.py`.
+  land, then cancels/awaits survivors, keeping `_stopping` true until that cleanup
+  completes so a failed/cancelled stop is never recorded as a death. `manager_strata`
+  imports `caretaker.strata` lazily inside that task because `strata` imports
+  `manager_strata` at top level. Regression coverage: `tests/test_strata_adapter.py`.
 
 - **Bound the whole Comfy wake, not just its poll (caretaker#58):** one
   `asyncio.timeout(_wake_timeout_seconds())` in `start_comfy()` wraps the

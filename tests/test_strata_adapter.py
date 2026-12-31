@@ -3551,6 +3551,124 @@ async def test_a_probe_cancelled_before_it_starts_still_records_a_reason(
     assert "cancel" in vram["reason"].lower()
 
 
+async def test_a_failed_stop_during_the_probe_grace_is_not_recorded_as_a_death(
+    clean_strata_env, monkeypatch
+):
+    """A stop awaiting the probe grace stays marked in progress, so it is not a death."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    monkeypatch.setattr(manager_strata, "EXIT_VRAM_STOP_GRACE", 0.2)
+    gate = asyncio.Event()
+    started = asyncio.Event()
+
+    async def probe() -> dict:
+        started.set()
+        await gate.wait()
+        return {
+            "at": "2026-12-31T00:00:00Z",
+            "cards": [{"index": 0, "free_mb": 8000}],
+            "total_free_mb": 8000,
+            "reason": None,
+        }
+
+    monkeypatch.setattr(strata, "_measure_free_vram", probe)
+    process = StrataServerProcess()
+    first = _ScriptedChild(pid=4811, returncode=1)
+    process._proc = first
+    process._ready_proc = first
+    process._record_unexpected_exit()
+    assert len(process.exit_history) == 1
+    await asyncio.wait_for(started.wait(), timeout=1)
+
+    # A second serving generation is being deliberately stopped (its handle has an
+    # exit status) while the first generation's probe is still pending.
+    second = _ScriptedChild(pid=4812, returncode=-signal.SIGTERM)
+    process._proc = second
+    process._ready_proc = second
+
+    async def failing_sweep(proc, deadline) -> None:
+        raise RuntimeError("sweep failed")
+
+    monkeypatch.setattr(process, "_sweep_group", failing_sweep)
+
+    stopping = asyncio.create_task(process.stop())
+    for _ in range(3):
+        await asyncio.sleep(0)
+    assert not stopping.done(), "the failed stop must be inside the bounded probe grace"
+
+    # A health probe or reader finalizer lands while stop() is still on the stack.
+    process._record_unexpected_exit()
+    appended = len(process.exit_history)
+    stopping_during = process._stopping
+
+    gate.set()  # let the pending probe land so stop can finish its cleanup
+    with pytest.raises(RuntimeError, match="sweep failed"):
+        await stopping
+    await _await_exit_vram(process)
+
+    assert appended == 1, "a deliberate stop must not be appended as an engine death"
+    assert stopping_during is True, "the stop stays marked in progress during the grace"
+    assert process._stopping is False, "the failed stop still resets the flag"
+    assert process._proc is second, "the failed stop keeps the handle for a retry"
+    assert len(process.exit_history) == 1
+
+
+async def test_cancelling_a_stop_during_the_probe_grace_still_resets_the_flag(
+    clean_strata_env, monkeypatch
+):
+    """Cancellation while stop() awaits the probe grace must reset ``_stopping``."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    monkeypatch.setattr(manager_strata, "EXIT_VRAM_STOP_GRACE", 0.2)
+    gate = asyncio.Event()
+    started = asyncio.Event()
+
+    async def probe() -> dict:
+        started.set()
+        await gate.wait()
+        return {
+            "at": "2026-12-31T00:00:00Z",
+            "cards": [{"index": 0, "free_mb": 8000}],
+            "total_free_mb": 8000,
+            "reason": None,
+        }
+
+    monkeypatch.setattr(strata, "_measure_free_vram", probe)
+    process = StrataServerProcess()
+    first = _ScriptedChild(pid=4821, returncode=1)
+    process._proc = first
+    process._ready_proc = first
+    process._record_unexpected_exit()
+    await asyncio.wait_for(started.wait(), timeout=1)
+
+    second = _ScriptedChild(pid=4822, returncode=-signal.SIGTERM)
+    process._proc = second
+    process._ready_proc = second
+
+    async def failing_sweep(proc, deadline) -> None:
+        raise RuntimeError("sweep failed")
+
+    monkeypatch.setattr(process, "_sweep_group", failing_sweep)
+
+    stopping = asyncio.create_task(process.stop())
+    for _ in range(3):
+        await asyncio.sleep(0)
+    assert not stopping.done(), "the stop must be inside the bounded probe grace"
+
+    stopping.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stopping
+
+    await _await_exit_vram(process)
+
+    assert process._stopping is False, "cancellation during the probe wait resets the flag"
+    assert process._proc is second, "the cancelled stop keeps the handle for a retry"
+    assert process._exit_vram_tasks == set()
+    assert process._exit_vram_records == {}
+    assert len(process.exit_history) == 1
+    vram = process.last_exit["vram_at_exit"]
+    assert vram is not None and vram["cards"] is None
+    assert "cancel" in vram["reason"].lower()
+
+
 async def test_exit_history_records_every_unexpected_death_in_order(
     clean_strata_env,
 ):
