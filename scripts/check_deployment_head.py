@@ -1,0 +1,659 @@
+#!/usr/bin/env python3
+"""Check that the running caretaker daemon is the reviewed main commit.
+
+Answers one question: *which commit is the running daemon, and is it main?*
+
+The method follows Guardian's ``scripts/pre_restart_check.py`` deployment-head
+section: ``read_head_state()`` reads ``HEAD``, branch/detached state,
+``origin/main`` (best-effort bounded fetch with the explicit refspec
+``+refs/heads/main:refs/remotes/origin/main``), ahead/behind counts and the
+dirty paths; the verdict uses the same ``PASS``/``FAIL``/``SKIP`` vocabulary,
+and unproven facts are ``SKIP``, never a false ``PASS``.
+
+Two deliberate caretaker differences, because its deployment shape differs:
+
+* The production checkout is a **detached HEAD** at the reviewed ``origin/main``
+  commit recorded by the deploy marker. Detached-at-main is therefore the
+  documented shape (``PASS`` when the commit matches), not Guardian's ``SKIP``
+  for a CI checkout.
+* The check inspects the **running process**: it resolves the systemd unit
+  (``--unit``, default ``caretaker`` or ``$CARETAKER_UNIT``) for
+  ``MainPID``/``WorkingDirectory``/``ActiveState``, reads ``/proc/<pid>/cwd``
+  and compares it with the unit's working directory and the git repository
+  root. A tree that is clean but not the tree the daemon runs is not proof.
+
+The deploy marker (``--marker`` or ``$CARETAKER_DEPLOY_MARKER``) is optional:
+when a marker path is configured and the file exists, it must equal ``HEAD``;
+a mismatch is ``FAIL``. A missing marker is reported as absent and does not
+block ``PASS``; an unreadable or empty configured marker is ``SKIP``. No host
+deployment path is hardcoded.
+
+``--repo PATH`` is the offline/static form: it inspects that tree directly
+without systemd or ``/proc``. Its verdict is explicitly labelled static and
+never claims the running process was inspected. ``--no-fetch`` skips the
+network fetch (the existing ``origin/main`` ref is then still required).
+
+Exit codes: 0 = PASS, 1 = FAIL, 2 = SKIP.
+
+Usage:
+    ./venv/bin/python scripts/check_deployment_head.py \\
+        --marker /path/to/deployed-commit
+    ./venv/bin/python scripts/check_deployment_head.py --repo /path/to/checkout --no-fetch
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import os
+import re
+import subprocess
+from collections.abc import Sequence
+from pathlib import Path
+
+PASS = "PASS"
+FAIL = "FAIL"
+SKIP = "SKIP"
+
+EXIT_CODES = {PASS: 0, FAIL: 1, SKIP: 2}
+
+#: Worst-first, so several facts can be summarised into one verdict.
+_SEVERITY = {PASS: 0, SKIP: 2, FAIL: 3}
+
+DEFAULT_UNIT = "caretaker"
+UNIT_ENV = "CARETAKER_UNIT"
+MARKER_ENV = "CARETAKER_DEPLOY_MARKER"
+
+#: Seconds allowed for the best-effort ``git fetch``; the check never hangs.
+FETCH_TIMEOUT_S = 5.0
+#: Seconds allowed for a local git query or a ``systemctl show``.
+GIT_TIMEOUT_S = 10.0
+SYSTEMCTL_TIMEOUT_S = 5.0
+
+#: Linux procfs; overridable for tests through the function parameter.
+PROC_ROOT = Path("/proc")
+
+#: Credentials embedded in a remote URL must not leak through a fetch error.
+_URL_CREDENTIALS_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s]+@")
+
+
+def worst(*statuses: str) -> str:
+    """Return the most severe status (``FAIL`` beats ``SKIP`` beats ``PASS``)."""
+    return max(statuses, key=lambda status: _SEVERITY.get(status, 0), default=PASS)
+
+
+def _squash(text: str, limit: int = 240) -> str:
+    """One bounded line with URL credentials redacted, never a multi-line dump."""
+    line = " ".join(str(text).split())
+    line = _URL_CREDENTIALS_RE.sub(r"\1***@", line)
+    if len(line) > limit:
+        return line[: limit - 3] + "..."
+    return line
+
+
+def _run_command(
+    argv: Sequence[str], *, timeout: float
+) -> tuple[int, str, str]:
+    """Run a read-only command; return ``(rc, stdout, stderr)`` and never raise."""
+    try:
+        proc = subprocess.run(
+            list(argv),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 127, "", str(exc)
+    return proc.returncode, proc.stdout, proc.stderr.strip()
+
+
+def _git(
+    args: Sequence[str], *, repo: Path, timeout: float = GIT_TIMEOUT_S
+) -> tuple[int, str, str]:
+    """Run a read-only git command in *repo*; return ``(rc, stdout, stderr)``."""
+    rc, out, err = _run_command(["git", "-C", str(repo), *args], timeout=timeout)
+    # ``rstrip``, not ``strip``: ``git status --porcelain`` lines are "XY path";
+    # stripping the first line's leading space would shift the path by one char.
+    return rc, out.rstrip(), err
+
+
+@dataclasses.dataclass(frozen=True)
+class HeadState:
+    """The git state of the tree under inspection; every field is a git fact."""
+
+    repo: Path | None = None
+    is_repo: bool = False
+    toplevel: str = ""
+    head: str = ""
+    branch: str = ""
+    detached: bool = False
+    origin_main: str = ""
+    ancestor_of_main: bool | None = None
+    ahead_of_main: int = 0
+    behind_main: int = 0
+    fetch_error: str = ""
+    dirty: tuple[str, ...] = ()
+    status_error: str = ""
+
+    @property
+    def origin_main_known(self) -> bool:
+        return bool(self.origin_main)
+
+
+def _porcelain_paths(status_output: str) -> tuple[str, ...]:
+    """Every path named by ``git status --porcelain`` (both rename sides)."""
+    paths: list[str] = []
+    for line in status_output.splitlines():
+        if len(line) < 4:
+            continue
+        # A rename/copy reports "old -> new"; both sides are real paths.
+        for path in line[3:].split(" -> "):
+            paths.append(path.strip().strip('"'))
+    return tuple(paths)
+
+
+def read_head_state(
+    *, repo: Path, fetch: bool = True, timeout: float = FETCH_TIMEOUT_S
+) -> HeadState:
+    """Read the git state of *repo*. Never raises, never guesses."""
+    rc, _out, _err = _git(("rev-parse", "--git-dir"), repo=repo)
+    if rc != 0:
+        return HeadState(repo=repo, is_repo=False)
+
+    rc, toplevel, _err = _git(("rev-parse", "--show-toplevel"), repo=repo)
+    if rc != 0:
+        toplevel = ""
+
+    rc, head, _err = _git(("rev-parse", "HEAD"), repo=repo)
+    if rc != 0 or not head:
+        return HeadState(repo=repo, is_repo=True, toplevel=toplevel)
+
+    rc, branch, _err = _git(("rev-parse", "--abbrev-ref", "HEAD"), repo=repo)
+    detached = rc != 0 or branch == "HEAD"
+
+    fetch_error = ""
+    if fetch:
+        # Explicit refspec: origin/main updates deterministically even when the
+        # clone has no default refspec for main. Bounded and best-effort.
+        rc, _out, err = _git(
+            ("fetch", "--quiet", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main"),
+            repo=repo,
+            timeout=timeout,
+        )
+        if rc != 0:
+            fetch_error = err or f"git fetch exited {rc}"
+
+    rc, origin_main, _err = _git(("rev-parse", "--verify", "origin/main"), repo=repo)
+    if rc != 0:
+        origin_main = ""
+
+    ancestor: bool | None = None
+    ahead = 0
+    behind = 0
+    if origin_main:
+        rc, _out, _err = _git(("merge-base", "--is-ancestor", "HEAD", "origin/main"), repo=repo)
+        if rc == 0:
+            ancestor = True
+        elif rc == 1:
+            ancestor = False
+        rc, count, _err = _git(("rev-list", "--count", "origin/main..HEAD"), repo=repo)
+        if rc == 0 and count.isdigit():
+            ahead = int(count)
+        rc, count, _err = _git(("rev-list", "--count", "HEAD..origin/main"), repo=repo)
+        if rc == 0 and count.isdigit():
+            behind = int(count)
+
+    rc, status_output, status_err = _git(("status", "--porcelain"), repo=repo)
+    status_error = "" if rc == 0 else (status_err or f"git status exited {rc}")
+    dirty = _porcelain_paths(status_output if rc == 0 else "")
+
+    return HeadState(
+        repo=repo,
+        is_repo=True,
+        toplevel=toplevel,
+        head=head,
+        branch="" if detached else branch,
+        detached=detached,
+        origin_main=origin_main,
+        ancestor_of_main=ancestor,
+        ahead_of_main=ahead,
+        behind_main=behind,
+        fetch_error=fetch_error,
+        dirty=dirty,
+        status_error=status_error,
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class UnitState:
+    """What ``systemctl show`` says about the unit that runs the daemon."""
+
+    unit: str
+    active_state: str = ""
+    main_pid: int | None = None
+    working_directory: str = ""
+    error: str = ""
+
+    @property
+    def is_running(self) -> bool:
+        return self.active_state == "active" and bool(self.main_pid)
+
+
+def read_unit_state(
+    unit: str = DEFAULT_UNIT,
+    *,
+    runner=_run_command,
+    timeout: float = SYSTEMCTL_TIMEOUT_S,
+) -> UnitState:
+    """Resolve a systemd unit's MainPID, WorkingDirectory and ActiveState."""
+    rc, out, err = runner(
+        [
+            "systemctl",
+            "--no-pager",
+            "show",
+            unit,
+            "-p",
+            "MainPID",
+            "-p",
+            "WorkingDirectory",
+            "-p",
+            "ActiveState",
+        ],
+        timeout=timeout,
+    )
+    if rc != 0:
+        return UnitState(unit=unit, error=_squash(err or f"systemctl exited {rc}"))
+
+    props: dict[str, str] = {}
+    for line in out.splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            props[key.strip()] = value.strip()
+    if not props:
+        return UnitState(unit=unit, error="systemctl returned no properties")
+
+    pid_text = props.get("MainPID", "")
+    main_pid: int | None = None
+    if pid_text:
+        if not pid_text.isdigit():
+            return UnitState(unit=unit, error=f"unparseable MainPID {pid_text!r}")
+        main_pid = int(pid_text) or None
+
+    return UnitState(
+        unit=unit,
+        active_state=props.get("ActiveState", ""),
+        main_pid=main_pid,
+        working_directory=props.get("WorkingDirectory", ""),
+    )
+
+
+def read_process_cwd(
+    pid: int | None, *, proc_root: Path = PROC_ROOT
+) -> tuple[str, str]:
+    """Read ``/proc/<pid>/cwd``; return ``(path, error)`` without raising."""
+    if not pid:
+        return "", "no running MainPID"
+    link = Path(proc_root) / str(pid) / "cwd"
+    try:
+        return os.readlink(link), ""
+    except FileNotFoundError:
+        return "", f"{link} is gone (the process exited?)"
+    except PermissionError:
+        return "", f"{link} is unreadable (permission denied)"
+    except OSError as exc:
+        return "", f"{link} is unreadable ({exc.strerror or exc})"
+
+
+@dataclasses.dataclass(frozen=True)
+class MarkerState:
+    """The deploy marker file, when a path was configured."""
+
+    path: Path | None = None
+    value: str = ""
+    exists: bool = False
+    error: str = ""
+
+
+def read_marker(path: Path | None) -> MarkerState:
+    """Read the optional deploy marker; missing is absent, unreadable is an error."""
+    if path is None:
+        return MarkerState()
+    path = Path(path)
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return MarkerState(path=path, exists=False)
+    except OSError as exc:
+        return MarkerState(path=path, exists=False, error=_squash(exc))
+    value = raw.strip().lower()
+    error = "" if value else "marker is empty"
+    return MarkerState(path=path, exists=True, value=value, error=error)
+
+
+@dataclasses.dataclass(frozen=True)
+class DeploymentEvidence:
+    """Everything the verdict needs; collected live or statically."""
+
+    mode: str = "live"
+    unit: UnitState | None = None
+    proc_cwd: str = ""
+    proc_cwd_error: str = ""
+    head: HeadState | None = None
+    marker: MarkerState = dataclasses.field(default_factory=MarkerState)
+
+
+def collect_live(
+    unit: str,
+    marker_path: Path | None,
+    *,
+    fetch: bool = True,
+    unit_reader=None,
+    cwd_reader=None,
+) -> DeploymentEvidence:
+    """Collect running-unit, process-cwd, git and marker facts."""
+    unit_reader = unit_reader or read_unit_state
+    cwd_reader = cwd_reader or read_process_cwd
+    unit_state = unit_reader(unit)
+    proc_cwd = ""
+    proc_error = ""
+    head: HeadState | None = None
+    if unit_state.is_running:
+        proc_cwd, proc_error = cwd_reader(unit_state.main_pid)
+        if proc_cwd and not proc_error:
+            head = read_head_state(repo=Path(proc_cwd), fetch=fetch)
+    return DeploymentEvidence(
+        mode="live",
+        unit=unit_state,
+        proc_cwd=proc_cwd,
+        proc_cwd_error=proc_error,
+        head=head,
+        marker=read_marker(marker_path),
+    )
+
+
+def collect_static(
+    repo: Path, marker_path: Path | None, *, fetch: bool = True
+) -> DeploymentEvidence:
+    """Collect tree and marker facts for an offline/static check."""
+    return DeploymentEvidence(
+        mode="static",
+        head=read_head_state(repo=Path(repo), fetch=fetch),
+        marker=read_marker(marker_path),
+    )
+
+
+def _head_facts(state: HeadState) -> str:
+    """One-line git facts naming the commit, origin/main, counts and tree."""
+    if not state.is_repo:
+        return "not a git checkout"
+    branch = state.branch or "detached HEAD"
+    if not state.head:
+        return f"on {branch} @ unknown, origin/main unknown, commits not in main unknown"
+    if state.fetch_error or not state.origin_main_known:
+        origin = "origin/main unknown"
+        counts = "commits not in main unknown"
+    else:
+        origin = f"origin/main {state.origin_main[:12]}"
+        counts = (
+            f"{state.ahead_of_main} commits not in main, {state.behind_main} behind"
+        )
+    tree = f"tree dirty ({len(state.dirty)})" if state.dirty else "tree clean"
+    if state.status_error:
+        tree = "tree unproven"
+    return f"on {branch} @ {state.head[:12]}, {origin}, {counts}, {tree}"
+
+
+def _marker_fact(marker: MarkerState, head: str) -> str:
+    if marker.path is None:
+        return "marker not configured"
+    if marker.error:
+        return f"marker {_squash(str(marker.path))} unreadable ({_squash(marker.error)})"
+    if not marker.exists:
+        return f"marker {_squash(str(marker.path))} absent"
+    if head and marker.value == head.lower():
+        return f"marker {marker.value[:12]} matches HEAD"
+    return f"marker {marker.value[:12] or '?'} (MISMATCH)"
+
+
+def _judge_process(
+    unit: UnitState | None,
+    proc_cwd: str,
+    proc_cwd_error: str,
+    head: HeadState | None,
+) -> tuple[list[str], list[str]]:
+    """Judge the unit/process-cwd facts; return ``(statuses, issues)``."""
+    statuses: list[str] = []
+    issues: list[str] = []
+    if unit is None:
+        return [SKIP], ["unit state was not read"]
+    if unit.error:
+        statuses.append(SKIP)
+        issues.append(f"unit {unit.unit} unresolved ({_squash(unit.error)})")
+    elif unit.active_state != "active":
+        statuses.append(SKIP)
+        issues.append(
+            f"unit {unit.unit} is {unit.active_state or 'unknown'}, not active"
+        )
+    elif not unit.main_pid:
+        statuses.append(SKIP)
+        issues.append(f"unit {unit.unit} has no MainPID")
+    if proc_cwd_error:
+        statuses.append(SKIP)
+        issues.append(f"running process cwd unreadable ({_squash(proc_cwd_error)})")
+    elif not proc_cwd:
+        statuses.append(SKIP)
+        issues.append("running process cwd unknown")
+    elif unit.error:
+        pass
+    elif unit.active_state == "active" and unit.main_pid:
+        if not unit.working_directory:
+            statuses.append(SKIP)
+            issues.append(f"unit {unit.unit} WorkingDirectory is empty")
+        else:
+            try:
+                unit_path = Path(unit.working_directory).resolve()
+                process_path = Path(proc_cwd).resolve()
+            except (OSError, RuntimeError) as exc:
+                statuses.append(SKIP)
+                issues.append(f"unit/process cwd could not be resolved ({_squash(exc)})")
+            else:
+                if unit_path != process_path:
+                    statuses.append(FAIL)
+                    issues.append(
+                        f"unit {unit.unit} WorkingDirectory {unit.working_directory} "
+                        f"differs from running process cwd {proc_cwd}"
+                    )
+    if proc_cwd and not proc_cwd_error and head is not None and head.is_repo:
+        if not head.toplevel:
+            statuses.append(SKIP)
+            issues.append("git checkout root could not be resolved")
+        else:
+            try:
+                process_path = Path(proc_cwd).resolve()
+                top_path = Path(head.toplevel).resolve()
+            except (OSError, RuntimeError) as exc:
+                statuses.append(SKIP)
+                issues.append(f"process cwd / repo root could not be resolved ({_squash(exc)})")
+            else:
+                if process_path != top_path:
+                    statuses.append(FAIL)
+                    issues.append(
+                        f"running process cwd {proc_cwd} is not the git checkout root "
+                        f"{head.toplevel}"
+                    )
+    return statuses, issues
+
+
+def _judge_repo(
+    head: HeadState | None, marker: MarkerState
+) -> tuple[list[str], list[str]]:
+    """Judge main alignment, dirty tree and marker; return ``(statuses, issues)``."""
+    statuses: list[str] = []
+    issues: list[str] = []
+    if head is None:
+        return [SKIP], ["git state was not read"]
+    if not head.is_repo:
+        return [SKIP], [f"{head.repo} is not a git checkout"]
+    if not head.head:
+        return [SKIP], ["HEAD cannot be resolved"]
+
+    if head.fetch_error:
+        statuses.append(SKIP)
+        issues.append(f"origin/main could not be fetched ({_squash(head.fetch_error)})")
+    if not head.origin_main_known:
+        statuses.append(SKIP)
+        issues.append("there is no origin/main ref")
+    if head.status_error:
+        statuses.append(SKIP)
+        issues.append(f"git status failed ({_squash(head.status_error)})")
+    if head.dirty:
+        shown = ", ".join(head.dirty[:5])
+        more = f" (+{len(head.dirty) - 5} more)" if len(head.dirty) > 5 else ""
+        statuses.append(FAIL)
+        issues.append(f"{len(head.dirty)} dirty path(s): {_squash(shown + more)}")
+
+    if head.origin_main_known and head.head != head.origin_main:
+        statuses.append(FAIL)
+        if head.ahead_of_main and head.behind_main:
+            issues.append(
+                f"HEAD {head.head[:12]} has diverged from origin/main "
+                f"{head.origin_main[:12]} ({head.ahead_of_main} ahead, "
+                f"{head.behind_main} behind)"
+            )
+        elif head.behind_main:
+            issues.append(
+                f"HEAD {head.head[:12]} is {head.behind_main} commit(s) behind "
+                f"origin/main {head.origin_main[:12]}"
+            )
+        elif head.ahead_of_main:
+            issues.append(
+                f"HEAD {head.head[:12]} carries {head.ahead_of_main} commit(s) not in "
+                f"origin/main {head.origin_main[:12]}"
+            )
+        else:
+            issues.append(
+                f"HEAD {head.head[:12]} does not match origin/main {head.origin_main[:12]}"
+            )
+
+    if marker.path is not None:
+        if marker.error:
+            statuses.append(SKIP)
+            issues.append(
+                f"marker {_squash(str(marker.path))} unreadable ({_squash(marker.error)})"
+            )
+        elif marker.exists and head.head and marker.value != head.head.lower():
+            statuses.append(FAIL)
+            issues.append(
+                f"marker {marker.value[:12] or '?'} ({_squash(str(marker.path))}) does not "
+                f"match HEAD {head.head[:12]}"
+            )
+    return statuses, issues
+
+
+def judge_deployment(evidence: DeploymentEvidence) -> tuple[str, str]:
+    """Return ``(status, one_line)`` for the collected facts."""
+    statuses: list[str] = []
+    issues: list[str] = []
+    facts: list[str] = []
+
+    if evidence.mode == "live":
+        label = "deployment head"
+        unit = evidence.unit
+        if unit is not None:
+            state = unit.active_state or "unknown"
+            facts.append(f"unit {unit.unit} {state}")
+            if unit.active_state == "active" and unit.main_pid:
+                facts.append(f"pid {unit.main_pid}")
+            if unit.working_directory:
+                facts.append(f"unit_cwd {unit.working_directory}")
+        if evidence.proc_cwd:
+            facts.append(f"proc_cwd {evidence.proc_cwd}")
+        process_statuses, process_issues = _judge_process(
+            unit, evidence.proc_cwd, evidence.proc_cwd_error, evidence.head
+        )
+        statuses.extend(process_statuses)
+        issues.extend(process_issues)
+    else:
+        label = "deployment head (static tree check; running process not inspected)"
+        target = evidence.head.toplevel or (
+            str(evidence.head.repo) if evidence.head is not None and evidence.head.repo else "?"
+        )
+        facts.append(f"tree {target}")
+
+    head = evidence.head
+    facts.append(_head_facts(head) if head is not None else "git state unknown")
+    facts.append(_marker_fact(evidence.marker, head.head if head is not None else ""))
+
+    if evidence.mode == "live" or head is not None:
+        repo_statuses, repo_issues = _judge_repo(head, evidence.marker)
+        statuses.extend(repo_statuses)
+        issues.extend(repo_issues)
+
+    status = worst(*statuses) if statuses else PASS
+    if status == PASS:
+        return PASS, f"PASS — {label}: {'; '.join(facts)}"
+    return status, f"{status} — {label}: {'; '.join(facts + issues)}"
+
+
+def _default_marker() -> Path | None:
+    raw = os.environ.get(MARKER_ENV, "").strip()
+    return Path(raw) if raw else None
+
+
+def _default_unit() -> str:
+    return os.environ.get(UNIT_ENV, "").strip() or DEFAULT_UNIT
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Report which commit the running caretaker daemon executes and whether "
+            "it is origin/main. Exit 0 = PASS, 1 = FAIL, 2 = SKIP."
+        )
+    )
+    parser.add_argument(
+        "--unit",
+        default=None,
+        help=f"systemd unit to inspect (default: ${UNIT_ENV}, else {DEFAULT_UNIT})",
+    )
+    parser.add_argument(
+        "--repo",
+        type=Path,
+        default=None,
+        help="static mode: inspect this checkout instead of the running process",
+    )
+    parser.add_argument(
+        "--marker",
+        type=Path,
+        default=None,
+        help=(
+            "deploy marker file to compare with HEAD (default: "
+            f"${MARKER_ENV}; unset means marker not checked)"
+        ),
+    )
+    parser.add_argument(
+        "--no-fetch",
+        action="store_true",
+        help="do not fetch origin/main; use the existing remote-tracking ref",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    marker_path = args.marker if args.marker is not None else _default_marker()
+    fetch = not args.no_fetch
+    if args.repo is not None:
+        evidence = collect_static(args.repo, marker_path, fetch=fetch)
+    else:
+        unit = args.unit if args.unit is not None else _default_unit()
+        evidence = collect_live(unit, marker_path, fetch=fetch)
+    status, line = judge_deployment(evidence)
+    print(line)
+    return EXIT_CODES[status]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

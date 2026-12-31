@@ -5,13 +5,34 @@
 > and strata planned as adapters (`ServerProcess`), not as separate repositories.
 > Per-engine repositories are explicitly not created: they would duplicate the
 > generic core and put a second controller next to this one, which `PLAN.md` R3
-> forbids. Engine adapters stay additive; the local checkout
-> (`/home/flip/caretaker-llamacpp`), the systemd unit `caretaker-llamacpp.service`
-> and the Windows NSSM service keep their names — host facts, not repo facts.
+> forbids. Engine adapters stay additive. The old local checkout
+> `/home/flip/caretaker-llamacpp` and the old `caretaker-llamacpp.service` unit
+> are retired; the current Linux deployment is the `caretaker` unit running
+> directly from `/home/flip/caretaker` (see [Current deployment topology](#current-deployment-topology)).
 
 > Canonical AI-agent context voor dit repo. **Eerst lezen.**
 > This file is the single instruction source: `CLAUDE.md` and `.goosehints` are deliberately absent, because a second name only duplicates this text and lets the copies drift.
 > Current state, verified findings, checks and open review conditions: `./docs/HANDOFF.md`. Implementation plan: `./PLAN.md`. Historical status entries below are not proof of the current checkout or deployment.
+
+## Current deployment topology
+
+- The Linux production systemd unit is `caretaker` (`WorkingDirectory=/home/flip/caretaker`);
+  it runs directly from the production checkout, not from a separate deploy tree.
+- That checkout is a **detached HEAD** at the reviewed `origin/main` commit
+  recorded by the deploy marker. The reviewed deploy runner fetches
+  `origin main`, aborts on a dirty tree, checks out the target detached, runs the
+  full pytest gate, restarts the unit, and rolls back if the authenticated
+  `/status` health check fails. Detached-at-main is therefore the documented
+  shape, not drift.
+- The old `/home/flip/caretaker-llamacpp*` checkouts and the old
+  `caretaker-llamacpp.service` unit are retired. `models.local.settings.yaml`
+  at the checkout root is operator-owned host runtime input: it is gitignored
+  and must be preserved (never committed, deleted or overwritten by tooling);
+  stale `.bak-*` files in the root are ignored history, not deployment input.
+- Reproducible running-head check: `scripts/check_deployment_head.py` resolves
+  the unit and `/proc/<MainPID>/cwd`, compares `HEAD` with fetched `origin/main`,
+  the dirty tree and an optional deploy marker, and prints `PASS`/`FAIL`/`SKIP`.
+  Exact command, exit codes and recorded evidence: [docs/deployment.md](docs/deployment.md).
 
 ## Product mission and current scope
 
@@ -486,7 +507,7 @@ ai-kvm-2 (Linux, GPU #1)              14700K (Windows, GPU #2)
 - **Subagents maximaliseren (verse context).** De lead houdt het plan,
   kinderen doen mechanisch/implementatie-/meetwerk. Eén schrijver per
   cwd/worktree; serialiseer edits aan gedeelde bestanden.
-- **Dit repo is een daemon-repo:** systeemunit (`caretaker-llamacpp.service`)
+- **Dit repo is een daemon-repo:** systeemunit (`caretaker`)
   + eigen logging horen erbij zodra er iets draait.
 - **Do not duplicate:** Caretaker's canonical roadmap is `PLAN.md`; Guardian owns
   its traffic/policy roadmap. Use the Git/review rules above and global merge
@@ -512,7 +533,8 @@ caretaker/
   vram.py           VramScheduler (guardian-port) + get_model_size_mb + VramLimitExceededError
   server.py         FastAPI: GET /status, POST /ensure, POST /unload (+ auth-gate)
 deploy/systemd/
-  caretaker-llamacpp.service   Linux-sjabloon (EnvironmentFile=/etc/caretaker/caretaker.env)
+  caretaker-llamacpp.service   Historical Linux unit template (still targets the
+                               retired caretaker-llamacpp path; live unit is `caretaker`)
 tests/
   test_bootstrap.py 12 tests: auth-gate (503/401/non-ASCII-key), config-fouten,
                     routes, entrypoint bind-contract
@@ -756,6 +778,18 @@ tests/
   `test_lifecycle_busy.py`) must implement the same `admit_unload`/`unload` pair, and
   the admission-before-probe order is pinned with a held lifecycle lock plus a slow
   `_measure_free_vram` probe.
+
+- **Deployment-head checks must inspect the running process (caretaker#19):** the
+  production `caretaker` unit runs from `/home/flip/caretaker`, which is a
+  detached HEAD at the reviewed `origin/main` commit recorded by the deploy
+  marker. A clean tree the daemon is not running from is not proof: follow
+  Guardian's `read_head_state`/explicit-refspec bounded fetch/PASS-FAIL-SKIP
+  method, but compare the unit's `WorkingDirectory`, `/proc/<MainPID>/cwd` and
+  the git checkout root, and treat detached-at-main as the documented shape.
+  Unproven facts (no unit, unreadable cwd, fetch failure, no `origin/main`) are
+  `SKIP`, never a false `PASS`; the `--repo` static tree check is labelled as
+  not inspecting the running process. `scripts/check_deployment_head.py` is the
+  reproducible check; see `docs/deployment.md`.
 
 ## References
 
