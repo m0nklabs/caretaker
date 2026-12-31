@@ -117,6 +117,20 @@ OUTPUT_LINE_LIMIT = 4096
 # for. Bounded, because a worker that outlived its leader can hold the pipe open.
 OUTPUT_DRAIN_GRACE = 1.0
 
+# How many unexpected serving-engine deaths the adapter keeps in ``exit_history``
+# (caretaker#73). A bounded stream, not a log: the latest ten deaths are enough to
+# see a repeating crash pattern, and the oldest drops out so a long-lived caretaker
+# cannot grow without limit. ``last_exit`` always names the newest record.
+EXIT_HISTORY_LIMIT = 10
+
+# How long ``stop()`` lets an in-flight death-VRAM probe finish before cancelling
+# it. Same rationale as OUTPUT_DRAIN_GRACE: a release/reload right after a crash
+# must not turn a prompt nvidia-smi reading into a cancellation reason, because
+# that figure is exactly what issue #73 asks for. Bounded at one second so a slow
+# or wedged probe delays stop() by at most this plus the probe's own bounded reap
+# (``caretaker.strata.PROBE_REAP_TIMEOUT``), never indefinitely.
+EXIT_VRAM_STOP_GRACE = 1.0
+
 # The child streams captured, in the order they are attached. ``PIPE`` keeps them
 # readable; DEVNULL would be the discard this capture replaces.
 OUTPUT_STREAMS = ("stdout", "stderr")
@@ -496,13 +510,53 @@ class StrataServerProcess(ServerProcess):
         #: The pending "record this death after the drain grace" callback, cancelled as
         #: soon as the record lands.
         self._exit_record_handle: asyncio.TimerHandle | None = None
-        #: ``{"at", "returncode", "detail"}`` of that death, exposed through /status so
-        #: a consumer can tell a crash from a count.
+        #: The newest unexpected-death record (see ``_record_unexpected_exit`` for
+        #: its fields), exposed through /status so a consumer can tell a crash from
+        #: a count.
         self.last_exit: dict | None = None
+        #: Every unexpected-death record, oldest first, bounded by
+        #: ``EXIT_HISTORY_LIMIT``. The record object is shared with ``last_exit``
+        #: and updated in place when its async free-VRAM measurement lands.
+        self._exit_history: deque[dict] = deque(maxlen=EXIT_HISTORY_LIMIT)
+        #: In-flight best-effort free-VRAM measurements for death records. Kept
+        #: until done so ``stop()`` can cancel and await them and no task outlives
+        #: the adapter (see ``_schedule_exit_vram_measurement``).
+        self._exit_vram_tasks: set[asyncio.Task[None]] = set()
+        #: The death record each in-flight measurement updates, keyed by task.
+        #: Lets cancellation (even before the task's first step) still write the
+        #: documented unmeasured shape onto the right record.
+        self._exit_vram_records: dict[asyncio.Task[None], dict] = {}
         self._exit_drain_deadline: float | None = None
         # The handle that was once observed serving. Its exit is a shutdown, not a
         # failed start, and must not be reported as one.
         self._ready_proc: asyncio.subprocess.Process | None = None
+
+    @property
+    def exit_history(self) -> list[dict]:
+        """Return the bounded stream of unexpected serving-engine deaths
+        (caretaker#73), oldest first.
+
+        One record per generation for a process that had reached readiness and then
+        went away unasked — the same four guards as ``last_exit``: the handle is
+        still ours, the child has an exit status, it is the one that had become
+        ready, and ``_stopping`` is false. A deliberate stop and a start that never
+        became ready are never appended. The newest record is last and is the same
+        record ``last_exit`` names; it is updated in place when its free-VRAM
+        measurement lands. Capped at ``EXIT_HISTORY_LIMIT`` (10) entries, so the
+        oldest drops out first. In memory only: a caretaker restart clears it, and
+        a new engine generation does not.
+
+        Each record is ``{"event": "engine_exit", "at", "returncode", "signal",
+        "exit_code", "detail", "vram_at_exit"}``: ``at`` is ISO-8601 UTC, ``detail``
+        the bounded output tail (or ``None``), ``signal``/``exit_code`` are derived
+        from ``returncode`` (negative -> signal, non-negative -> exit code, the
+        other ``None``), and ``vram_at_exit`` is the measurement shape
+        ``_measure_free_vram`` returns (``at``, ``cards``, ``total_free_mb``,
+        ``reason``) or ``None`` while the bounded async probe is still pending. A
+        failed, timed-out or cancelled probe stores the unmeasured shape with a
+        ``reason`` and null numbers, never a guessed number.
+        """
+        return list(self._exit_history)
 
     def build_argv(self) -> list[str]:
         """Return the argv ``start()`` would exec, or raise for anything ``start()``
@@ -864,6 +918,13 @@ class StrataServerProcess(ServerProcess):
         - that child is the one that had become ready;
         - ``_stopping`` is false — mid-stop the status can be set while ``_proc`` is
           still held, and reporting that would blame the engine for our own SIGTERM.
+
+        The record (caretaker#73) is appended to ``last_exit`` and the bounded
+        ``exit_history`` exactly once per generation, with ``event: "engine_exit"``,
+        ``at``, raw ``returncode``, derived ``signal``/``exit_code``, ``detail`` and a
+        ``vram_at_exit`` placeholder. The free-VRAM measurement is scheduled as a
+        bounded task so this synchronous probe/finalizer path never waits on
+        nvidia-smi; the task updates the record in place when it lands.
         """
         proc = self._proc
         if proc is None or proc.returncode is None:
@@ -896,17 +957,223 @@ class StrataServerProcess(ServerProcess):
             self._exit_record_handle.cancel()
             self._exit_record_handle = None
         detail = self.last_output_detail()
-        self.last_exit = {
+        returncode = proc.returncode
+        record = {
+            # The structured marker from issue #73, additive to the #78 shape so
+            # existing consumers that read only ``at``/``returncode``/``detail``
+            # keep working.
+            "event": "engine_exit",
             "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "returncode": proc.returncode,
+            "returncode": returncode,
+            # Explicit derivations: a negative wait status is a signal death, so
+            # SIGKILL is ``signal: 9`` with ``exit_code: null``; a non-negative
+            # status is the exit code with ``signal: null``.
+            "signal": -returncode if returncode < 0 else None,
+            "exit_code": returncode if returncode >= 0 else None,
             "detail": detail or None,
+            # Filled by the bounded async probe; None means "not measured yet"
+            # (a failed/timed-out/cancelled probe records the unmeasured shape
+            # with a reason instead of leaving this None forever).
+            "vram_at_exit": None,
         }
+        self.last_exit = record
+        self._exit_history.append(record)
+        self._schedule_exit_vram_measurement(record)
         logger.warning(
-            "strata: pid %s was serving and exited with code %s%s",
+            "strata: pid %s was serving and exited with %s%s",
             proc.pid,
-            proc.returncode,
+            (
+                f"signal {record['signal']}"
+                if record["signal"] is not None
+                else f"code {record['exit_code']}"
+            ),
             f": {detail}" if detail else "",
         )
+
+    def _schedule_exit_vram_measurement(self, record: dict) -> None:
+        """Start the bounded free-VRAM probe for one death record, off the caller's path.
+
+        ``_record_unexpected_exit`` runs synchronously inside ``health_ok()`` and the
+        reader finalizer, so it must never await nvidia-smi. The task is retained in
+        ``_exit_vram_tasks`` until it finishes (a done callback discards it and
+        consumes its result), so ``stop()`` can cancel and await what is still pending
+        and no pending task can outlive the adapter unnoticed.
+        """
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            # A synchronous caller outside a loop cannot get an async measurement;
+            # say so on the record instead of leaving a silent None.
+            record["vram_at_exit"] = {
+                "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "cards": None,
+                "total_free_mb": None,
+                "reason": "no running event loop to measure free VRAM",
+            }
+            return
+        try:
+            task = loop.create_task(self._measure_exit_vram(record))
+        except Exception as exc:  # noqa: BLE001 — evidence must not break the probe
+            record["vram_at_exit"] = {
+                "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "cards": None,
+                "total_free_mb": None,
+                "reason": f"could not schedule the free-VRAM measurement ({exc})",
+            }
+            return
+        self._exit_vram_tasks.add(task)
+        self._exit_vram_records[task] = record
+        task.add_done_callback(self._exit_vram_task_done)
+
+    def _record_unmeasured_exit_vram(self, record: dict, reason: str) -> None:
+        """Write the documented unmeasured shape onto a record that has none yet.
+
+        Only fills ``vram_at_exit`` while it is still ``None``: a completed
+        measurement or the probe's own failure/cancellation reason is never
+        overwritten by a later cleanup pass. The lazy import mirrors
+        :meth:`_measure_exit_vram` (``caretaker.strata`` imports this module at top
+        level), with a literal fallback if the import itself is unavailable.
+        """
+        if record.get("vram_at_exit") is not None:
+            return
+        try:
+            from . import strata as strata_module
+            vram = strata_module._unmeasured_vram(
+                strata_module._vram_stamp(), reason, context="at exit"
+            )
+        except Exception:  # noqa: BLE001 — evidence must not break on an import
+            vram = {
+                "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "cards": None,
+                "total_free_mb": None,
+                "reason": reason,
+            }
+        record["vram_at_exit"] = vram
+
+    def _exit_vram_task_done(self, task: asyncio.Task[None]) -> None:
+        """Forget a finished exit-VRAM task and consume its result.
+
+        ``_measure_exit_vram`` records its own failure as a reason and only re-raises
+        cancellation, but retrieving the exception here is what keeps an unexpected
+        failure from becoming "Task exception was never retrieved". A task cancelled
+        before its first step never ran the probe's own cancellation handler, so the
+        record would keep a silent ``None``; it is filled in here as well, and the
+        reason it writes covers that case explicitly.
+        """
+        self._exit_vram_tasks.discard(task)
+        record = self._exit_vram_records.pop(task, None)
+        if task.cancelled():
+            if record is not None:
+                self._record_unmeasured_exit_vram(
+                    record,
+                    "exit free-VRAM measurement was cancelled before it finished",
+                )
+            return
+        exc = task.exception()
+        if record is not None and exc is not None:
+            self._record_unmeasured_exit_vram(record, f"measurement failed ({exc})")
+
+    async def _measure_exit_vram(self, record: dict) -> None:
+        """Measure free VRAM for one death record without blocking the recorder.
+
+        ``caretaker.strata._measure_free_vram`` is the existing bounded probe (its own
+        nvidia-smi timeout and child reap). It is imported lazily because
+        ``caretaker.strata`` imports this module at top level, so a module-level
+        import here would be circular. Every failure — import, probe error, or
+        cancellation by ``stop()`` — is written to the record as the documented
+        unmeasured shape (null numbers plus a ``reason``), never a guessed number.
+        Cancellation is re-raised after the reason is recorded so the task still ends
+        cancelled.
+        """
+        try:
+            from . import strata as strata_module
+        except Exception as exc:  # noqa: BLE001 — evidence must not break on an import
+            record["vram_at_exit"] = {
+                "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "cards": None,
+                "total_free_mb": None,
+                "reason": f"free-VRAM measurement unavailable ({exc})",
+            }
+            return
+        try:
+            measurement = await strata_module._measure_free_vram()
+            if not isinstance(measurement, dict):
+                raise TypeError(
+                    f"measurement returned {type(measurement).__name__}, not a dict"
+                )
+        except asyncio.CancelledError:
+            record["vram_at_exit"] = strata_module._unmeasured_vram(
+                strata_module._vram_stamp(),
+                "exit free-VRAM measurement was cancelled before it finished",
+                context="at exit",
+            )
+            raise
+        except Exception as exc:  # noqa: BLE001 — diagnostics never break the lifecycle
+            record["vram_at_exit"] = strata_module._unmeasured_vram(
+                strata_module._vram_stamp(),
+                f"measurement failed ({exc})",
+                context="at exit",
+            )
+            return
+        record["vram_at_exit"] = measurement
+
+    def _abandon_exit_vram_tasks(self, tasks: list[asyncio.Task[None]]) -> None:
+        """Forget ended exit-VRAM tasks, filling any record that has no result yet.
+
+        Only a task that ended without leaving a ``vram_at_exit`` value gets the
+        documented unmeasured shape here: a landed measurement (or a reason the
+        probe/cancellation handler already wrote) is never overwritten. Cancelled
+        tasks — including one cancelled before its first step — get the cancellation
+        reason; an unexpected non-cancelled failure gets the failure reason.
+        """
+        for task in tasks:
+            record = self._exit_vram_records.get(task)
+            if record is not None:
+                if task.cancelled():
+                    reason = "exit free-VRAM measurement was cancelled before it finished"
+                else:
+                    exc = task.exception() if task.done() else None
+                    reason = (
+                        f"measurement failed ({exc})"
+                        if exc is not None
+                        else "exit free-VRAM measurement ended without a result"
+                    )
+                self._record_unmeasured_exit_vram(record, reason)
+            self._exit_vram_records.pop(task, None)
+            self._exit_vram_tasks.discard(task)
+
+    async def _stop_exit_vram_tasks(self) -> None:
+        """Let pending exit-VRAM probes finish briefly, then cancel and await survivors.
+
+        Called from ``stop()`` so no measurement outlives the adapter (or its event
+        loop). A release/reload right after a crash must not discard the death
+        figure issue #73 asks for, so pending probes first get ``EXIT_VRAM_STOP_GRACE``
+        (one second, the same bounded-grace rationale as output capture). Probes that
+        finish within it keep their real measurement; survivors are cancelled and
+        get the unmeasured cancellation shape (a task cancelled before its first step
+        never runs the probe's own handler, so the record tracked per task is filled
+        in here). Bounded: at most the grace plus the probe's own bounded reap, never
+        an open-ended wait. A stop that is itself cancelled cancels and awaits the
+        probes immediately, then re-raises.
+        """
+        pending = [task for task in self._exit_vram_tasks if not task.done()]
+        if not pending:
+            return
+        try:
+            await asyncio.wait(pending, timeout=EXIT_VRAM_STOP_GRACE)
+        except asyncio.CancelledError:
+            for task in pending:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            self._abandon_exit_vram_tasks(pending)
+            raise
+        survivors = [task for task in pending if not task.done()]
+        for task in survivors:
+            task.cancel()
+        if survivors:
+            await asyncio.gather(*survivors, return_exceptions=True)
+        self._abandon_exit_vram_tasks(pending)
 
     def _report_exited_child(self, *, reader: asyncio.Task[None] | None = None) -> None:
         """Log why a tracked child that exited before readiness never came up.
@@ -1051,6 +1318,7 @@ class StrataServerProcess(ServerProcess):
             )
         proc = self._proc
         if proc is None:
+            await self._stop_exit_vram_tasks()
             return
         if self._stopping:
             raise StrataAlreadyRunningError("strata: a stop is already in progress")
@@ -1065,9 +1333,10 @@ class StrataServerProcess(ServerProcess):
         # Down from the moment the shutdown begins, not when it completes: the
         # SIGTERM below goes out before the next await, so a cancelled or failed
         # drain cannot undo it, and a ready file or buffered 200 that outlives it
-        # must not be trusted. ``finally`` releases ``_stopping`` only; the down
-        # state does not depend on it. The handle is kept until the group is
-        # confirmed gone, so a second stop() retries what this one abandoned.
+        # must not be trusted. ``finally`` releases ``_stopping`` only after the
+        # bounded probe cleanup; the down state does not depend on it. The handle
+        # is kept until the group is confirmed gone, so a second stop() retries
+        # what this one abandoned.
         self._engine_down = True
         self._generation += 1         # a probe in flight now describes a dead engine
         try:
@@ -1129,7 +1398,16 @@ class StrataServerProcess(ServerProcess):
             # so the engine is down *and* stoppable rather than neither.
             self._proc = None
         finally:
-            self._stopping = False
+            try:
+                # No pending death-VRAM probe may outlive the adapter: cancel and
+                # await it here (a record's reason is written before the task ends).
+                # Keep ``_stopping`` true until this cleanup finishes: a failed or
+                # cancelled stop retains the handle for retry, and a health probe or
+                # reader finalizer landing during the grace must not record that
+                # deliberate stop as an unexpected engine death.
+                await self._stop_exit_vram_tasks()
+            finally:
+                self._stopping = False
 
     async def _sweep_group(self, proc: asyncio.subprocess.Process, deadline: float) -> None:
         """Terminate what the leader left behind, within what is left of the budget."""
