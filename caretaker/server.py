@@ -644,6 +644,13 @@ async def strata_status_route() -> dict:
     Also the last free-VRAM measurement taken before an unload
     (``vram_before_unload``), so an operator can reconstruct after the fact why a
     start did or did not have room.
+
+    Unexpected serving-engine deaths are evidence, not just a down state
+    (caretaker#73): ``last_exit`` is the newest record and ``exit_history`` the
+    bounded stream (oldest first, at most ten). A record carries ``event:
+    "engine_exit"``, ``at``, ``returncode``, derived ``signal``/``exit_code``, the
+    bounded output ``detail`` and ``vram_at_exit`` (the free-VRAM measurement
+    shape, or ``None`` while its bounded probe is pending).
     """
     return await _strata.status_strata()
 

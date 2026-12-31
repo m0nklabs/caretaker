@@ -34,7 +34,7 @@ from pathlib import Path
 
 import httpx
 import pytest
-from caretaker import manager_strata
+from caretaker import manager_strata, strata
 from caretaker.manager_llamacpp import DirectServerProcess, SystemdServerProcess
 from caretaker.manager_strata import (
     StrataAlreadyRunningError,
@@ -409,6 +409,23 @@ async def _drain_capture(process: StrataServerProcess, *, rounds: int = 500) -> 
             return
         await asyncio.sleep(0)
     raise AssertionError("the output readers never reached EOF")
+
+
+async def _await_exit_vram(process: StrataServerProcess) -> None:
+    """Wait until every scheduled exit-VRAM measurement has landed.
+
+    The death record is created synchronously; the free-VRAM probe runs as a
+    bounded task so a probe/finalizer never waits on nvidia-smi. Tests await that
+    task so no measurement outlives its test (and no assertion races it).
+    ``getattr`` keeps the helper harmless on a base without the seam.
+    """
+    for _ in range(20):
+        tasks = [task for task in getattr(process, "_exit_vram_tasks", ()) if not task.done()]
+        if not tasks:
+            return
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.sleep(0)
+    raise AssertionError("the exit free-VRAM measurements never finished")
 
 
 @asynccontextmanager
@@ -3117,6 +3134,7 @@ async def test_a_serving_engine_that_dies_records_why(clean_strata_env):
     # no health probe needed, and no chance of checkpointing an empty reason that a
     # later probe could not improve.
     await _drain_capture(process)
+    await _await_exit_vram(process)
 
     assert process.last_exit is not None
     assert process.last_exit["returncode"] == 1
@@ -3179,6 +3197,7 @@ async def test_the_exit_is_recorded_once_per_generation(clean_strata_env):
     await process.start()
     process._ready_proc = process._proc
     await _drain_capture(process)
+    await _await_exit_vram(process)
 
     child.returncode = 2
     await process.health_ok()
@@ -3222,6 +3241,7 @@ async def test_the_reason_is_not_checkpointed_before_the_streams_drain(clean_str
 
     gate.set()
     await _drain_capture(process)
+    await _await_exit_vram(process)
 
     assert process.last_exit is not None, "the finalizer completes the record"
     assert reason in (process.last_exit["detail"] or "")
@@ -3259,3 +3279,290 @@ async def test_a_pipe_held_open_still_produces_the_record(clean_strata_env):
 
     assert process.last_exit is not None, "the grace expired without producing a record"
     assert process.last_exit["returncode"] == 1
+    await _await_exit_vram(process)
+
+
+# ── issue #73: signal / exit code, free VRAM at death, bounded exit history ──
+
+
+async def _die_as_serving(
+    process: StrataServerProcess, monkeypatch, child, *, await_vram: bool = True
+) -> None:
+    """Spawn ``child`` as the engine, mark it ready, then let it exit and await VRAM."""
+    _capture_spawn(monkeypatch, child)
+    await process.start()
+    process._ready_proc = process._proc
+    await _drain_capture(process)
+    if await_vram:
+        await _await_exit_vram(process)
+
+
+async def test_an_unexpected_death_records_signal_and_exit_code(clean_strata_env):
+    """A signal death reports ``signal = -returncode`` and ``exit_code = null``."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    child = _ScriptedChild(
+        stdout="strata: CUDA error: out of memory\n", returncode=-signal.SIGKILL
+    )
+    process = StrataServerProcess()
+    await _die_as_serving(process, clean_strata_env, child)
+
+    record = process.last_exit
+    assert record is not None
+    assert record["event"] == "engine_exit"
+    assert record["returncode"] == -signal.SIGKILL
+    assert record["signal"] == signal.SIGKILL
+    assert record["exit_code"] is None
+    assert record["at"].endswith("Z")
+    assert record["detail"] is not None
+
+
+async def test_an_unexpected_death_records_exit_code_for_a_non_negative_returncode(
+    clean_strata_env,
+):
+    """A normal exit status reports ``exit_code = returncode`` and ``signal = null``."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    child = _ScriptedChild(stdout="strata: refusing to start\n", returncode=1)
+    process = StrataServerProcess()
+    await _die_as_serving(process, clean_strata_env, child)
+
+    record = process.last_exit
+    assert record is not None
+    assert record["returncode"] == 1
+    assert record["exit_code"] == 1
+    assert record["signal"] is None
+
+
+async def test_the_death_record_keeps_the_free_vram_measurement(
+    clean_strata_env, monkeypatch
+):
+    """``vram_at_exit`` carries the measurement shape the pre-unload probe returns."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    reading = {
+        "at": "2026-12-31T00:00:00Z",
+        "cards": [{"index": 0, "free_mb": 4567}, {"index": 1, "free_mb": 123}],
+        "total_free_mb": 4690,
+        "reason": None,
+    }
+
+    async def probe() -> dict:
+        return dict(reading)
+
+    monkeypatch.setattr(strata, "_measure_free_vram", probe)
+    child = _ScriptedChild(returncode=-signal.SIGKILL)
+    process = StrataServerProcess()
+    await _die_as_serving(process, clean_strata_env, child)
+
+    assert process.last_exit is not None
+    assert process.last_exit["vram_at_exit"] == reading
+
+
+async def test_the_death_record_does_not_wait_for_the_free_vram_probe(
+    clean_strata_env, monkeypatch
+):
+    """The record lands synchronously; the probe is a bounded task that updates it."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    gate = asyncio.Event()
+    started = asyncio.Event()
+
+    async def probe() -> dict:
+        started.set()
+        await gate.wait()
+        return {
+            "at": "2026-12-31T00:00:00Z",
+            "cards": [{"index": 0, "free_mb": 8000}],
+            "total_free_mb": 8000,
+            "reason": None,
+        }
+
+    monkeypatch.setattr(strata, "_measure_free_vram", probe)
+    process = StrataServerProcess()
+    await _die_as_serving(
+        process, clean_strata_env, _ScriptedChild(returncode=1), await_vram=False
+    )
+    await asyncio.wait_for(started.wait(), timeout=1)
+
+    assert process.last_exit is not None, "a gated probe must not block the record"
+    assert process.last_exit["exit_code"] == 1
+    assert process.last_exit["vram_at_exit"] is None, "pending, not a fake number"
+
+    gate.set()
+    await _await_exit_vram(process)
+    assert process.last_exit["vram_at_exit"]["total_free_mb"] == 8000
+
+
+@pytest.mark.parametrize("mode", ["unmeasured", "raises"])
+async def test_a_failed_free_vram_measurement_is_reported_as_a_reason(
+    clean_strata_env, monkeypatch, mode
+):
+    """Failure is a visible reason with null numbers, never a guessed reading."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+
+    if mode == "unmeasured":
+
+        async def probe() -> dict:
+            return {
+                "at": "2026-12-31T00:00:00Z",
+                "cards": None,
+                "total_free_mb": None,
+                "reason": "nvidia-smi did not answer within 2s",
+            }
+
+    else:
+
+        async def probe() -> dict:
+            raise RuntimeError("nvidia-smi could not be run here")
+
+    monkeypatch.setattr(strata, "_measure_free_vram", probe)
+    process = StrataServerProcess()
+    await _die_as_serving(process, clean_strata_env, _ScriptedChild(returncode=1))
+
+    vram = process.last_exit["vram_at_exit"]
+    assert vram is not None
+    assert vram["cards"] is None
+    assert vram["total_free_mb"] is None
+    assert vram["reason"]
+    assert vram["at"].endswith("Z")
+    if mode == "unmeasured":
+        assert vram["reason"] == "nvidia-smi did not answer within 2s"
+    else:
+        assert "nvidia-smi could not be run here" in vram["reason"]
+
+
+async def test_stop_ends_a_pending_free_vram_measurement_cleanly(
+    clean_strata_env, monkeypatch
+):
+    """A stop cancels the probe, records why, and leaves no task behind."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    gate = asyncio.Event()
+    started = asyncio.Event()
+
+    async def probe() -> dict:
+        started.set()
+        await gate.wait()
+        return {"at": "2026-12-31T00:00:00Z", "cards": None, "total_free_mb": None,
+                "reason": None}
+
+    monkeypatch.setattr(strata, "_measure_free_vram", probe)
+    child = _ScriptedChild(stdout="died\n", returncode=1)
+    _capture_spawn(clean_strata_env, child)
+    process = StrataServerProcess()
+    await process.start()
+    process._ready_proc = process._proc
+    await _drain_capture(process)
+    await asyncio.wait_for(started.wait(), timeout=1)
+    _record_signals(clean_strata_env, child, release_on=set())
+
+    await process.stop()
+
+    assert process._exit_vram_tasks == set()
+    assert process.last_exit is not None
+    vram = process.last_exit["vram_at_exit"]
+    assert vram is not None
+    assert vram["cards"] is None and vram["total_free_mb"] is None
+    assert "cancel" in vram["reason"].lower()
+
+
+async def test_exit_history_records_every_unexpected_death_in_order(
+    clean_strata_env,
+):
+    """One record per serving death, oldest first; ``last_exit`` is the newest."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    process = StrataServerProcess()
+    first = _ScriptedChild(stdout="first crash\n", returncode=1, pid=4501)
+    await _die_as_serving(process, clean_strata_env, first)
+
+    assert len(process.exit_history) == 1
+    assert process.exit_history[-1] == process.last_exit
+
+    second = _ScriptedChild(stdout="second crash\n", returncode=2, pid=4502)
+    _record_signals(clean_strata_env, first, release_on=set())
+    _capture_spawn(clean_strata_env, second)
+    await process.start()
+    process._ready_proc = process._proc
+    assert len(process.exit_history) == 1, "a new generation must not clear the history"
+    await _drain_capture(process)
+    await _await_exit_vram(process)
+
+    history = process.exit_history
+    assert len(history) == 2
+    assert "first crash" in (history[0]["detail"] or "")
+    assert "second crash" in (history[1]["detail"] or "")
+    assert history[0]["exit_code"] == 1
+    assert history[1]["exit_code"] == 2
+    assert process.last_exit == history[-1], "last_exit is the newest record"
+    assert process.last_exit is not process.exit_history[0]
+
+
+async def test_exit_history_appends_once_per_generation_and_is_bounded(
+    clean_strata_env,
+):
+    """The stream is capped at ``EXIT_HISTORY_LIMIT`` (pinned at 10), newest kept."""
+    assert manager_strata.EXIT_HISTORY_LIMIT == 10
+    process = StrataServerProcess()
+    child = _ScriptedChild(pid=4600, returncode=1)
+    process._proc = child
+    process._ready_proc = child
+    process._record_unexpected_exit()
+    process._record_unexpected_exit()
+    await _await_exit_vram(process)
+    assert len(process.exit_history) == 1, "the same handle is recorded once"
+
+    for code in range(2, 13):
+        child = _ScriptedChild(pid=4600 + code, returncode=code)
+        process._proc = child
+        process._ready_proc = child
+        process._record_unexpected_exit()
+        await _await_exit_vram(process)
+
+    history = process.exit_history
+    assert len(history) == 10, "the history cap bounds the stream"
+    assert [record["exit_code"] for record in history] == list(range(3, 13))
+    assert process.last_exit == history[-1]
+    assert process.last_exit["exit_code"] == 12
+
+
+async def test_exit_history_excludes_deliberate_stops_and_pre_ready_failures(
+    clean_strata_env,
+):
+    """The same four guards that protect ``last_exit`` protect the stream."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    child = _ScriptedChild(returncode=0, pid=4701)
+    _capture_spawn(clean_strata_env, child)
+    process = StrataServerProcess()
+    await process.start()
+    process._ready_proc = process._proc
+    child.returncode = 0
+    process._stopping = True
+    await process.health_ok()
+    process._stopping = False
+    assert process.last_exit is None, "a stop we asked for is not a death"
+    assert process.exit_history == []
+
+    _capture_spawn(clean_strata_env, _ScriptedChild(returncode=1, pid=4702))
+    unready = StrataServerProcess()
+    await unready.start()
+    await _drain_capture(unready)
+    assert await unready.health_ok() is False
+    assert unready.last_exit is None
+    assert unready.exit_history == []
+
+
+async def test_snapshot_exposes_the_death_record_and_exit_history(
+    clean_strata_env, monkeypatch
+):
+    """``/strata/status`` (through ``_snapshot``) carries the new fields additively."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    process = StrataServerProcess()
+    child = _ScriptedChild(stdout="died\n", returncode=-signal.SIGKILL, pid=4710)
+    await _die_as_serving(process, clean_strata_env, child)
+    monkeypatch.setattr(strata, "_process", process)
+
+    status = strata._snapshot(up=False)
+
+    record = status["last_exit"]
+    assert record == process.last_exit
+    assert record["signal"] == signal.SIGKILL
+    assert record["exit_code"] is None
+    assert record["vram_at_exit"]["total_free_mb"] == 8000
+    assert status["exit_history"] == process.exit_history
+    assert status["exit_history"] == [record]

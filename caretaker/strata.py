@@ -1091,6 +1091,18 @@ def _snapshot(*, up: bool) -> dict:
     ``vram_before_unload`` carries the last pre-unload measurement — per card and
     in total, or ``null`` with a ``reason`` — and is ``None`` until one is taken
     (see the module docstring).
+
+    Death evidence (caretaker#73) is additive to those fields: ``last_exit`` is the
+    newest unexpected serving-engine death record (or ``None``), and
+    ``exit_history`` is the bounded stream (at most ten records, oldest first, the
+    newest equal to ``last_exit``; empty while none happened). Each record carries
+    ``event: "engine_exit"``, ``at``, raw ``returncode``, derived ``signal`` and
+    ``exit_code``, the bounded output ``detail`` (or ``None``), and ``vram_at_exit``
+    — the free-VRAM measurement shape (``at``, ``cards``, ``total_free_mb``,
+    ``reason``) or ``None`` while the bounded async probe is still pending. A
+    probe that fails, times out or is cancelled stores null numbers with a
+    ``reason`` rather than guessing. Deliberate stops and starts that never became
+    ready are never recorded.
     """
     try:
         idle_seconds: float | None = _idle_seconds()
@@ -1119,6 +1131,9 @@ def _snapshot(*, up: bool) -> dict:
         # "down" cannot tell a crash from an idle release, and on 2026-12-11 that
         # ambiguity cost two consumers a morning of forensics.
         "last_exit": getattr(_process, "last_exit", None),
+        # Every unexpected serving-engine death, oldest first, bounded at ten by
+        # the adapter (caretaker#73). ``last_exit`` is the newest of these.
+        "exit_history": getattr(_process, "exit_history", None),
         # The free VRAM measured immediately before the last llama-server unload.
         # Diagnostics only: no start gates, refuses or waits on it; it exists so an
         # operator can reconstruct afterwards whether a start had room (caretaker#39).
@@ -1158,14 +1173,14 @@ def _vram_stamp() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
-def _unmeasured_vram(at: str, reason: str) -> dict:
+def _unmeasured_vram(at: str, reason: str, *, context: str = "before the unload") -> dict:
     """A failed measurement: null per-card and total, plus the reason.
 
     Never a guess and never a partial number: a per-card failure cannot be turned
     into an honest total. The caller reports this verbatim, and the start it
     preceded proceeds exactly as it would have without the probe.
     """
-    logger.info("strata: free VRAM before the unload was not measured: %s", reason)
+    logger.info("strata: free VRAM %s was not measured: %s", context, reason)
     return {"at": at, "cards": None, "total_free_mb": None, "reason": reason}
 
 

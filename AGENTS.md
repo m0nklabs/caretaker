@@ -796,6 +796,20 @@ tests/
   the admission-before-probe order is pinned with a held lifecycle lock plus a slow
   `_measure_free_vram` probe.
 
+- **Death evidence is additive and never blocks the probe (caretaker#73):** an
+  unexpected serving-engine death records `event: "engine_exit"`, `at`, raw
+  `returncode`, derived `signal`/`exit_code` (negative -> signal, non-negative ->
+  exit code, the other `None`), bounded `detail`, and `vram_at_exit`; the same record
+  is appended once per generation to the bounded `exit_history` (10, oldest first,
+  newest is `last_exit`) and exposed additively on `/strata/status`. Deliberate stops
+  and pre-ready failures never append. The free-VRAM probe is a bounded async task
+  scheduled from `_record_unexpected_exit()` — never awaited inside that synchronous
+  probe/finalizer path — and updates the record in place when it lands; failure,
+  timeout or cancellation stores the unmeasured shape with a `reason` and null
+  numbers, and `stop()` cancels/awaits pending tasks. `manager_strata` imports
+  `caretaker.strata` lazily inside that task because `strata` imports
+  `manager_strata` at top level. Regression coverage: `tests/test_strata_adapter.py`.
+
 - **Bound the whole Comfy wake, not just its poll (caretaker#58):** one
   `asyncio.timeout(_wake_timeout_seconds())` in `start_comfy()` wraps the
   `_start_lock` wait, the start command and the readiness poll; check
