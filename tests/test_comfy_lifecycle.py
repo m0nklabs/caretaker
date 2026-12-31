@@ -5689,6 +5689,76 @@ async def test_outer_wait_for_cancellation_preserves_detached_evict_hook(monkeyp
 
 
 @pytest.mark.asyncio
+async def test_synthetic_503_drain_cap_ends_streaming_body_at_deadline_plus_grace():
+    """A body that keeps streaming across the deadline cannot extend the drain.
+
+    The wake-timeout 503 is written after the deadline; an uncapped inbound
+    drain would keep reading up to ``_SYNTHETIC_DRAIN_MAX_S`` (2 s) while a
+    client streams body bytes and delay the typed refusal. The capped drain
+    must stop shortly after deadline + ``_WAKE_503_DRAIN_GRACE_S``.
+    """
+    budget = 0.2
+    deadline = time.monotonic() + budget
+    reader = asyncio.StreamReader()
+    stop = asyncio.Event()
+    first_feed = asyncio.Event()
+
+    async def feeder():
+        while not stop.is_set():
+            reader.feed_data(b"x" * 1024)
+            first_feed.set()
+            await asyncio.sleep(0.002)
+
+    class TrackingReader:
+        def __init__(self, inner):
+            self._inner = inner
+            self.bytes_read = 0
+            self.bytes_after_deadline = 0
+
+        async def read(self, size: int = -1) -> bytes:
+            data = await self._inner.read(size)
+            if data:
+                self.bytes_read += len(data)
+                if time.monotonic() >= deadline:
+                    self.bytes_after_deadline += len(data)
+            return data
+
+    tracked = TrackingReader(reader)
+    writer = _FakeWriter()
+    feeder_task = asyncio.create_task(feeder())
+    try:
+        await asyncio.wait_for(first_feed.wait(), timeout=1.0)
+        started = time.monotonic()
+        await comfy_mod._synthetic_response(
+            tracked,
+            writer,
+            comfy_mod.wake_timeout_body(),
+            deadline=deadline,
+        )
+        elapsed = time.monotonic() - started
+    finally:
+        stop.set()
+        feeder_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await asyncio.wait_for(feeder_task, timeout=1.0)
+
+    grace = comfy_mod._WAKE_503_DRAIN_GRACE_S
+    limit = budget + grace + 0.35
+    assert tracked.bytes_read > 0, "the streaming feeder supplied no body bytes"
+    assert tracked.bytes_after_deadline > 0, "the body did not stream past the deadline"
+    assert elapsed <= limit, (
+        f"streaming 503 drain took {elapsed:.2f}s; expected <= {limit:.2f}s "
+        f"(deadline {budget}s + grace {grace}s + 0.35s slack), well under the "
+        f"{comfy_mod._SYNTHETIC_DRAIN_MAX_S}s drain max"
+    )
+    assert writer.closed is True
+    head, _sep, payload = writer.body().partition(b"\r\n\r\n")
+    assert head.startswith(b"HTTP/1.1 503 Service Unavailable")
+    assert b"Connection: close" in head
+    assert json.loads(payload) == comfy_mod.wake_timeout_body()
+
+
+@pytest.mark.asyncio
 async def test_outer_gate_cancellation_keeps_failed_hook_without_bookkeeping(
     monkeypatch,
 ):

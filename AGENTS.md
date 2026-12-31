@@ -820,12 +820,14 @@ tests/
   `_synthetic_response()`'s inbound drain by the same deadline, or the typed
   503 lands ~0.25 s late. Keep a bounded ≤50 ms `_WAKE_503_DRAIN_GRACE_S`
   after expiry/now so unread request-body bytes cannot RST the typed 503 away
-  (a zero-length drain on an expired deadline loses the refusal); the full 2 s
-  drain stays when there is no deadline or the deadline is >=2 s ahead. The
-  head read and post-start slot/VRAM gate keep their own bounds. Pin the total
-  from pre-probe to 503 with sub-second budgets; mutation checks: removing the
-  reserve, reap bound, propagation, drain cap or expired-deadline grace must
-  fail. The pre-start evict gate's outer `wait_for` cancellation cancels only
+  (a zero-length drain on an expired deadline loses the refusal; a streaming
+  body must not hold the drain past deadline+grace — pin it with an
+  always-fed reader); the full 2 s drain stays when there is no deadline or
+  the deadline is >=2 s ahead. The head read and post-start slot/VRAM gate
+  keep their own bounds. Pin the total from pre-probe to 503 with sub-second
+  budgets; mutation checks: removing the reserve, reap bound, propagation,
+  drain cap or expired-deadline grace must fail. The pre-start evict gate's
+  outer `wait_for` cancellation cancels only
   the gate coroutine: the detached `_evict_task` keeps running, books on
   completion and the gate lock frees immediately (pin outer cancellation
   explicitly); a cancelled VRAM probe kills and reaps its child. Scale
