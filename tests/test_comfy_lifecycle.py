@@ -5079,12 +5079,14 @@ async def test_start_comfy_hanging_start_command_times_out_and_reaps_child(
         with pytest.raises(TimeoutError) as info:
             await asyncio.wait_for(comfy_mod.start_comfy(), timeout=3.0)
         elapsed = time.monotonic() - started
-    assert elapsed < 1.5, f"hanging start held the caller for {elapsed:.2f}s"
-    assert type(info.value).__name__ == "ComfyWakeTimeout"
-    assert children, "the start command was never spawned"
-    assert all(child.poll() is not None for child in children), (
-        "the cancelled start command child was left running"
-    )
+        # Assert before the context manager's finally kills any survivor, or
+        # this check would be vacuous (caretaker PR #114 review).
+        assert elapsed < 1.5, f"hanging start held the caller for {elapsed:.2f}s"
+        assert type(info.value).__name__ == "ComfyWakeTimeout"
+        assert children, "the start command was never spawned"
+        assert all(child.poll() is not None for child in children), (
+            "the cancelled start command child was left running"
+        )
 
 
 @pytest.mark.asyncio
