@@ -5522,3 +5522,75 @@ async def test_discard_shell_child_reap_respects_cleanup_deadline(monkeypatch, c
         f"reap waited {elapsed:.2f}s despite a 0.05s cleanup deadline"
     )
     assert "survived SIGKILL" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_synthetic_503_drains_unread_body_past_expired_wake_deadline():
+    """An already-expired wake deadline still drains unread body bytes first.
+
+    Closing with unread inbound data makes TCP emit RST and can discard the
+    typed wake-timeout 503. The bounded grace must drain the unread body before
+    the response is written/closed while keeping the extra wait small.
+    """
+    reader = asyncio.StreamReader()
+    unread_body = b'{"prompt": {"1": {"inputs": {}}}} trailing-body-bytes'
+    reader.feed_data(unread_body)
+    events: list[tuple[str, bytes]] = []
+
+    class TrackingReader:
+        def __init__(self, inner):
+            self._inner = inner
+
+        async def read(self, size: int = -1) -> bytes:
+            data = await self._inner.read(size)
+            if data:
+                events.append(("read", data))
+            return data
+
+    class RecordingWriter:
+        def __init__(self):
+            self.chunks: list[bytes] = []
+            self.closed = False
+
+        def write(self, data: bytes) -> None:
+            events.append(("write", data))
+            self.chunks.append(data)
+
+        async def drain(self) -> None:
+            return None
+
+        def close(self) -> None:
+            events.append(("close", b""))
+            self.closed = True
+
+        async def wait_closed(self) -> None:
+            return None
+
+    writer = RecordingWriter()
+    expired_deadline = time.monotonic() - 0.1
+    started = time.monotonic()
+    await comfy_mod._synthetic_response(
+        TrackingReader(reader),
+        writer,
+        comfy_mod.wake_timeout_body(),
+        deadline=expired_deadline,
+    )
+    elapsed = time.monotonic() - started
+
+    # Every read event must precede the write and close events.
+    kinds = [kind for kind, _data in events]
+    write_index = kinds.index("write")
+    drained_before_write = b"".join(
+        data for kind, data in events[:write_index] if kind == "read"
+    )
+    assert drained_before_write == unread_body
+    assert kinds.count("write") == 1
+    assert kinds[-1] == "close"
+    assert writer.closed is True
+    assert elapsed <= 0.2, (
+        f"expired wake 503 drain waited {elapsed:.2f}s for a bounded grace"
+    )
+    head, _sep, payload = writer.chunks[0].partition(b"\r\n\r\n")
+    assert head.startswith(b"HTTP/1.1 503 Service Unavailable")
+    assert b"Connection: close" in head
+    assert json.loads(payload) == comfy_mod.wake_timeout_body()

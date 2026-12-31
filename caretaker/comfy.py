@@ -75,12 +75,14 @@ Two mechanisms live here:
    answers (one active wake deadline from before the pre-wake probe through
    the typed ``comfy_wake_timeout`` 503, derived from
    ``CARETAKER_COMFY_WAKE_TIMEOUT``, default 90 s — Comfy's python startup is
-   slow; the request-head read is bounded separately by
-   ``CARETAKER_COMFY_HEAD_TIMEOUT``), then pumps bytes both ways transparently
-   (HTTP and the ``/ws`` websocket flow through the raw TCP pipe); non-probe
-   requests are replayed into the pump byte-identically and exactly once, so
-   ``_WorkSniffer`` and the idle hold still see them. A client that sends no
-   request head within the bound is closed quietly without waking ComfyUI.
+   slow; plus a bounded ≤50 ms pre-write drain grace so unread request bytes
+   cannot RST the typed 503 away; the request-head read is bounded separately
+   by ``CARETAKER_COMFY_HEAD_TIMEOUT``), then pumps bytes both ways
+   transparently (HTTP and the ``/ws`` websocket flow through the raw TCP
+   pipe); non-probe requests are replayed into the pump byte-identically and
+   exactly once, so ``_WorkSniffer`` and the idle hold still see them. A client
+   that sends no request head within the bound is closed quietly without
+   waking ComfyUI.
 
 Config (env, mirrors the TTS/STT module idiom):
 
@@ -116,8 +118,10 @@ Config (env, mirrors the TTS/STT module idiom):
                                     the app-lease guard and pre-start eviction,
                                     the ``_start_lock`` wait, the start command,
                                     the readiness poll and the cancelled child's
-                                    kill/reap cleanup. The request-head read is
-                                    bounded separately by
+                                    kill/reap cleanup, plus a bounded ≤50 ms
+                                    pre-write drain grace so unread request
+                                    bytes cannot RST the typed 503 away. The
+                                    request-head read is bounded separately by
                                     ``CARETAKER_COMFY_HEAD_TIMEOUT``.
 - ``CARETAKER_COMFY_CLOSE_GRACE``   seconds a *complete* request's answer may
                                     still land after the client's side ended
@@ -224,7 +228,9 @@ class ComfyWakeTimeout(TimeoutError):
     readiness poll and child cleanup — exceeds one deadline derived from
     ``CARETAKER_COMFY_WAKE_TIMEOUT``. The request-head read is bounded
     separately by ``CARETAKER_COMFY_HEAD_TIMEOUT``. Callers translate it to the
-    typed 503 ``comfy_wake_timeout`` refusal (caretaker#58).
+    typed 503 ``comfy_wake_timeout`` refusal (caretaker#58); writing that
+    refusal may still take a bounded ≤50 ms pre-write drain grace so unread
+    request bytes do not RST it away.
     """
 
 
@@ -426,6 +432,11 @@ async def _queue_snapshot(timeout_s: float = 5.0) -> dict[str, Any] | None:
         return None
 
 
+# An active-wake refusal written after its deadline has expired may still
+# drain unread inbound bytes for this tiny bounded grace: closing a socket with
+# unread request-body data makes TCP emit RST, which can discard the typed 503.
+_WAKE_503_DRAIN_GRACE_S = 0.05
+_SYNTHETIC_DRAIN_MAX_S = 2.0
 _SHELL_REAP_TIMEOUT_S = 1.0
 
 
@@ -1894,7 +1905,8 @@ async def _synthetic_response(
     (bounded): closing a socket with unread client data makes the TCP stack
     emit RST, which can discard the response before the client ever reads it.
     ``deadline`` caps that drain so an active-wake refusal still lands within
-    the shared wake budget."""
+    the shared wake budget, plus at most ``_WAKE_503_DRAIN_GRACE_S`` after the
+    deadline/now so unread request-body bytes cannot RST the refusal away."""
     payload = json.dumps(body).encode()
     extra = "".join(f"{name}: {value}\r\n" for name, value in (headers or {}).items())
     head = (
@@ -1905,9 +1917,13 @@ async def _synthetic_response(
         "Connection: close\r\n\r\n"
     ).encode()
     try:
-        drain_deadline = time.monotonic() + 2.0
+        now = time.monotonic()
+        drain_deadline = now + _SYNTHETIC_DRAIN_MAX_S
         if deadline is not None:
-            drain_deadline = min(drain_deadline, deadline)
+            drain_deadline = min(
+                drain_deadline,
+                max(deadline, now) + _WAKE_503_DRAIN_GRACE_S,
+            )
         while True:
             remaining = drain_deadline - time.monotonic()
             if remaining <= 0:
@@ -2532,7 +2548,9 @@ async def _prepare_upstream(session: _ProxySession) -> bool:
     probe, the app-lease guard, the ``evict`` pre-start gate, ``start_comfy()``
     (lock wait, start command, readiness poll, child cleanup) and the final
     typed 503 share it. An exhausted deadline answers the typed 503 without
-    starting or waiting. The request-head read above is bounded separately by
+    starting or waiting; writing that 503 may still take a bounded ≤50 ms
+    pre-write drain grace so unread request bytes do not RST it away. The
+    request-head read above is bounded separately by
     ``CARETAKER_COMFY_HEAD_TIMEOUT``; the post-start slot wait and VRAM gate
     keep their own budgets."""
     client_reader = session.client_reader

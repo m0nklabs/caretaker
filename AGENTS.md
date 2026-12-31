@@ -818,10 +818,14 @@ tests/
   reads `_shell_reap_deadline` so a cancelled child's kill/reap cannot outlive
   the budget. Cap the pre-probe with `asyncio.wait_for` and cap
   `_synthetic_response()`'s inbound drain by the same deadline, or the typed
-  503 lands ~0.25 s late. The head read and post-start slot/VRAM gate keep
-  their own bounds. Pin the total from pre-probe to 503 with sub-second
-  budgets; mutation checks: removing the reserve, reap bound, propagation or
-  drain cap must fail.
+  503 lands ~0.25 s late. Keep a bounded ≤50 ms `_WAKE_503_DRAIN_GRACE_S`
+  after expiry/now so unread request-body bytes cannot RST the typed 503 away
+  (a zero-length drain on an expired deadline loses the refusal); the full 2 s
+  drain stays when there is no deadline or the deadline is >=2 s ahead. The
+  head read and post-start slot/VRAM gate keep their own bounds. Pin the total
+  from pre-probe to 503 with sub-second budgets; mutation checks: removing the
+  reserve, reap bound, propagation, drain cap or expired-deadline grace must
+  fail.
 
 ## References
 
