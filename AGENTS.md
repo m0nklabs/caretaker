@@ -757,6 +757,18 @@ tests/
   the admission-before-probe order is pinned with a held lifecycle lock plus a slow
   `_measure_free_vram` probe.
 
+- **Bound the whole Comfy wake, not just its poll (caretaker#58):** one
+  `asyncio.timeout(_wake_timeout_seconds())` in `start_comfy()` wraps the
+  `_start_lock` wait, the start command and the readiness poll; check
+  `cm.expired()` so only that deadline raises `ComfyWakeTimeout` (budget in the
+  message). `_shell()` kills and reaps its direct child on cancellation.
+  `_prepare_upstream()` and `POST /comfy/ensure` answer the typed 503
+  `{"error": "comfy_wake_timeout", "message": ...}` instead of a silent close
+  or `comfy_start_failed`; ordinary wake failure still returns False. The
+  budget is a positive finite float (default 90 s; invalid/NaN/inf/<=0
+  warn+default). Regression coverage: `tests/test_comfy_lifecycle.py`,
+  `tests/test_app_lease_observer.py`.
+
 ## References
 
 - **Dit repo: gefaseerd plan** → `./PLAN.md` (canoniek voor caretaker-werk)

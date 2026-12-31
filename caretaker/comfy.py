@@ -190,6 +190,17 @@ from . import config as config_mod
 
 logger = logging.getLogger("caretaker.comfy")
 
+
+class ComfyWakeTimeout(TimeoutError):
+    """Comfy did not become ready within the total wake budget.
+
+    Raised by :func:`start_comfy` when waiting for the start lock, running the
+    start command and polling readiness together exceed
+    ``CARETAKER_COMFY_WAKE_TIMEOUT``. Callers translate it to the typed 503
+    ``comfy_wake_timeout`` refusal (caretaker#58).
+    """
+
+
 _last_activity_monotonic: float | None = None
 _watcher_task: asyncio.Task | None = None
 _proxy_server: asyncio.AbstractServer | None = None
@@ -302,6 +313,35 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _wake_timeout_seconds() -> float:
+    """Total budget (seconds) for one cold Comfy wake.
+
+    Read per call like every other comfy setting. Accepts any positive finite
+    float (sub-second values are used by tests); unset, non-numeric, NaN,
+    infinite or non-positive values warn and fall back to 90 s so a
+    misconfiguration can never wedge or abort the wake path."""
+    default = 90.0
+    raw = _env("CARETAKER_COMFY_WAKE_TIMEOUT", "90").strip()
+    try:
+        value = float(raw)
+    except ValueError:
+        logger.warning(
+            "⚠️ CARETAKER_COMFY_WAKE_TIMEOUT=%r is not a number — using %.0f s",
+            raw,
+            default,
+        )
+        return default
+    if not math.isfinite(value) or value <= 0:
+        logger.warning(
+            "⚠️ CARETAKER_COMFY_WAKE_TIMEOUT=%r must be a positive finite number — "
+            "using %.0f s",
+            raw,
+            default,
+        )
+        return default
+    return value
+
+
 def comfy_url() -> str:
     """Internal probe URL: env override, else the settings-yaml comfyui_url."""
     override = _env("CARETAKER_COMFY_URL", "").strip()
@@ -352,8 +392,41 @@ async def _queue_snapshot(timeout_s: float = 5.0) -> dict[str, Any] | None:
         return None
 
 
+_SHELL_REAP_TIMEOUT_S = 1.0
+
+
+async def _discard_shell_child(proc: asyncio.subprocess.Process, *, label: str) -> None:
+    """Kill a cancelled lifecycle shell child and reap it briefly.
+
+    Same cleanup shape as ``apps._discard_child``: cancellation of a start or
+    stop command must not leave its direct child running (caretaker#58). The
+    reap is bounded so cleanup never holds the caller forever."""
+    try:
+        proc.kill()
+    except ProcessLookupError:
+        pass
+    except Exception as exc:  # noqa: BLE001 — cleanup never becomes the failure
+        logger.debug("Comfy %s: could not kill shell child: %r", label, exc)
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=_SHELL_REAP_TIMEOUT_S)
+    except TimeoutError:
+        logger.warning(
+            "⚠️ Comfy %s: child %s survived SIGKILL within %gs — leaving its exit to "
+            "the child watcher",
+            label,
+            proc.pid,
+            _SHELL_REAP_TIMEOUT_S,
+        )
+    except ProcessLookupError:
+        pass
+
+
 async def _shell(command: str, *, label: str) -> bool:
-    """Run a lifecycle shell command; returns True on exit code 0."""
+    """Run a lifecycle shell command; returns True on exit code 0.
+
+    Cancellation (for example the wake budget cancelling a hanging start
+    command) kills and reaps the direct child before re-raising, so the child
+    is never left orphaned; normal success/failure semantics are unchanged."""
     if not command.strip():
         logger.warning("Comfy %s: no command configured", label)
         return False
@@ -362,7 +435,11 @@ async def _shell(command: str, *, label: str) -> bool:
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    _stdout, stderr = await proc.communicate()
+    try:
+        _stdout, stderr = await proc.communicate()
+    except BaseException:
+        await _discard_shell_child(proc, label=label)
+        raise
     if proc.returncode == 0:
         logger.info("✅ Comfy %s: %s", label, command)
         return True
@@ -375,26 +452,42 @@ async def _shell(command: str, *, label: str) -> bool:
 async def start_comfy() -> bool:
     """Start Comfy via the configured command; wait until /queue answers.
 
+    One total budget (``CARETAKER_COMFY_WAKE_TIMEOUT``, default 90 s) bounds
+    the whole cold-start critical section: waiting for ``_start_lock``, the
+    start command and the readiness polling. Expiry raises
+    :class:`ComfyWakeTimeout` instead of returning False (caretaker#58).
+
     Takes the same active-app-lease claim as every ensure path (zero wait) so
     the Comfy wake proxy and any other caller cannot start a GPU workload while
     an app holds an active lease. Raises ``apps.AppLeaseBusyError``; callers
     translate it to the flat ``gpu_busy_app_active`` refusal.
     """
     await apps_mod.guard_app_leases(0)
-    async with _start_lock:
-        if await _queue_snapshot(timeout_s=3.0) is not None:
-            return True  # already up (race with another waker)
-        started = await _shell(_env("CARETAKER_COMFY_START_COMMAND", ""), label="start")
-        if not started:
-            return False
-        deadline = time.monotonic() + float(_env_int("CARETAKER_COMFY_WAKE_TIMEOUT", 90))
-        while time.monotonic() < deadline:
-            if await _queue_snapshot(timeout_s=3.0) is not None:
-                logger.info("✅ Comfy up after wake — serving")
-                return True
-            await asyncio.sleep(2.0)
-        logger.warning("⚠️ Comfy did not answer within the wake timeout")
-        return False
+    budget = _wake_timeout_seconds()
+    try:
+        async with asyncio.timeout(budget) as cm:
+            async with _start_lock:
+                if await _queue_snapshot(timeout_s=3.0) is not None:
+                    return True  # already up (race with another waker)
+                started = await _shell(
+                    _env("CARETAKER_COMFY_START_COMMAND", ""), label="start"
+                )
+                if not started:
+                    return False
+                while True:
+                    if await _queue_snapshot(timeout_s=3.0) is not None:
+                        logger.info("✅ Comfy up after wake — serving")
+                        return True
+                    await asyncio.sleep(2.0)
+    except TimeoutError:
+        if cm.expired():
+            logger.warning(
+                "⚠️ Comfy did not answer within the wake timeout (%.3g s)", budget
+            )
+            raise ComfyWakeTimeout(
+                f"Comfy did not become ready within the wake timeout ({budget:g} s)"
+            ) from None
+        raise
 
 
 async def stop_comfy() -> bool:
@@ -1777,6 +1870,14 @@ def _request_head_too_large_body() -> dict[str, Any]:
     }
 
 
+def wake_timeout_body() -> dict[str, Any]:
+    """Flat 503 body for a wake that exhausted its total budget (caretaker#58)."""
+    return {
+        "error": "comfy_wake_timeout",
+        "message": "Comfy did not become ready within the wake timeout",
+    }
+
+
 async def _evict_and_record(
     engine: str, hook: Callable[[], Awaitable[object]]
 ) -> bool:
@@ -2303,6 +2404,9 @@ async def _prepare_upstream(session: _ProxySession) -> bool:
     False when it was already answered (503 or closed) — or when the client left
     while we were waking Comfy or queued for a slot. The session folds the slot
     and the hold on every path, so there is no early return that can leak them.
+    A wake that exhausts its total budget answers a typed 503
+    ``comfy_wake_timeout`` instead of closing the connection silently
+    (caretaker#58).
 
     The first request head is read here, bounded by
     ``CARETAKER_COMFY_HEAD_TIMEOUT`` and ``_REQUEST_HEAD_MAX`` (caretaker#104),
@@ -2405,6 +2509,14 @@ async def _prepare_upstream(session: _ProxySession) -> bool:
             # A lease appeared between the pre-gate check and start_comfy's
             # own zero-wait guard: answer the same typed refusal.
             await _synthetic_app_lease_refusal(client_reader, client_writer, exc)
+            return False
+        except ComfyWakeTimeout:
+            # The cold start exhausted its total budget (caretaker#58): answer
+            # a typed 503 instead of closing the client silently.
+            logger.warning("⚠️ Comfy wake proxy: wake timeout — answering 503")
+            if session.client_gone():
+                return False
+            await _synthetic_503(client_reader, client_writer, wake_timeout_body())
             return False
     if session.client_gone():
         return False  # a cold start can take a minute; the client may be gone
