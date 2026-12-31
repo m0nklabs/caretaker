@@ -825,7 +825,11 @@ tests/
   head read and post-start slot/VRAM gate keep their own bounds. Pin the total
   from pre-probe to 503 with sub-second budgets; mutation checks: removing the
   reserve, reap bound, propagation, drain cap or expired-deadline grace must
-  fail.
+  fail. The pre-start evict gate's outer `wait_for` cancellation cancels only
+  the gate coroutine: the detached `_evict_task` keeps running, books on
+  completion and the gate lock frees immediately (pin outer cancellation
+  explicitly); a cancelled VRAM probe kills and reaps its child. Scale
+  wall-clock wake tests to >=0.2 s margins rather than sub-100 ms headroom.
 
 ## References
 
