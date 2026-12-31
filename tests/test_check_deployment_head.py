@@ -1,9 +1,10 @@
 """Offline tests for ``scripts/check_deployment_head.py``.
 
-Only local ``git`` and this repository's own script may run as subprocesses
-through the autouse I/O guard; every remote is a temp bare repository and the
-live-mode tests inject fake systemd/``/proc`` facts. One test reads this
-process's own ``/proc/<pid>/cwd`` to pin the real procfs path.
+Only local ``git``, this repository's own script CLI and one exact local Python
+byte-output probe may run as subprocesses through the autouse I/O guard; every
+remote is a temp bare repository and the live-mode tests inject fake
+systemd/``/proc`` facts. One test reads this process's own
+``/proc/<pid>/cwd`` and ``/proc/<pid>/cmdline`` to pin the real procfs paths.
 """
 
 from __future__ import annotations
@@ -23,6 +24,14 @@ SCRIPT = ROOT / "scripts" / "check_deployment_head.py"
 # Capture before the autouse I/O guard replaces subprocess.Popen.
 _REAL_POPEN = subprocess.Popen
 _REAL_POSIX_SPAWN = getattr(os, "posix_spawn", None)
+_NON_UTF8_OUTPUT = (
+    sys.executable,
+    "-c",
+    (
+        "import sys; sys.stdout.buffer.write(b'\\xffout'); "
+        "sys.stderr.buffer.write(b'\\xfeerr')"
+    ),
+)
 
 
 def _load_script():
@@ -39,13 +48,15 @@ deployment = _load_script()
 
 @pytest.fixture
 def local_processes(io_guard, monkeypatch):
-    """Allow only local git and our own script CLI; reject anything else."""
+    """Allow local git, our script CLI and the exact non-UTF-8 output probe."""
     allowed = (("git",), (sys.executable, str(SCRIPT)))
 
     def permitted(argv):
         argv = list(argv)
         if not argv:
             return False
+        if tuple(argv) == _NON_UTF8_OUTPUT:
+            return True
         if os.path.basename(str(argv[0])) == "git":
             return True
         return any(tuple(argv[: len(prefix)]) == prefix for prefix in allowed)
@@ -102,6 +113,8 @@ def git_work(git_env):
     seed.mkdir()
     _git(["-c", "init.defaultBranch=main", "init", "-q", "--bare"], origin)
     _git(["-c", "init.defaultBranch=main", "init", "-q"], seed)
+    (seed / ".gitignore").write_text(".venv/\n", encoding="utf-8")
+    _git(["add", ".gitignore"], seed)
     (seed / "code.py").write_text("print('v1')\n", encoding="utf-8")
     _git(["add", "code.py"], seed)
     _git(["commit", "-q", "-m", "initial"], seed)
@@ -133,6 +146,47 @@ def _run_cli(*args):
     )
 
 
+def _active_unit(
+    repo,
+    *,
+    main_pid=4242,
+    unit="caretaker",
+    working_directory=None,
+    exec_start=None,
+):
+    workdir = str(working_directory if working_directory is not None else repo)
+    exe = str(Path(repo) / ".venv" / "bin" / "python")
+    if exec_start is None:
+        exec_start = (
+            f"ExecStart={{ path={exe} ; argv[]={exe} -m caretaker ; "
+            "ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; "
+            "pid=0 ; code=(null) ; status=0/0 }"
+        )
+    return deployment.UnitState(
+        unit=unit,
+        active_state="active",
+        main_pid=main_pid,
+        working_directory=workdir,
+        exec_start=exec_start,
+    )
+
+
+def _proc_cmdline(repo):
+    exe = str(Path(repo) / ".venv" / "bin" / "python")
+    return (exe, "-m", "caretaker"), ""
+
+
+def _live_evidence(repo, unit, cmdline):
+    return deployment.collect_live(
+        "caretaker",
+        None,
+        fetch=False,
+        unit_reader=lambda _unit: unit,
+        cwd_reader=lambda _pid: (str(repo), ""),
+        cmdline_reader=lambda _pid: (cmdline, ""),
+    )
+
+
 def test_read_head_state_detached_at_main(git_work):
     state = deployment.read_head_state(repo=git_work.work, fetch=False)
     assert state.is_repo
@@ -146,18 +200,14 @@ def test_read_head_state_detached_at_main(git_work):
 def test_pass_live_detached_at_main_with_matching_marker_and_running_cwd(git_work, tmp_path):
     state = deployment.read_head_state(repo=git_work.work, fetch=False)
     marker = _write_marker(tmp_path, state.head)
-    unit = deployment.UnitState(
-        unit="caretaker",
-        active_state="active",
-        main_pid=4242,
-        working_directory=str(git_work.work),
-    )
+    unit = _active_unit(git_work.work)
     evidence = deployment.collect_live(
         "caretaker",
         marker,
         fetch=False,
         unit_reader=lambda _unit: unit,
         cwd_reader=lambda _pid: (str(git_work.work), ""),
+        cmdline_reader=lambda _pid: _proc_cmdline(git_work.work),
     )
     status, line = deployment.judge_deployment(evidence)
     assert status == deployment.PASS, line
@@ -165,6 +215,18 @@ def test_pass_live_detached_at_main_with_matching_marker_and_running_cwd(git_wor
     assert "detached HEAD" in line
     assert "0 commits not in main, 0 behind" in line
     assert "matches HEAD" in line
+    assert "exec_start" in line and "proc_exe" in line
+
+
+def test_venv_symlink_entrypoint_inside_repo_passes(git_work):
+    bindir = git_work.work / ".venv" / "bin"
+    bindir.mkdir(parents=True)
+    (bindir / "python").symlink_to(sys.executable)
+    unit = _active_unit(git_work.work)
+    evidence = _live_evidence(git_work.work, unit, _proc_cmdline(git_work.work)[0])
+    status, line = deployment.judge_deployment(evidence)
+    assert status == deployment.PASS, line
+    assert "exec_start" in line and "proc_exe" in line
 
 
 def test_read_process_cwd_of_this_process_and_missing():
@@ -177,6 +239,13 @@ def test_read_process_cwd_of_this_process_and_missing():
     assert missing == "" and "gone" in missing_err
     none_cwd, none_err = deployment.read_process_cwd(None)
     assert none_cwd == "" and "MainPID" in none_err
+    cmdline, cmdline_err = deployment.read_process_cmdline(os.getpid())
+    assert cmdline_err == ""
+    assert cmdline and Path(cmdline[0]).name
+    missing_cmdline, missing_cmdline_err = deployment.read_process_cmdline(2**30)
+    assert missing_cmdline == () and "gone" in missing_cmdline_err
+    none_cmdline, none_cmdline_err = deployment.read_process_cmdline(None)
+    assert none_cmdline == () and "MainPID" in none_cmdline_err
 
 
 def test_behind_main_fails(git_work):
@@ -280,18 +349,14 @@ def test_non_git_tree_skips(git_env):
 
 
 def test_unreadable_process_cwd_skips(git_work):
-    unit = deployment.UnitState(
-        unit="caretaker",
-        active_state="active",
-        main_pid=4242,
-        working_directory=str(git_work.work),
-    )
+    unit = _active_unit(git_work.work)
     evidence = deployment.collect_live(
         "caretaker",
         None,
         fetch=False,
         unit_reader=lambda _unit: unit,
         cwd_reader=lambda _pid: ("", "permission denied"),
+        cmdline_reader=lambda _pid: _proc_cmdline(git_work.work),
     )
     status, line = deployment.judge_deployment(evidence)
     assert status == deployment.SKIP, line
@@ -335,11 +400,8 @@ def test_unresolved_or_inactive_unit_skips(unit_state, expected):
 
 
 def test_unit_cwd_mismatch_fails(git_work, tmp_path):
-    unit = deployment.UnitState(
-        unit="caretaker",
-        active_state="active",
-        main_pid=4242,
-        working_directory=str(tmp_path / "elsewhere"),
+    unit = _active_unit(
+        git_work.work, working_directory=str(tmp_path / "elsewhere")
     )
     evidence = deployment.collect_live(
         "caretaker",
@@ -347,6 +409,7 @@ def test_unit_cwd_mismatch_fails(git_work, tmp_path):
         fetch=False,
         unit_reader=lambda _unit: unit,
         cwd_reader=lambda _pid: (str(git_work.work), ""),
+        cmdline_reader=lambda _pid: _proc_cmdline(git_work.work),
     )
     status, line = deployment.judge_deployment(evidence)
     assert status == deployment.FAIL, line
@@ -356,18 +419,14 @@ def test_unit_cwd_mismatch_fails(git_work, tmp_path):
 def test_running_cwd_subdirectory_fails(git_work):
     sub = git_work.work / "sub"
     sub.mkdir()
-    unit = deployment.UnitState(
-        unit="caretaker",
-        active_state="active",
-        main_pid=4242,
-        working_directory=str(sub),
-    )
+    unit = _active_unit(git_work.work, working_directory=str(sub))
     evidence = deployment.collect_live(
         "caretaker",
         None,
         fetch=False,
         unit_reader=lambda _unit: unit,
         cwd_reader=lambda _pid: (str(sub), ""),
+        cmdline_reader=lambda _pid: _proc_cmdline(git_work.work),
     )
     status, line = deployment.judge_deployment(evidence)
     assert status == deployment.FAIL, line
@@ -385,6 +444,9 @@ def test_read_unit_state_parses_systemctl_output():
                 "MainPID=2133205\n"
                 "WorkingDirectory=/srv/example/caretaker\n"
                 "ActiveState=active\n"
+                "ExecStart={ path=/srv/example/caretaker/.venv/bin/python ; "
+                "argv[]=/srv/example/caretaker/.venv/bin/python -m caretaker ; "
+                "ignore_errors=no ; pid=2133205 ; code=(null) ; status=0/0 }\n"
             ),
             "",
         )
@@ -393,6 +455,7 @@ def test_read_unit_state_parses_systemctl_output():
     assert unit.active_state == "active"
     assert unit.main_pid == 2133205
     assert unit.working_directory == "/srv/example/caretaker"
+    assert "path=/srv/example/caretaker/.venv/bin/python" in unit.exec_start
     assert unit.error == "" and unit.is_running
     assert calls == [
         (
@@ -407,6 +470,8 @@ def test_read_unit_state_parses_systemctl_output():
                 "WorkingDirectory",
                 "-p",
                 "ActiveState",
+                "-p",
+                "ExecStart",
             ],
             2.5,
         )
@@ -463,24 +528,32 @@ def test_cli_static_fail_exit_code(git_work):
     assert "behind origin/main" in failed.stdout
 
 
+def test_cli_non_utf8_marker_skips_without_traceback(git_work, tmp_path):
+    marker = tmp_path / "bad-marker"
+    marker.write_bytes(b"\xff\xfe\n")
+    skipped = _run_cli("--repo", git_work.work, "--marker", marker, "--no-fetch")
+    assert skipped.returncode == 2, skipped.stderr
+    assert skipped.stdout.startswith("SKIP — ")
+    assert "not valid UTF-8" in skipped.stdout
+    assert "Traceback" not in skipped.stderr
+
+
 def test_cli_live_pass_uses_unit_and_process(monkeypatch, git_work, tmp_path, capsys):
     state = deployment.read_head_state(repo=git_work.work, fetch=False)
     marker = _write_marker(tmp_path, state.head)
-    unit = deployment.UnitState(
-        unit="caretaker",
-        active_state="active",
-        main_pid=4242,
-        working_directory=str(git_work.work),
-    )
+    unit = _active_unit(git_work.work)
     monkeypatch.setattr(deployment, "read_unit_state", lambda _unit: unit)
     monkeypatch.setattr(
         deployment, "read_process_cwd", lambda _pid: (str(git_work.work), "")
+    )
+    monkeypatch.setattr(
+        deployment, "read_process_cmdline", lambda _pid: _proc_cmdline(git_work.work)
     )
     rc = deployment.main(["--marker", str(marker), "--no-fetch"])
     out = capsys.readouterr().out
     assert rc == 0, out
     assert out.startswith("PASS — deployment head: unit caretaker active; pid 4242")
-    assert "unit_cwd" in out and "proc_cwd" in out
+    assert "unit_cwd" in out and "proc_cwd" in out and "exec_start" in out
 
 
 def test_env_defaults_for_marker_and_unit(monkeypatch, git_work, tmp_path, capsys):
@@ -492,19 +565,186 @@ def test_env_defaults_for_marker_and_unit(monkeypatch, git_work, tmp_path, capsy
 
     def unit_reader(unit):
         seen.append(unit)
-        return deployment.UnitState(
+        return _active_unit(
+            git_work.work,
             unit=unit,
-            active_state="active",
             main_pid=4242,
-            working_directory=str(git_work.work),
         )
 
     monkeypatch.setattr(deployment, "read_unit_state", unit_reader)
     monkeypatch.setattr(
         deployment, "read_process_cwd", lambda _pid: (str(git_work.work), "")
     )
+    monkeypatch.setattr(
+        deployment, "read_process_cmdline", lambda _pid: _proc_cmdline(git_work.work)
+    )
     rc = deployment.main(["--no-fetch"])
     out = capsys.readouterr().out
     assert rc == 0, out
     assert seen == ["caretaker-test"]
     assert "matches HEAD" in out
+
+
+def test_run_command_replaces_non_utf8_output(local_processes):
+    rc, out, err = deployment._run_command(list(_NON_UTF8_OUTPUT), timeout=5)
+    assert rc == 0
+    assert "out" in out and "\ufffd" in out
+    assert "err" in err and "\ufffd" in err
+
+
+def test_non_utf8_repo_path_skips_without_traceback(git_env):
+    raw = os.path.join(os.fsencode(git_env), b"bad-\xff")
+    os.mkdir(raw)
+    bad = Path(os.fsdecode(raw))
+    evidence = deployment.collect_static(bad, None, fetch=False)
+    status, line = deployment.judge_deployment(evidence)
+    assert status == deployment.SKIP, line
+    assert "is not a git checkout" in line
+    line.encode("utf-8")
+
+
+def test_non_utf8_marker_skips_without_traceback(git_work, tmp_path):
+    marker = tmp_path / "bad-marker"
+    marker.write_bytes(b"\xff\xfe\n")
+    evidence = deployment.collect_static(git_work.work, marker, fetch=False)
+    status, line = deployment.judge_deployment(evidence)
+    assert status == deployment.SKIP, line
+    assert "not valid UTF-8" in line
+
+
+def test_read_process_cmdline_replaces_non_utf8(tmp_path):
+    proc = tmp_path / "proc" / "123"
+    proc.mkdir(parents=True)
+    (proc / "cmdline").write_bytes(b"/srv/bad\xff/bin\x00-m\x00caretaker\x00")
+    args, err = deployment.read_process_cmdline(123, proc_root=tmp_path / "proc")
+    assert err == ""
+    assert args[0].startswith("/srv/bad")
+    assert "\ufffd" in args[0]
+    assert args == (args[0], "-m", "caretaker")
+
+
+def test_live_non_utf8_process_cwd_skips_without_traceback(git_env):
+    raw = os.path.join(os.fsencode(git_env), b"bad-\xff-live")
+    os.mkdir(raw)
+    proc_cwd = os.fsdecode(raw)
+    unit = _active_unit(Path(proc_cwd))
+    evidence = deployment.collect_live(
+        "caretaker",
+        None,
+        fetch=False,
+        unit_reader=lambda _unit: unit,
+        cwd_reader=lambda _pid: (proc_cwd, ""),
+        cmdline_reader=lambda _pid: _proc_cmdline(Path(proc_cwd)),
+    )
+    status, line = deployment.judge_deployment(evidence)
+    assert status == deployment.SKIP, line
+    assert "is not a git checkout" in line
+    line.encode("utf-8")
+
+
+def test_static_missing_head_evidence_skips_without_traceback():
+    status, line = deployment.judge_deployment(
+        deployment.DeploymentEvidence(mode="static")
+    )
+    assert status == deployment.SKIP
+    assert line.startswith("SKIP — ")
+
+
+def test_live_missing_head_evidence_skips(git_work):
+    unit = _active_unit(git_work.work)
+    evidence = deployment.DeploymentEvidence(
+        mode="live",
+        unit=unit,
+        proc_cwd=str(git_work.work),
+        proc_cmdline=_proc_cmdline(git_work.work)[0],
+    )
+    status, line = deployment.judge_deployment(evidence)
+    assert status == deployment.SKIP, line
+    assert "git state was not read" in line
+
+
+def test_empty_live_evidence_skips():
+    status, line = deployment.judge_deployment(
+        deployment.DeploymentEvidence(mode="live")
+    )
+    assert status == deployment.SKIP
+    assert line.startswith("SKIP — ")
+
+
+def test_exec_start_outside_repo_fails(git_work):
+    outside = "/other/checkout/.venv/bin/caretaker"
+    unit = _active_unit(
+        git_work.work,
+        exec_start=(
+            f"ExecStart={{ path={outside} ; argv[]={outside} ; "
+            "ignore_errors=no ; pid=0 ; code=(null) ; status=0/0 }"
+        ),
+    )
+    evidence = _live_evidence(git_work.work, unit, _proc_cmdline(git_work.work)[0])
+    status, line = deployment.judge_deployment(evidence)
+    assert status == deployment.FAIL, line
+    assert "outside repo root" in line and outside in line
+
+
+def test_proc_cmdline_outside_repo_fails(git_work):
+    unit = _active_unit(git_work.work)
+    evidence = _live_evidence(
+        git_work.work,
+        unit,
+        ("/other/checkout/.venv/bin/python", "-m", "caretaker"),
+    )
+    status, line = deployment.judge_deployment(evidence)
+    assert status == deployment.FAIL, line
+    assert "outside repo root" in line
+
+
+def test_shell_wrapped_entrypoint_skips(git_work):
+    wrapper = "/bin/bash"
+    unit = _active_unit(
+        git_work.work,
+        exec_start=(
+            f"ExecStart={{ path={wrapper} ; argv[]={wrapper} -c 'cd /tmp && "
+            "python -m caretaker' ; ignore_errors=no ; pid=0 ; code=(null) ; status=0/0 }"
+        ),
+    )
+    evidence = _live_evidence(
+        git_work.work,
+        unit,
+        ("/bin/bash", "-c", "cd /tmp && python -m caretaker"),
+    )
+    status, line = deployment.judge_deployment(evidence)
+    assert status == deployment.SKIP, line
+    assert "shell/wrapper-wrapped" in line
+    assert not line.startswith("PASS")
+
+
+def test_exec_start_unknown_skips(git_work):
+    unit = _active_unit(git_work.work, exec_start="")
+    evidence = _live_evidence(git_work.work, unit, _proc_cmdline(git_work.work)[0])
+    status, line = deployment.judge_deployment(evidence)
+    assert status == deployment.SKIP, line
+    assert "ExecStart unknown" in line
+
+
+def test_missing_proc_cmdline_skips(git_work):
+    unit = _active_unit(git_work.work)
+    evidence = deployment.collect_live(
+        "caretaker",
+        None,
+        fetch=False,
+        unit_reader=lambda _unit: unit,
+        cwd_reader=lambda _pid: (str(git_work.work), ""),
+        cmdline_reader=lambda _pid: ((), "permission denied"),
+    )
+    status, line = deployment.judge_deployment(evidence)
+    assert status == deployment.SKIP, line
+    assert "cmdline unreadable" in line
+
+
+def test_exec_start_paths_parses_blocks_and_rejects_garbage():
+    raw = "ExecStart={ path=/a ; argv[]=/a } { path=/b ; argv[]=/b }"
+    paths, error = deployment._exec_start_paths(raw)
+    assert paths == ("/a", "/b")
+    assert error == ""
+    paths, error = deployment._exec_start_paths("ExecStart=garbage")
+    assert paths == () and error

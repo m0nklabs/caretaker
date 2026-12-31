@@ -18,15 +18,22 @@ Two deliberate caretaker differences, because its deployment shape differs:
   for a CI checkout.
 * The check inspects the **running process**: it resolves the systemd unit
   (``--unit``, default ``caretaker`` or ``$CARETAKER_UNIT``) for
-  ``MainPID``/``WorkingDirectory``/``ActiveState``, reads ``/proc/<pid>/cwd``
-  and compares it with the unit's working directory and the git repository
-  root. A tree that is clean but not the tree the daemon runs is not proof.
+  ``MainPID``/``WorkingDirectory``/``ActiveState``/``ExecStart``, reads
+  ``/proc/<pid>/cwd`` and ``/proc/<pid>/cmdline``, compares the unit working
+  directory with the process cwd and the git repository root, and requires the
+  unit/process entrypoint paths to be inside that checkout root. A tree that is
+  clean but not the tree the daemon runs, or whose entrypoint lives in another
+  checkout/venv, is not proof. Shell-wrapped/unparseable entrypoints are
+  ``SKIP`` (never a false ``PASS``).
 
 The deploy marker (``--marker`` or ``$CARETAKER_DEPLOY_MARKER``) is optional:
 when a marker path is configured and the file exists, it must equal ``HEAD``;
 a mismatch is ``FAIL``. A missing marker is reported as absent and does not
 block ``PASS``; an unreadable or empty configured marker is ``SKIP``. No host
-deployment path is hardcoded.
+deployment path is hardcoded. Without a configured, present marker a live
+``PASS`` proves the checkout at the process cwd and its ``HEAD``, not the commit
+the process started from: a checkout moved after the daemon started is only
+caught when the marker differs from ``HEAD``.
 
 ``--repo PATH`` is the offline/static form: it inspects that tree directly
 without systemd or ``/proc``. Its verdict is explicitly labelled static and
@@ -84,7 +91,10 @@ def worst(*statuses: str) -> str:
 
 def _squash(text: str, limit: int = 240) -> str:
     """One bounded line with URL credentials redacted, never a multi-line dump."""
-    line = " ".join(str(text).split())
+    # ``os.readlink`` returns surrogate escapes for non-UTF-8 paths; make the
+    # display text safe to print before squashing it into one line.
+    line = str(text).encode("utf-8", "replace").decode("utf-8")
+    line = " ".join(line.split())
     line = _URL_CREDENTIALS_RE.sub(r"\1***@", line)
     if len(line) > limit:
         return line[: limit - 3] + "..."
@@ -100,6 +110,7 @@ def _run_command(
             list(argv),
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=timeout,
             check=False,
             env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
@@ -234,6 +245,7 @@ class UnitState:
     active_state: str = ""
     main_pid: int | None = None
     working_directory: str = ""
+    exec_start: str = ""
     error: str = ""
 
     @property
@@ -260,6 +272,8 @@ def read_unit_state(
             "WorkingDirectory",
             "-p",
             "ActiveState",
+            "-p",
+            "ExecStart",
         ],
         timeout=timeout,
     )
@@ -286,7 +300,58 @@ def read_unit_state(
         active_state=props.get("ActiveState", ""),
         main_pid=main_pid,
         working_directory=props.get("WorkingDirectory", ""),
+        exec_start=props.get("ExecStart", ""),
     )
+
+
+_EXEC_START_PATH_RE = re.compile(r"\bpath=([^;{}]+?)\s*(?:;|})")
+
+#: Entrypoints that wrap another command; their code root is not provable
+#: from the unit/process path alone, so they must never turn into PASS.
+_WRAPPER_ENTRYPOINTS = frozenset(
+    {
+        "sh",
+        "bash",
+        "dash",
+        "zsh",
+        "fish",
+        "ksh",
+        "mksh",
+        "csh",
+        "tcsh",
+        "ash",
+        "busybox",
+        "env",
+    }
+)
+
+
+def _exec_start_paths(raw: str) -> tuple[tuple[str, ...], str]:
+    """Extract the executable path(s) from systemd's ``ExecStart=`` property."""
+    if not raw.strip():
+        return (), ""
+    paths = tuple(
+        match.strip() for match in _EXEC_START_PATH_RE.findall(raw) if match.strip()
+    )
+    if not paths:
+        return (), "ExecStart has no path= field"
+    return paths, ""
+
+
+def _resolve_path(value: str) -> Path | None:
+    """Resolve a filesystem path, returning ``None`` when it cannot be resolved."""
+    try:
+        return Path(value).resolve()
+    except (OSError, RuntimeError):
+        return None
+
+
+def _normalize_path(value: str) -> Path | None:
+    """Normalize a path lexically, keeping a venv entrypoint's symlink path."""
+    try:
+        return Path(os.path.abspath(os.path.normpath(value)))
+    except (OSError, ValueError):
+        return None
 
 
 def read_process_cwd(
@@ -306,6 +371,28 @@ def read_process_cwd(
         return "", f"{link} is unreadable ({exc.strerror or exc})"
 
 
+def read_process_cmdline(
+    pid: int | None, *, proc_root: Path = PROC_ROOT
+) -> tuple[tuple[str, ...], str]:
+    """Read ``/proc/<pid>/cmdline``; return ``(args, error)`` without raising."""
+    if not pid:
+        return (), "no running MainPID"
+    link = Path(proc_root) / str(pid) / "cmdline"
+    try:
+        raw = link.read_bytes()
+    except FileNotFoundError:
+        return (), f"{link} is gone (the process exited?)"
+    except PermissionError:
+        return (), f"{link} is unreadable (permission denied)"
+    except OSError as exc:
+        return (), f"{link} is unreadable ({exc.strerror or exc})"
+    text = raw.decode("utf-8", errors="replace")
+    args = tuple(part for part in text.split("\0") if part)
+    if not args:
+        return (), f"{link} is empty"
+    return args, ""
+
+
 @dataclasses.dataclass(frozen=True)
 class MarkerState:
     """The deploy marker file, when a path was configured."""
@@ -322,11 +409,13 @@ def read_marker(path: Path | None) -> MarkerState:
         return MarkerState()
     path = Path(path)
     try:
-        raw = path.read_text(encoding="utf-8")
+        raw = path.read_text(encoding="utf-8", errors="replace")
     except FileNotFoundError:
         return MarkerState(path=path, exists=False)
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         return MarkerState(path=path, exists=False, error=_squash(exc))
+    if "\ufffd" in raw:
+        return MarkerState(path=path, exists=True, error="marker is not valid UTF-8")
     value = raw.strip().lower()
     error = "" if value else "marker is empty"
     return MarkerState(path=path, exists=True, value=value, error=error)
@@ -340,6 +429,8 @@ class DeploymentEvidence:
     unit: UnitState | None = None
     proc_cwd: str = ""
     proc_cwd_error: str = ""
+    proc_cmdline: tuple[str, ...] = ()
+    proc_cmdline_error: str = ""
     head: HeadState | None = None
     marker: MarkerState = dataclasses.field(default_factory=MarkerState)
 
@@ -351,16 +442,21 @@ def collect_live(
     fetch: bool = True,
     unit_reader=None,
     cwd_reader=None,
+    cmdline_reader=None,
 ) -> DeploymentEvidence:
     """Collect running-unit, process-cwd, git and marker facts."""
     unit_reader = unit_reader or read_unit_state
     cwd_reader = cwd_reader or read_process_cwd
+    cmdline_reader = cmdline_reader or read_process_cmdline
     unit_state = unit_reader(unit)
     proc_cwd = ""
     proc_error = ""
+    proc_cmdline: tuple[str, ...] = ()
+    cmdline_error = ""
     head: HeadState | None = None
     if unit_state.is_running:
         proc_cwd, proc_error = cwd_reader(unit_state.main_pid)
+        proc_cmdline, cmdline_error = cmdline_reader(unit_state.main_pid)
         if proc_cwd and not proc_error:
             head = read_head_state(repo=Path(proc_cwd), fetch=fetch)
     return DeploymentEvidence(
@@ -368,6 +464,8 @@ def collect_live(
         unit=unit_state,
         proc_cwd=proc_cwd,
         proc_cwd_error=proc_error,
+        proc_cmdline=proc_cmdline,
+        proc_cmdline_error=cmdline_error,
         head=head,
         marker=read_marker(marker_path),
     )
@@ -421,13 +519,34 @@ def _judge_process(
     unit: UnitState | None,
     proc_cwd: str,
     proc_cwd_error: str,
+    proc_cmdline: tuple[str, ...],
+    proc_cmdline_error: str,
     head: HeadState | None,
-) -> tuple[list[str], list[str]]:
-    """Judge the unit/process-cwd facts; return ``(statuses, issues)``."""
+) -> tuple[list[str], list[str], list[str]]:
+    """Judge the unit/process facts; return ``(statuses, issues, facts)``."""
     statuses: list[str] = []
     issues: list[str] = []
+    facts: list[str] = []
     if unit is None:
-        return [SKIP], ["unit state was not read"]
+        return [SKIP], ["unit state was not read"], facts
+    facts.append(f"unit {unit.unit} {unit.active_state or 'unknown'}")
+    if unit.active_state == "active" and unit.main_pid:
+        facts.append(f"pid {unit.main_pid}")
+    if unit.working_directory:
+        facts.append(f"unit_cwd {_squash(unit.working_directory)}")
+    if proc_cwd:
+        facts.append(f"proc_cwd {_squash(proc_cwd)}")
+    if unit.exec_start:
+        exec_paths, parse_error = _exec_start_paths(unit.exec_start)
+        if exec_paths:
+            facts.append(f"exec_start {_squash(', '.join(exec_paths))}")
+        elif parse_error:
+            facts.append("exec_start unparseable")
+    if proc_cmdline:
+        facts.append(f"proc_exe {_squash(proc_cmdline[0])}")
+    else:
+        facts.append("proc_exe unknown")
+
     if unit.error:
         statuses.append(SKIP)
         issues.append(f"unit {unit.unit} unresolved ({_squash(unit.error)})")
@@ -452,12 +571,11 @@ def _judge_process(
             statuses.append(SKIP)
             issues.append(f"unit {unit.unit} WorkingDirectory is empty")
         else:
-            try:
-                unit_path = Path(unit.working_directory).resolve()
-                process_path = Path(proc_cwd).resolve()
-            except (OSError, RuntimeError) as exc:
+            unit_path = _resolve_path(unit.working_directory)
+            process_path = _resolve_path(proc_cwd)
+            if unit_path is None or process_path is None:
                 statuses.append(SKIP)
-                issues.append(f"unit/process cwd could not be resolved ({_squash(exc)})")
+                issues.append("unit/process cwd could not be resolved")
             else:
                 if unit_path != process_path:
                     statuses.append(FAIL)
@@ -470,19 +588,99 @@ def _judge_process(
             statuses.append(SKIP)
             issues.append("git checkout root could not be resolved")
         else:
-            try:
-                process_path = Path(proc_cwd).resolve()
-                top_path = Path(head.toplevel).resolve()
-            except (OSError, RuntimeError) as exc:
+            process_path = _resolve_path(proc_cwd)
+            top_path = _resolve_path(head.toplevel)
+            if process_path is None or top_path is None:
                 statuses.append(SKIP)
-                issues.append(f"process cwd / repo root could not be resolved ({_squash(exc)})")
+                issues.append("process cwd / repo root could not be resolved")
             else:
                 if process_path != top_path:
                     statuses.append(FAIL)
                     issues.append(
-                        f"running process cwd {proc_cwd} is not the git checkout root "
-                        f"{head.toplevel}"
+                        f"running process cwd {_squash(proc_cwd)} is not the git checkout "
+                        f"root {_squash(head.toplevel)}"
                     )
+
+    root_path = (
+        head.toplevel
+        if head is not None and head.is_repo and head.toplevel
+        else proc_cwd
+    )
+    entry_statuses, entry_issues = _judge_entrypoints(
+        unit, proc_cmdline, proc_cmdline_error, root_path
+    )
+    statuses.extend(entry_statuses)
+    issues.extend(entry_issues)
+    return statuses, issues, facts
+
+
+def _judge_entrypoints(
+    unit: UnitState | None,
+    proc_cmdline: tuple[str, ...],
+    proc_cmdline_error: str,
+    root_path: str,
+) -> tuple[list[str], list[str]]:
+    """Require ExecStart and the running cmdline entrypoint inside *root_path*."""
+    statuses: list[str] = []
+    issues: list[str] = []
+    if unit is None:
+        return statuses, issues
+
+    paths: list[str] = []
+    if not unit.exec_start:
+        statuses.append(SKIP)
+        issues.append(f"unit {unit.unit} ExecStart unknown")
+    else:
+        exec_paths, parse_error = _exec_start_paths(unit.exec_start)
+        if parse_error:
+            statuses.append(SKIP)
+            issues.append(
+                f"unit {unit.unit} ExecStart unparseable ({_squash(parse_error)})"
+            )
+        paths.extend(exec_paths)
+
+    if proc_cmdline_error:
+        statuses.append(SKIP)
+        issues.append(f"running process cmdline unreadable ({_squash(proc_cmdline_error)})")
+    elif not proc_cmdline:
+        statuses.append(SKIP)
+        issues.append("running process cmdline unknown")
+    else:
+        paths.append(proc_cmdline[0])
+
+    root = _normalize_path(root_path) if root_path else None
+    if root is None:
+        statuses.append(SKIP)
+        issues.append("repo root unknown for entrypoint check")
+        return statuses, issues
+
+    seen: set[str] = set()
+    for raw_path in paths:
+        path = raw_path.strip()
+        if not path or path in seen:
+            continue
+        seen.add(path)
+        if not Path(path).is_absolute():
+            statuses.append(SKIP)
+            issues.append(f"entrypoint {_squash(path)} is not an absolute path")
+            continue
+        if Path(path).name in _WRAPPER_ENTRYPOINTS:
+            statuses.append(SKIP)
+            issues.append(
+                f"entrypoint {_squash(path)} is shell/wrapper-wrapped, so its code "
+                "root is not provable"
+            )
+            continue
+        normalized = _normalize_path(path)
+        if normalized is None:
+            statuses.append(SKIP)
+            issues.append(f"entrypoint {_squash(path)} could not be resolved")
+            continue
+        if not (normalized == root or normalized.is_relative_to(root)):
+            statuses.append(FAIL)
+            issues.append(
+                f"entrypoint {_squash(path)} is outside repo root {_squash(str(root))}"
+            )
     return statuses, issues
 
 
@@ -495,7 +693,7 @@ def _judge_repo(
     if head is None:
         return [SKIP], ["git state was not read"]
     if not head.is_repo:
-        return [SKIP], [f"{head.repo} is not a git checkout"]
+        return [SKIP], [f"{_squash(str(head.repo))} is not a git checkout"]
     if not head.head:
         return [SKIP], ["HEAD cannot be resolved"]
 
@@ -560,36 +758,33 @@ def judge_deployment(evidence: DeploymentEvidence) -> tuple[str, str]:
 
     if evidence.mode == "live":
         label = "deployment head"
-        unit = evidence.unit
-        if unit is not None:
-            state = unit.active_state or "unknown"
-            facts.append(f"unit {unit.unit} {state}")
-            if unit.active_state == "active" and unit.main_pid:
-                facts.append(f"pid {unit.main_pid}")
-            if unit.working_directory:
-                facts.append(f"unit_cwd {unit.working_directory}")
-        if evidence.proc_cwd:
-            facts.append(f"proc_cwd {evidence.proc_cwd}")
-        process_statuses, process_issues = _judge_process(
-            unit, evidence.proc_cwd, evidence.proc_cwd_error, evidence.head
+        process_statuses, process_issues, process_facts = _judge_process(
+            evidence.unit,
+            evidence.proc_cwd,
+            evidence.proc_cwd_error,
+            evidence.proc_cmdline,
+            evidence.proc_cmdline_error,
+            evidence.head,
         )
+        facts.extend(process_facts)
         statuses.extend(process_statuses)
         issues.extend(process_issues)
     else:
         label = "deployment head (static tree check; running process not inspected)"
-        target = evidence.head.toplevel or (
-            str(evidence.head.repo) if evidence.head is not None and evidence.head.repo else "?"
-        )
-        facts.append(f"tree {target}")
+        head_for_facts = evidence.head
+        if head_for_facts is None:
+            target = "?"
+        else:
+            target = head_for_facts.toplevel or str(head_for_facts.repo or "?")
+        facts.append(f"tree {_squash(target)}")
 
     head = evidence.head
     facts.append(_head_facts(head) if head is not None else "git state unknown")
     facts.append(_marker_fact(evidence.marker, head.head if head is not None else ""))
 
-    if evidence.mode == "live" or head is not None:
-        repo_statuses, repo_issues = _judge_repo(head, evidence.marker)
-        statuses.extend(repo_statuses)
-        issues.extend(repo_issues)
+    repo_statuses, repo_issues = _judge_repo(head, evidence.marker)
+    statuses.extend(repo_statuses)
+    issues.extend(repo_issues)
 
     status = worst(*statuses) if statuses else PASS
     if status == PASS:

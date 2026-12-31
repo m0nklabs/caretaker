@@ -42,12 +42,13 @@ MARKER=/home/flip/guardian-llmprovider-gateway/.scratch/caretaker-deploy/deploye
 `--marker` may also be supplied through `CARETAKER_DEPLOY_MARKER`; it is optional.
 The script does not hardcode the marker path; the unit name keeps its documented
 `caretaker` default with `--unit`/`CARETAKER_UNIT` overrides. Without a marker the
-marker fact is reported as not configured and does not block `PASS`.
+marker fact is reported as not configured and does not block `PASS`. Use
+`--marker` for the stronger live claim (see Limits).
 
-Recorded live output (2026-12-31T06:20:33Z, exit 0):
+Recorded live output (2026-12-31T06:57:45Z, exit 0):
 
 ```text
-PASS — deployment head: unit caretaker active; pid 2133205; unit_cwd /home/flip/caretaker; proc_cwd /home/flip/caretaker; on detached HEAD @ 9571c3ab13c2, origin/main 9571c3ab13c2, 0 commits not in main, 0 behind, tree clean; marker 9571c3ab13c2 matches HEAD
+PASS — deployment head: unit caretaker active; pid 2133205; unit_cwd /home/flip/caretaker; proc_cwd /home/flip/caretaker; exec_start /home/flip/caretaker/.venv/bin/python; proc_exe /home/flip/caretaker/.venv/bin/python; on detached HEAD @ 9571c3ab13c2, origin/main 9571c3ab13c2, 0 commits not in main, 0 behind, tree clean; marker 9571c3ab13c2 matches HEAD
 ```
 
 Options:
@@ -65,9 +66,9 @@ Options:
 
 | Verdict | Exit | Meaning |
 | --- | --- | --- |
-| `PASS` | 0 | Live: unit active with a MainPID; `/proc/<pid>/cwd` readable and equal to the unit's resolved `WorkingDirectory` and to the git checkout root; `HEAD` equals fetched `origin/main` (ahead 0, behind 0); tree clean; configured marker present means it matches `HEAD`. Static: the same git/tree/marker facts only. |
-| `FAIL` | 1 | Unit `WorkingDirectory` differs from the process cwd; the process cwd is not the git checkout root; `HEAD` is ahead of, behind or diverged from `origin/main`; non-ignored dirty paths exist; a configured marker differs from `HEAD`. |
-| `SKIP` | 2 | Facts cannot be proven: unit unresolved, inactive or without MainPID; process cwd missing/unreadable; not a git checkout or unborn `HEAD`; fetch failed; no `origin/main`; `git status` failed; a configured marker is unreadable or empty. Never a false `PASS`. |
+| `PASS` | 0 | Live: unit active with a MainPID; `/proc/<pid>/cwd` readable and equal to the unit's resolved `WorkingDirectory` and to the git checkout root; the unit `ExecStart` path(s) and the running `/proc/<pid>/cmdline` entrypoint are inside the checkout root; `HEAD` equals fetched `origin/main` (ahead 0, behind 0); tree clean; configured marker present means it matches `HEAD`. Static: the same git/tree/marker facts only. |
+| `FAIL` | 1 | Unit `WorkingDirectory` differs from the process cwd; the process cwd is not the git checkout root; a non-shell entrypoint (`ExecStart` or `/proc/<pid>/cmdline`) lies outside the checkout root; `HEAD` is ahead of, behind or diverged from `origin/main`; non-ignored dirty paths exist; a configured marker differs from `HEAD`. |
+| `SKIP` | 2 | Facts cannot be proven: unit unresolved, inactive or without MainPID; process cwd missing/unreadable; `ExecStart` or `/proc/<pid>/cmdline` missing, unparseable or shell/wrapper-wrapped; not a git checkout or unborn `HEAD`; fetch failed; no `origin/main`; `git status` failed; a configured marker is unreadable, empty or not valid UTF-8. Never a false `PASS`. |
 
 The worst status wins (`FAIL` over `SKIP` over `PASS`), so known divergence is reported
 even when another fact is unproven. The single printed line names the facts and every
@@ -85,7 +86,22 @@ never becoming `PASS`. Two differences follow from caretaker's deployment shape:
    detached-at-main is the documented shape (`PASS` when the commit matches), not
    Guardian's `SKIP` for a CI checkout.
 2. The check inspects the running process (unit `WorkingDirectory`, `/proc/<pid>/cwd`,
-   git checkout root), not just the tree the script happens to run from.
+   git checkout root, and the `ExecStart`/`/proc/<pid>/cmdline` entrypoints), not
+   just the tree the script happens to run from.
+
+## Entrypoint rule
+
+A live `PASS` requires the `ExecStart` executable path(s) and the running
+`/proc/<pid>/cmdline` entrypoint (`argv[0]`) to be inside the git checkout root.
+Path comparison is lexical (`abspath(normpath)`) so a venv's `python` symlink to
+`/usr/bin/python3.14` still counts as the checkout's `.venv/bin/python`;
+`/proc/<pid>/exe` is deliberately not used because it resolves that symlink.
+An entrypoint under another checkout or venv is `FAIL`. Shell/wrapper
+entrypoints (`sh`, `bash`, `dash`, `zsh`, `fish`, `ksh`, `env`, ...), relative
+paths, a missing/unparseable `ExecStart`, or an unreadable `/proc/<pid>/cmdline`
+are `SKIP` — never a `PASS`. This catches a unit whose `WorkingDirectory` is the
+production checkout but whose `ExecStart` launches a console script or script
+file from a different checkout/venv.
 
 ## Recorded live evidence (2026-12-31)
 
@@ -95,6 +111,9 @@ never becoming `PASS`. Two differences follow from caretaker's deployment shape:
 - `HEAD` and `origin/main` both:
   `9571c3ab13c26bdb5ff0d3e000618395b187bad1`; the checkout is detached
   (`git rev-parse --abbrev-ref HEAD` -> `HEAD`), and `git status --porcelain` is empty.
+- Unit `ExecStart` path `/home/flip/caretaker/.venv/bin/python`;
+  `/proc/2133205/cmdline` is `/home/flip/caretaker/.venv/bin/python -m caretaker`;
+  both are inside the checkout root.
 - `git diff --stat origin/main HEAD -- caretaker/` is empty.
 - Authenticated `GET http://127.0.0.1:11441/status` returns HTTP 200 with
   `"is_unloaded": true`.
@@ -111,4 +130,7 @@ inspected checkout. It does not restart, deploy, merge, change config or verify
 `/status` or the models file; the evidence above is recorded separately. Without
 readable `systemctl`/`/proc` it reports `SKIP` (no root required). A failed fetch is
 `SKIP`, never a stale-ref pass. Static `--repo` mode proves the tree only, not the
-running daemon.
+running daemon. A live check without a configured, present deploy marker proves the
+checkout at the process cwd and its `HEAD`, not the commit the process started from: a
+checkout moved after the daemon started is only caught when the marker differs from
+`HEAD`. Use `--marker` (or `CARETAKER_DEPLOY_MARKER`) for the stronger live guarantee.

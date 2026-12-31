@@ -30,9 +30,10 @@
   and must be preserved (never committed, deleted or overwritten by tooling);
   stale `.bak-*` files in the root are ignored history, not deployment input.
 - Reproducible running-head check: `scripts/check_deployment_head.py` resolves
-  the unit and `/proc/<MainPID>/cwd`, compares `HEAD` with fetched `origin/main`,
-  the dirty tree and an optional deploy marker, and prints `PASS`/`FAIL`/`SKIP`.
-  Exact command, exit codes and recorded evidence: [docs/deployment.md](docs/deployment.md).
+  the unit, `/proc/<MainPID>/cwd` and the `ExecStart`/cmdline entrypoint, compares
+  `HEAD` with fetched `origin/main`, the dirty tree and an optional deploy marker,
+  and prints `PASS`/`FAIL`/`SKIP`. Exact command, exit codes and recorded
+  evidence: [docs/deployment.md](docs/deployment.md).
 
 ## Product mission and current scope
 
@@ -690,6 +691,22 @@ tests/
 
 ## Lessons
 
+- **Deployment-head checks must inspect the running process (caretaker#19):** the
+  production `caretaker` unit runs from `/home/flip/caretaker`, a detached HEAD
+  at the reviewed `origin/main` commit recorded by the deploy marker. A clean
+  tree the daemon is not running from is not proof: follow Guardian's
+  `read_head_state`/explicit-refspec bounded fetch/PASS-FAIL-SKIP method, but
+  compare unit `WorkingDirectory`, `/proc/<MainPID>/cwd`, the git checkout root
+  and the unit `ExecStart` + `/proc/<MainPID>/cmdline` entrypoint paths against
+  that root (shell-wrapped or unparseable entrypoints are `SKIP`; lexical path
+  normalization keeps a venv `python` symlink inside the checkout). Treat
+  detached-at-main as the documented shape. Unproven facts (no unit, unreadable
+  cwd, fetch failure, no `origin/main`) are `SKIP`, never a false `PASS`; without
+  a present marker a live PASS cannot prove which commit the process started
+  from. The `--repo` static tree check is labelled as not inspecting the running
+  process. `scripts/check_deployment_head.py` is the reproducible check; see
+  `docs/deployment.md`.
+
 - **App monitor probes are read-only and totals are live (caretaker#108 slice 2):**
   `GET /apps/status` (`caretaker/apps.py`) may only run `systemctl is-active`/`show`,
   read-only `nvidia-smi` queries and HTTP **GET** readiness probes — never POST/MCP
@@ -778,18 +795,6 @@ tests/
   `test_lifecycle_busy.py`) must implement the same `admit_unload`/`unload` pair, and
   the admission-before-probe order is pinned with a held lifecycle lock plus a slow
   `_measure_free_vram` probe.
-
-- **Deployment-head checks must inspect the running process (caretaker#19):** the
-  production `caretaker` unit runs from `/home/flip/caretaker`, which is a
-  detached HEAD at the reviewed `origin/main` commit recorded by the deploy
-  marker. A clean tree the daemon is not running from is not proof: follow
-  Guardian's `read_head_state`/explicit-refspec bounded fetch/PASS-FAIL-SKIP
-  method, but compare the unit's `WorkingDirectory`, `/proc/<MainPID>/cwd` and
-  the git checkout root, and treat detached-at-main as the documented shape.
-  Unproven facts (no unit, unreadable cwd, fetch failure, no `origin/main`) are
-  `SKIP`, never a false `PASS`; the `--repo` static tree check is labelled as
-  not inspecting the running process. `scripts/check_deployment_head.py` is the
-  reproducible check; see `docs/deployment.md`.
 
 ## References
 
