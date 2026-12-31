@@ -833,3 +833,42 @@ def test_symlinked_checkout_root_passes(git_work, tmp_path):
     status, line = deployment.judge_deployment(evidence)
     assert status == deployment.PASS, line
     assert "exec_start" in line
+
+
+def test_newline_unit_name_verdict_is_one_skip_line(monkeypatch, capsys):
+    bad_unit = "bad\nunit"
+
+    def unit_reader(unit):
+        return deployment.UnitState(unit=unit, error="Unit could not be found.")
+
+    monkeypatch.setattr(deployment, "read_unit_state", unit_reader)
+    rc = deployment.main(["--unit", bad_unit, "--no-fetch"])
+    captured = capsys.readouterr()
+    lines = captured.out.splitlines()
+    assert rc == 2, captured.out
+    assert len(lines) == 1
+    assert lines[0].startswith("SKIP — deployment head: ")
+    assert "bad unit" in lines[0]
+    assert captured.err == ""
+
+
+def test_newline_proc_cwd_mismatch_verdict_is_one_fail_line(
+    monkeypatch, git_work, tmp_path, capsys
+):
+    bad_cwd = tmp_path / "bad\ncwd"
+    bad_cwd.mkdir()
+    unit = _active_unit(git_work.work)
+    monkeypatch.setattr(deployment, "read_unit_state", lambda _unit: unit)
+    monkeypatch.setattr(deployment, "read_process_cwd", lambda _pid: (str(bad_cwd), ""))
+    monkeypatch.setattr(
+        deployment, "read_process_cmdline", lambda _pid: _proc_cmdline(git_work.work)
+    )
+    rc = deployment.main(["--no-fetch"])
+    captured = capsys.readouterr()
+    lines = captured.out.splitlines()
+    assert rc == 1, captured.out
+    assert len(lines) == 1
+    assert lines[0].startswith("FAIL — deployment head: ")
+    assert "differs from running process cwd" in lines[0]
+    assert "bad cwd" in lines[0]
+    assert captured.err == ""

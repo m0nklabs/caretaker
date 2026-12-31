@@ -792,8 +792,10 @@ def judge_deployment(evidence: DeploymentEvidence) -> tuple[str, str]:
         line = f"PASS — {label}: {'; '.join(facts)}"
     else:
         line = f"{status} — {label}: {'; '.join(facts + issues)}"
-    # Replace surrogate escapes from os.readlink/sys.argv so the verdict is
-    # always printable, regardless of which interpolation produced it.
+    # Collapse whitespace and replace surrogate escapes from os.readlink/sys.argv
+    # so the verdict is always exactly one printable line, regardless of which
+    # interpolation produced it.
+    line = " ".join(line.split())
     return status, line.encode("utf-8", "replace").decode("utf-8")
 
 
