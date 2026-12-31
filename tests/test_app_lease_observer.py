@@ -2110,3 +2110,22 @@ async def test_comfy_ensure_route_returns_flat_409_when_start_rechecks_lease(
     assert response.headers["retry-after"] == "5"
     assert mocks.start_comfy.await_count == 1
     assert mocks.comfy_astatus.await_count == 0
+
+
+async def test_comfy_ensure_route_returns_typed_503_on_wake_timeout(monkeypatch):
+    """A wake-budget expiry is a flat typed 503, not ``comfy_start_failed``."""
+    from caretaker import comfy as comfy_mod
+
+    monkeypatch.setenv("CARETAKER_KEY", "test-secret")
+    monkeypatch.delenv("CARETAKER_APPS_FILE", raising=False)
+    mocks = _install_engine_mocks(monkeypatch)
+    mocks.start_comfy.side_effect = comfy_mod.ComfyWakeTimeout(
+        "Comfy did not become ready within the wake timeout (0.3 s)"
+    )
+    response = await _request("POST", "/comfy/ensure")
+    assert response.status_code == 503
+    payload = response.json()
+    assert payload["error"] == "comfy_wake_timeout"
+    assert payload["message"] == "Comfy did not become ready within the wake timeout"
+    assert mocks.start_comfy.await_count == 1
+    assert mocks.comfy_astatus.await_count == 0

@@ -527,6 +527,10 @@ async def comfy_ensure(request: Request) -> JSONResponse:
         # guard cannot be bypassed between this route's (possibly waited)
         # guard and the start. Same flat 409, no second wait.
         return _gpu_busy_app_active(exc)
+    except _comfy.ComfyWakeTimeout:
+        # The whole wake exceeded its budget (caretaker#58): typed refusal,
+        # distinct from a start command that failed or returned without ready.
+        return JSONResponse(status_code=503, content=_comfy.wake_timeout_body())
     if not ok:
         # Flat machine-readable body — the repo contract, no "detail" wrapper.
         return JSONResponse(

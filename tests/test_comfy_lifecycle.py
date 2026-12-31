@@ -6,12 +6,22 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
+import signal
 import socket
+import subprocess
+import sys
 import time
 
 import httpx
 import pytest
 from caretaker import comfy as comfy_mod
+
+_REAL_SUBPROCESS_SHELL = asyncio.create_subprocess_shell
+_REAL_POPEN = subprocess.Popen
+_REAL_OS_KILL = os.kill
+_REAL_POSIX_SPAWN = getattr(os, "posix_spawn", None)
+_REAL_POSIX_SPAWN_P = getattr(os, "posix_spawnp", None)
 
 
 @pytest.fixture(autouse=True)
@@ -31,6 +41,7 @@ def _fresh_state():
     comfy_mod._last_free_mb = None
     comfy_mod._vram_policy_warned = False
     comfy_mod._vram_gate_lock = asyncio.Lock()
+    comfy_mod._start_lock = asyncio.Lock()
     comfy_mod._llama_evict_hook = None
     comfy_mod._strata_evict_hook = None
     comfy_mod._last_evict_monotonic = None
@@ -4880,3 +4891,321 @@ async def test_oversized_probe_head_answers_503_without_waking(monkeypatch, prox
     assert status == 503
     assert json.loads(body)["error"] == "request_head_too_large"
     assert calls == [], "an oversized probe woke, gated, evicted or queued"
+
+
+# --- caretaker#58: one total wake budget + typed wake-timeout refusal ---
+
+
+@contextlib.contextmanager
+def _allow_shell_child(monkeypatch, io_guard, command):
+    """Permit exactly one shell command (and its kill/reap) for a test.
+
+    The autouse I/O guard fails closed on every real process; this narrow seam
+    allows only ``/bin/sh -c <command>``. Children are collected so the test
+    can assert the wake path reaped them; a child left alive (the pre-fix
+    behaviour) is killed at teardown instead of leaking for the command's
+    whole lifetime.
+    """
+    children: list[subprocess.Popen] = []
+    argv = ["/bin/sh", "-c", command]
+
+    async def spawn(cmd, *args, **kwargs):
+        if cmd != command:
+            io_guard.reject("unexpected shell command", cmd)
+        return await _REAL_SUBPROCESS_SHELL(cmd, *args, **kwargs)
+
+    def popen(args, **kwargs):
+        if args != command or kwargs.get("shell") is not True:
+            io_guard.reject("unexpected shell subprocess", (args, kwargs))
+        child = _REAL_POPEN(args, **kwargs)
+        children.append(child)
+        return child
+
+    def posix_spawn(executable, spawn_argv, env, *args, **kwargs):
+        if executable != "/bin/sh" or list(spawn_argv) != argv:
+            io_guard.reject("unexpected posix_spawn", (executable, list(spawn_argv)))
+        return _REAL_POSIX_SPAWN(executable, spawn_argv, env, *args, **kwargs)
+
+    def kill(pid, sig):
+        if not any(child.pid == pid for child in children) or sig not in (
+            signal.SIGKILL,
+            signal.SIGTERM,
+        ):
+            io_guard.reject("unexpected process signal", (pid, sig))
+        return _REAL_OS_KILL(pid, sig)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(asyncio, "create_subprocess_shell", spawn)
+        patch.setattr(subprocess, "Popen", popen)
+        patch.setattr(os, "kill", kill)
+        if _REAL_POSIX_SPAWN is not None:
+            patch.setattr(os, "posix_spawn", posix_spawn)
+        if _REAL_POSIX_SPAWN_P is not None:
+            patch.setattr(os, "posix_spawnp", posix_spawn)
+        try:
+            yield children
+        finally:
+            for child in children:
+                if child.poll() is None:
+                    with contextlib.suppress(ProcessLookupError):
+                        _REAL_OS_KILL(child.pid, signal.SIGKILL)
+                    with contextlib.suppress(Exception):
+                        child.wait()
+
+
+@pytest.mark.asyncio
+async def test_start_comfy_already_up_returns_true_without_start(monkeypatch):
+    """Already-up path stays a fast True and never runs the start command."""
+    _env(monkeypatch, CARETAKER_COMFY_WAKE_TIMEOUT="0.2")
+
+    async def snap(*, timeout_s=5.0):
+        return {"queue_running": [], "queue_pending": []}
+
+    async def forbidden(*args, **kwargs):
+        raise AssertionError("an already-up Comfy must not run the start command")
+
+    monkeypatch.setattr(comfy_mod, "_queue_snapshot", snap)
+    monkeypatch.setattr(comfy_mod, "_shell", forbidden)
+    assert await comfy_mod.start_comfy() is True
+
+
+@pytest.mark.asyncio
+async def test_start_comfy_successful_start_waits_until_ready(monkeypatch):
+    """A successful start keeps polling and returns True once /queue answers."""
+    _env(
+        monkeypatch,
+        CARETAKER_COMFY_WAKE_TIMEOUT="5",
+        CARETAKER_COMFY_START_COMMAND="echo start",
+    )
+    replies = iter([None, None, {"queue_running": [], "queue_pending": []}])
+    calls: list[object] = []
+
+    async def snap(*, timeout_s=5.0):
+        calls.append(("snap", timeout_s))
+        return next(replies)
+
+    async def shell(command, *, label):
+        calls.append((command, label))
+        return True
+
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(seconds):
+        calls.append(("sleep", seconds))
+        await real_sleep(0)
+
+    monkeypatch.setattr(comfy_mod, "_queue_snapshot", snap)
+    monkeypatch.setattr(comfy_mod, "_shell", shell)
+    monkeypatch.setattr(comfy_mod.asyncio, "sleep", fake_sleep)
+    assert await comfy_mod.start_comfy() is True
+    assert calls[:4] == [
+        ("snap", 3.0),
+        ("echo start", "start"),
+        ("snap", 3.0),
+        ("sleep", 2.0),
+    ]
+    assert calls[4] == ("snap", 3.0)
+    assert len(calls) == 5
+
+
+@pytest.mark.asyncio
+async def test_start_comfy_start_failure_returns_false_without_polling(monkeypatch):
+    """A failed start command still returns False (not a wake timeout)."""
+    _env(monkeypatch, CARETAKER_COMFY_WAKE_TIMEOUT="0.3")
+    snaps: list[float] = []
+
+    async def snap(*, timeout_s=5.0):
+        snaps.append(timeout_s)
+
+    calls: list[object] = []
+
+    async def shell(command, *, label):
+        calls.append((command, label))
+        return False
+
+    monkeypatch.setattr(comfy_mod, "_queue_snapshot", snap)
+    monkeypatch.setattr(comfy_mod, "_shell", shell)
+    assert await comfy_mod.start_comfy() is False
+    assert calls == [("echo start", "start")]
+    assert snaps == [3.0]  # the pre-start probe only; no readiness polling loop
+
+
+@pytest.mark.asyncio
+async def test_start_comfy_held_start_lock_expires_typed(monkeypatch):
+    """A held start lock must not hold a caller past the total wake budget."""
+    _env(
+        monkeypatch,
+        CARETAKER_COMFY_WAKE_TIMEOUT="0.25",
+        CARETAKER_COMFY_START_COMMAND="echo start",
+    )
+
+    async def forbidden(*args, **kwargs):
+        raise AssertionError("start_comfy did work while the start lock was held")
+
+    monkeypatch.setattr(comfy_mod, "_queue_snapshot", forbidden)
+    monkeypatch.setattr(comfy_mod, "_shell", forbidden)
+    async with comfy_mod._start_lock:
+        started = time.monotonic()
+        # Guarded so the pre-fix code (unbounded lock wait) fails instead of
+        # hanging the test; the budget itself is 0.25 s.
+        with pytest.raises(TimeoutError) as info:
+            await asyncio.wait_for(comfy_mod.start_comfy(), timeout=1.5)
+        elapsed = time.monotonic() - started
+    assert elapsed < 1.0, f"wake held the lock wait for {elapsed:.2f}s"
+    assert type(info.value).__name__ == "ComfyWakeTimeout"
+    assert "0.25" in str(info.value)
+
+
+@pytest.mark.asyncio
+async def test_start_comfy_hanging_start_command_times_out_and_reaps_child(
+    monkeypatch, io_guard
+):
+    """A start command that never exits is bounded and its child is killed/reaped."""
+    if sys.platform == "win32":
+        pytest.skip("POSIX shell child cleanup test")
+    _env(
+        monkeypatch,
+        CARETAKER_COMFY_WAKE_TIMEOUT="0.3",
+        CARETAKER_COMFY_START_COMMAND="exec sleep 10",
+    )
+
+    async def snap(*, timeout_s=5.0):
+        return None
+
+    monkeypatch.setattr(comfy_mod, "_queue_snapshot", snap)
+    with _allow_shell_child(monkeypatch, io_guard, "exec sleep 10") as children:
+        started = time.monotonic()
+        # Guarded so the pre-fix code fails instead of hanging in communicate().
+        with pytest.raises(TimeoutError) as info:
+            await asyncio.wait_for(comfy_mod.start_comfy(), timeout=3.0)
+        elapsed = time.monotonic() - started
+        # Assert before the context manager's finally kills any survivor, or
+        # this check would be vacuous (caretaker PR #114 review).
+        assert elapsed < 1.5, f"hanging start held the caller for {elapsed:.2f}s"
+        assert type(info.value).__name__ == "ComfyWakeTimeout"
+        assert children, "the start command was never spawned"
+        assert all(child.poll() is not None for child in children), (
+            "the cancelled start command child was left running"
+        )
+
+
+@pytest.mark.asyncio
+async def test_start_comfy_readiness_poll_expires_typed(monkeypatch):
+    """The readiness wait is inside the same total budget and expires typed."""
+    _env(
+        monkeypatch,
+        CARETAKER_COMFY_WAKE_TIMEOUT="0.3",
+        CARETAKER_COMFY_START_COMMAND="echo start",
+    )
+
+    async def snap(*, timeout_s=5.0):
+        return None
+
+    async def shell(command, *, label):
+        return True
+
+    monkeypatch.setattr(comfy_mod, "_queue_snapshot", snap)
+    monkeypatch.setattr(comfy_mod, "_shell", shell)
+    started = time.monotonic()
+    with pytest.raises(TimeoutError) as info:
+        await asyncio.wait_for(comfy_mod.start_comfy(), timeout=2.0)
+    elapsed = time.monotonic() - started
+    assert elapsed < 1.0, f"readiness poll ran for {elapsed:.2f}s past its budget"
+    assert type(info.value).__name__ == "ComfyWakeTimeout"
+    assert "0.3" in str(info.value)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("0.25", 0.25),
+        ("45", 45.0),
+        (" 7.5 ", 7.5),
+        ("1e2", 100.0),
+    ],
+)
+def test_wake_timeout_seconds_accepts_positive_finite(monkeypatch, raw, expected):
+    monkeypatch.setenv("CARETAKER_COMFY_WAKE_TIMEOUT", raw)
+    assert comfy_mod._wake_timeout_seconds() == expected
+
+
+@pytest.mark.parametrize(
+    "raw", ["", "soon", "nan", "NaN", "inf", "-inf", "0", "-3", "1e309"]
+)
+def test_wake_timeout_seconds_falls_back_with_warning(monkeypatch, caplog, raw):
+    monkeypatch.setenv("CARETAKER_COMFY_WAKE_TIMEOUT", raw)
+    caplog.set_level(logging.WARNING, logger="caretaker.comfy")
+    assert comfy_mod._wake_timeout_seconds() == 90.0
+    assert "CARETAKER_COMFY_WAKE_TIMEOUT" in caplog.text
+    assert any(record.levelno == logging.WARNING for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_wake_timeout_seconds_defaults_when_unset(monkeypatch):
+    monkeypatch.delenv("CARETAKER_COMFY_WAKE_TIMEOUT", raising=False)
+    assert comfy_mod._wake_timeout_seconds() == 90.0
+
+
+@pytest.mark.asyncio
+async def test_proxy_wake_timeout_answers_typed_503(monkeypatch, proxy_listener):
+    """A ComfyWakeTimeout becomes a typed 503 instead of a silent close."""
+    _env(monkeypatch)
+
+    async def snap(*, timeout_s=5.0):
+        return None
+
+    async def wake_timeout():
+        raise comfy_mod.ComfyWakeTimeout(
+            "Comfy did not become ready within the wake timeout (1 s)"
+        )
+
+    monkeypatch.setattr(comfy_mod, "_queue_snapshot", snap)
+    monkeypatch.setattr(comfy_mod, "start_comfy", wake_timeout)
+    port = await proxy_listener()
+
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        writer.write(b"POST /prompt HTTP/1.0\r\nContent-Length: 0\r\n\r\n")
+        await writer.drain()
+        status, body = await _read_response(reader)
+    finally:
+        writer.close()
+    assert status == 503
+    assert json.loads(body) == {
+        "error": "comfy_wake_timeout",
+        "message": "Comfy did not become ready within the wake timeout",
+    }
+
+
+@pytest.mark.asyncio
+async def test_proxy_real_wake_budget_answers_typed_503_within_budget(
+    monkeypatch, proxy_listener
+):
+    """Real start_comfy (held lock + tiny budget) refuses within the budget."""
+    _env(
+        monkeypatch,
+        CARETAKER_COMFY_WAKE_TIMEOUT="0.3",
+        CARETAKER_COMFY_START_COMMAND="",
+    )
+
+    async def snap(*, timeout_s=5.0):
+        return None
+
+    monkeypatch.setattr(comfy_mod, "_queue_snapshot", snap)
+    port = await proxy_listener()
+    async with comfy_mod._start_lock:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        try:
+            started = time.monotonic()
+            writer.write(b"POST /prompt HTTP/1.0\r\nContent-Length: 0\r\n\r\n")
+            await writer.drain()
+            try:
+                status, body = await asyncio.wait_for(_read_response(reader), timeout=2.0)
+            except TimeoutError:
+                pytest.fail("the wake proxy held the connection past the wake budget")
+            elapsed = time.monotonic() - started
+        finally:
+            writer.close()
+    assert status == 503
+    assert json.loads(body)["error"] == "comfy_wake_timeout"
+    assert elapsed < 1.5, f"proxy answered after {elapsed:.2f}s for a 0.3s budget"
