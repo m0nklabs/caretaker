@@ -514,6 +514,10 @@ class StrataServerProcess(ServerProcess):
         #: until done so ``stop()`` can cancel and await them and no task outlives
         #: the adapter (see ``_schedule_exit_vram_measurement``).
         self._exit_vram_tasks: set[asyncio.Task[None]] = set()
+        #: The death record each in-flight measurement updates, keyed by task.
+        #: Lets cancellation (even before the task's first step) still write the
+        #: documented unmeasured shape onto the right record.
+        self._exit_vram_records: dict[asyncio.Task[None], dict] = {}
         self._exit_drain_deadline: float | None = None
         # The handle that was once observed serving. Its exit is a shutdown, not a
         # failed start, and must not be reported as one.
@@ -1010,18 +1014,56 @@ class StrataServerProcess(ServerProcess):
             }
             return
         self._exit_vram_tasks.add(task)
+        self._exit_vram_records[task] = record
         task.add_done_callback(self._exit_vram_task_done)
+
+    def _record_unmeasured_exit_vram(self, record: dict, reason: str) -> None:
+        """Write the documented unmeasured shape onto a record that has none yet.
+
+        Only fills ``vram_at_exit`` while it is still ``None``: a completed
+        measurement or the probe's own failure/cancellation reason is never
+        overwritten by a later cleanup pass. The lazy import mirrors
+        :meth:`_measure_exit_vram` (``caretaker.strata`` imports this module at top
+        level), with a literal fallback if the import itself is unavailable.
+        """
+        if record.get("vram_at_exit") is not None:
+            return
+        try:
+            from . import strata as strata_module
+            vram = strata_module._unmeasured_vram(
+                strata_module._vram_stamp(), reason, context="at exit"
+            )
+        except Exception:  # noqa: BLE001 — evidence must not break on an import
+            vram = {
+                "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "cards": None,
+                "total_free_mb": None,
+                "reason": reason,
+            }
+        record["vram_at_exit"] = vram
 
     def _exit_vram_task_done(self, task: asyncio.Task[None]) -> None:
         """Forget a finished exit-VRAM task and consume its result.
 
         ``_measure_exit_vram`` records its own failure as a reason and only re-raises
         cancellation, but retrieving the exception here is what keeps an unexpected
-        failure from becoming "Task exception was never retrieved".
+        failure from becoming "Task exception was never retrieved". A task cancelled
+        before its first step never ran the probe's own cancellation handler, so the
+        record would keep a silent ``None``; it is filled in here as well, and the
+        reason it writes covers that case explicitly.
         """
         self._exit_vram_tasks.discard(task)
-        if not task.cancelled():
-            task.exception()
+        record = self._exit_vram_records.pop(task, None)
+        if task.cancelled():
+            if record is not None:
+                self._record_unmeasured_exit_vram(
+                    record,
+                    "exit free-VRAM measurement was cancelled before it finished",
+                )
+            return
+        exc = task.exception()
+        if record is not None and exc is not None:
+            self._record_unmeasured_exit_vram(record, f"measurement failed ({exc})")
 
     async def _measure_exit_vram(self, record: dict) -> None:
         """Measure free VRAM for one death record without blocking the recorder.
@@ -1073,7 +1115,10 @@ class StrataServerProcess(ServerProcess):
         Called from ``stop()`` so no measurement outlives the adapter (or its event
         loop). Cancellation writes the unmeasured ``reason`` onto the death record
         before the task ends, so a stop right after a death still leaves honest
-        evidence rather than a silent ``None``.
+        evidence rather than a silent ``None``. That includes a task cancelled before
+        its first step: ``_measure_exit_vram``'s own handler never runs for it, so the
+        record tracked for each pending task is filled in here when it is still
+        ``None``.
         """
         pending = [task for task in self._exit_vram_tasks if not task.done()]
         for task in pending:
@@ -1081,7 +1126,14 @@ class StrataServerProcess(ServerProcess):
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
             for task in pending:
+                record = self._exit_vram_records.get(task)
+                if record is not None:
+                    self._record_unmeasured_exit_vram(
+                        record,
+                        "exit free-VRAM measurement was cancelled before it finished",
+                    )
                 self._exit_vram_tasks.discard(task)
+                self._exit_vram_records.pop(task, None)
 
     def _report_exited_child(self, *, reader: asyncio.Task[None] | None = None) -> None:
         """Log why a tracked child that exited before readiness never came up.

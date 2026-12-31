@@ -3354,6 +3354,10 @@ async def test_the_death_record_keeps_the_free_vram_measurement(
 
     assert process.last_exit is not None
     assert process.last_exit["vram_at_exit"] == reading
+    await process._stop_exit_vram_tasks()
+    assert process.last_exit["vram_at_exit"] == reading, (
+        "cleanup must not overwrite a measurement that already landed"
+    )
 
 
 async def test_the_death_record_does_not_wait_for_the_free_vram_probe(
@@ -3459,6 +3463,46 @@ async def test_stop_ends_a_pending_free_vram_measurement_cleanly(
     vram = process.last_exit["vram_at_exit"]
     assert vram is not None
     assert vram["cards"] is None and vram["total_free_mb"] is None
+    assert "cancel" in vram["reason"].lower()
+
+
+async def test_a_stop_before_the_probe_starts_still_records_a_reason(
+    clean_strata_env, monkeypatch
+):
+    """Cancelled before its first step, the probe never runs — the record still says why."""
+    probe_started = asyncio.Event()
+
+    async def probe() -> dict:
+        probe_started.set()
+        await asyncio.Event().wait()
+        return {
+            "at": "2026-12-31T00:00:00Z",
+            "cards": [{"index": 0, "free_mb": 8000}],
+            "total_free_mb": 8000,
+            "reason": None,
+        }
+
+    monkeypatch.setattr(strata, "_measure_free_vram", probe)
+    process = StrataServerProcess()
+    child = _ScriptedChild(pid=4801, returncode=1)
+    process._proc = child
+    process._ready_proc = child
+    process._record_unexpected_exit()
+    assert process.last_exit is not None
+    assert process.last_exit["vram_at_exit"] is None
+
+    # No yield between the record and the cleanup: the probe task is cancelled
+    # before its coroutine body ever executes.
+    await process._stop_exit_vram_tasks()
+
+    assert not probe_started.is_set(), "the probe must not have entered its body"
+    assert process._exit_vram_tasks == set()
+    assert process._exit_vram_records == {}
+    vram = process.last_exit["vram_at_exit"]
+    assert vram is not None
+    assert vram["cards"] is None
+    assert vram["total_free_mb"] is None
+    assert vram["at"].endswith("Z")
     assert "cancel" in vram["reason"].lower()
 
 
