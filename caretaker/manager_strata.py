@@ -123,6 +123,14 @@ OUTPUT_DRAIN_GRACE = 1.0
 # cannot grow without limit. ``last_exit`` always names the newest record.
 EXIT_HISTORY_LIMIT = 10
 
+# How long ``stop()`` lets an in-flight death-VRAM probe finish before cancelling
+# it. Same rationale as OUTPUT_DRAIN_GRACE: a release/reload right after a crash
+# must not turn a prompt nvidia-smi reading into a cancellation reason, because
+# that figure is exactly what issue #73 asks for. Bounded at one second so a slow
+# or wedged probe delays stop() by at most this plus the probe's own bounded reap
+# (``caretaker.strata.PROBE_REAP_TIMEOUT``), never indefinitely.
+EXIT_VRAM_STOP_GRACE = 1.0
+
 # The child streams captured, in the order they are attached. ``PIPE`` keeps them
 # readable; DEVNULL would be the discard this capture replaces.
 OUTPUT_STREAMS = ("stdout", "stderr")
@@ -1109,31 +1117,63 @@ class StrataServerProcess(ServerProcess):
             return
         record["vram_at_exit"] = measurement
 
+    def _abandon_exit_vram_tasks(self, tasks: list[asyncio.Task[None]]) -> None:
+        """Forget ended exit-VRAM tasks, filling any record that has no result yet.
+
+        Only a task that ended without leaving a ``vram_at_exit`` value gets the
+        documented unmeasured shape here: a landed measurement (or a reason the
+        probe/cancellation handler already wrote) is never overwritten. Cancelled
+        tasks — including one cancelled before its first step — get the cancellation
+        reason; an unexpected non-cancelled failure gets the failure reason.
+        """
+        for task in tasks:
+            record = self._exit_vram_records.get(task)
+            if record is not None:
+                if task.cancelled():
+                    reason = "exit free-VRAM measurement was cancelled before it finished"
+                else:
+                    exc = task.exception() if task.done() else None
+                    reason = (
+                        f"measurement failed ({exc})"
+                        if exc is not None
+                        else "exit free-VRAM measurement ended without a result"
+                    )
+                self._record_unmeasured_exit_vram(record, reason)
+            self._exit_vram_records.pop(task, None)
+            self._exit_vram_tasks.discard(task)
+
     async def _stop_exit_vram_tasks(self) -> None:
-        """Cancel and await this adapter's pending exit-VRAM probes.
+        """Let pending exit-VRAM probes finish briefly, then cancel and await survivors.
 
         Called from ``stop()`` so no measurement outlives the adapter (or its event
-        loop). Cancellation writes the unmeasured ``reason`` onto the death record
-        before the task ends, so a stop right after a death still leaves honest
-        evidence rather than a silent ``None``. That includes a task cancelled before
-        its first step: ``_measure_exit_vram``'s own handler never runs for it, so the
-        record tracked for each pending task is filled in here when it is still
-        ``None``.
+        loop). A release/reload right after a crash must not discard the death
+        figure issue #73 asks for, so pending probes first get ``EXIT_VRAM_STOP_GRACE``
+        (one second, the same bounded-grace rationale as output capture). Probes that
+        finish within it keep their real measurement; survivors are cancelled and
+        get the unmeasured cancellation shape (a task cancelled before its first step
+        never runs the probe's own handler, so the record tracked per task is filled
+        in here). Bounded: at most the grace plus the probe's own bounded reap, never
+        an open-ended wait. A stop that is itself cancelled cancels and awaits the
+        probes immediately, then re-raises.
         """
         pending = [task for task in self._exit_vram_tasks if not task.done()]
-        for task in pending:
-            task.cancel()
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
+        if not pending:
+            return
+        try:
+            await asyncio.wait(pending, timeout=EXIT_VRAM_STOP_GRACE)
+        except asyncio.CancelledError:
             for task in pending:
-                record = self._exit_vram_records.get(task)
-                if record is not None:
-                    self._record_unmeasured_exit_vram(
-                        record,
-                        "exit free-VRAM measurement was cancelled before it finished",
-                    )
-                self._exit_vram_tasks.discard(task)
-                self._exit_vram_records.pop(task, None)
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            self._abandon_exit_vram_tasks(pending)
+            raise
+        survivors = [task for task in pending if not task.done()]
+        for task in survivors:
+            task.cancel()
+        if survivors:
+            await asyncio.gather(*survivors, return_exceptions=True)
+        self._abandon_exit_vram_tasks(pending)
 
     def _report_exited_child(self, *, reader: asyncio.Task[None] | None = None) -> None:
         """Log why a tracked child that exited before readiness never came up.

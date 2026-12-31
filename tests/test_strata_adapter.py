@@ -3435,7 +3435,7 @@ async def test_a_failed_free_vram_measurement_is_reported_as_a_reason(
 async def test_stop_ends_a_pending_free_vram_measurement_cleanly(
     clean_strata_env, monkeypatch
 ):
-    """A stop cancels the probe, records why, and leaves no task behind."""
+    """A stop gives the probe its bounded grace, then cancels and records why."""
     clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
     gate = asyncio.Event()
     started = asyncio.Event()
@@ -3456,8 +3456,17 @@ async def test_stop_ends_a_pending_free_vram_measurement_cleanly(
     await asyncio.wait_for(started.wait(), timeout=1)
     _record_signals(clean_strata_env, child, release_on=set())
 
+    started_at = time.monotonic()
     await process.stop()
+    elapsed = time.monotonic() - started_at
 
+    assert elapsed >= 0.9, (
+        "the stop must wait out the bounded grace instead of cancelling at once"
+    )
+    assert manager_strata.EXIT_VRAM_STOP_GRACE == 1.0
+    assert elapsed < manager_strata.EXIT_VRAM_STOP_GRACE + 2.0, (
+        "the grace wait is bounded"
+    )
     assert process._exit_vram_tasks == set()
     assert process.last_exit is not None
     vram = process.last_exit["vram_at_exit"]
@@ -3466,7 +3475,40 @@ async def test_stop_ends_a_pending_free_vram_measurement_cleanly(
     assert "cancel" in vram["reason"].lower()
 
 
-async def test_a_stop_before_the_probe_starts_still_records_a_reason(
+async def test_a_prompt_probe_that_lands_during_the_stop_grace_keeps_its_measurement(
+    clean_strata_env, monkeypatch
+):
+    """A death followed by a stop keeps the reading a prompt probe lands in the grace."""
+    reading = {
+        "at": "2026-12-31T00:00:00Z",
+        "cards": [{"index": 0, "free_mb": 4321}],
+        "total_free_mb": 4321,
+        "reason": None,
+    }
+
+    async def probe() -> dict:
+        await asyncio.sleep(0.05)
+        return dict(reading)
+
+    monkeypatch.setattr(strata, "_measure_free_vram", probe)
+    process = StrataServerProcess()
+    child = _ScriptedChild(pid=4901, returncode=1)
+    process._proc = child
+    process._ready_proc = child
+    process._record_unexpected_exit()
+
+    await process._stop_exit_vram_tasks()
+
+    assert manager_strata.EXIT_VRAM_STOP_GRACE == 1.0
+    assert process._exit_vram_tasks == set()
+    assert process._exit_vram_records == {}
+    assert process.last_exit is not None
+    assert process.last_exit["vram_at_exit"] == reading, (
+        "a probe that lands inside the stop grace must keep its real measurement"
+    )
+
+
+async def test_a_probe_cancelled_before_it_starts_still_records_a_reason(
     clean_strata_env, monkeypatch
 ):
     """Cancelled before its first step, the probe never runs — the record still says why."""
@@ -3491,9 +3533,12 @@ async def test_a_stop_before_the_probe_starts_still_records_a_reason(
     assert process.last_exit is not None
     assert process.last_exit["vram_at_exit"] is None
 
-    # No yield between the record and the cleanup: the probe task is cancelled
-    # before its coroutine body ever executes.
-    await process._stop_exit_vram_tasks()
+    # Cancel the scheduled task before its coroutine body ever executes: no yield
+    # between scheduling and cancel, so the probe's own handler cannot run.
+    pending = list(process._exit_vram_tasks)
+    assert len(pending) == 1
+    pending[0].cancel()
+    await _await_exit_vram(process)
 
     assert not probe_started.is_set(), "the probe must not have entered its body"
     assert process._exit_vram_tasks == set()
@@ -3610,3 +3655,17 @@ async def test_snapshot_exposes_the_death_record_and_exit_history(
     assert record["vram_at_exit"]["total_free_mb"] == 8000
     assert status["exit_history"] == process.exit_history
     assert status["exit_history"] == [record]
+
+
+def test_snapshot_reports_an_empty_exit_history_without_an_adapter(
+    clean_strata_env, monkeypatch
+):
+    """The direct snapshot contract is a list even when no adapter exists."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    monkeypatch.setattr(strata, "_process", None)
+
+    status = strata._snapshot(up=False)
+
+    assert status["last_exit"] is None
+    assert status["exit_history"] == []
+    assert isinstance(status["exit_history"], list)

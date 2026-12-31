@@ -806,9 +806,10 @@ tests/
   scheduled from `_record_unexpected_exit()` — never awaited inside that synchronous
   probe/finalizer path — and updates the record in place when it lands; failure,
   timeout or cancellation stores the unmeasured shape with a `reason` and null
-  numbers, and `stop()` cancels/awaits pending tasks. `manager_strata` imports
-  `caretaker.strata` lazily inside that task because `strata` imports
-  `manager_strata` at top level. Regression coverage: `tests/test_strata_adapter.py`.
+  numbers; `stop()` gives pending probes a bounded `EXIT_VRAM_STOP_GRACE` (1 s) to
+  land, then cancels/awaits survivors. `manager_strata` imports `caretaker.strata`
+  lazily inside that task because `strata` imports `manager_strata` at top level.
+  Regression coverage: `tests/test_strata_adapter.py`.
 
 - **Bound the whole Comfy wake, not just its poll (caretaker#58):** one
   `asyncio.timeout(_wake_timeout_seconds())` in `start_comfy()` wraps the

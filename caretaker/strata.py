@@ -1132,8 +1132,10 @@ def _snapshot(*, up: bool) -> dict:
         # ambiguity cost two consumers a morning of forensics.
         "last_exit": getattr(_process, "last_exit", None),
         # Every unexpected serving-engine death, oldest first, bounded at ten by
-        # the adapter (caretaker#73). ``last_exit`` is the newest of these.
-        "exit_history": getattr(_process, "exit_history", None),
+        # the adapter (caretaker#73). ``last_exit`` is the newest of these. Always a
+        # list: with no adapter (or a double without the property) it is empty,
+        # matching the documented shape, and the adapter property returns a copy.
+        "exit_history": list(getattr(_process, "exit_history", None) or []),
         # The free VRAM measured immediately before the last llama-server unload.
         # Diagnostics only: no start gates, refuses or waits on it; it exists so an
         # operator can reconstruct afterwards whether a start had room (caretaker#39).
