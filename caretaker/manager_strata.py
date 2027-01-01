@@ -1353,7 +1353,7 @@ class StrataServerProcess(ServerProcess):
             or (proc is not None and proc.returncode is not None)
         )
 
-    async def stop(self) -> None:
+    async def stop(self) -> bool:
         """Drain the engine's process group, then sweep whatever outlived it.
 
         Two phases over ONE group-wide budget, because ``start_new_session`` makes
@@ -1371,6 +1371,10 @@ class StrataServerProcess(ServerProcess):
         shutdown begins, so a drain abandoned by cancellation cannot be reported
         ready again — the retained handle is what lets the next ``stop()`` finish
         it.
+
+        Returns whether a tracked engine handle was drained (caretaker#119): False
+        is the already-down no-op with nothing owned to release, which the Comfy
+        evict gate must not count as an eviction.
         """
         if self._launching:
             raise StrataAlreadyRunningError(
@@ -1379,7 +1383,7 @@ class StrataServerProcess(ServerProcess):
         proc = self._proc
         if proc is None:
             await self._stop_exit_vram_tasks()
-            return
+            return False
         if self._stopping:
             raise StrataAlreadyRunningError("strata: a stop is already in progress")
         timeout = _stop_timeout()
@@ -1468,6 +1472,7 @@ class StrataServerProcess(ServerProcess):
                 await self._stop_exit_vram_tasks()
             finally:
                 self._stopping = False
+        return True
 
     async def _sweep_group(self, proc: asyncio.subprocess.Process, deadline: float) -> None:
         """Terminate what the leader left behind, within what is left of the budget."""

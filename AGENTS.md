@@ -874,6 +874,21 @@ tests/
   by the timeout drain, cancellation delivered while it runs, `drains == 1`,
   `_last_use_monotonic is None` (tests/test_strata_surface.py).
 
+- **No-op releases are not evictions (caretaker#119):** a Comfy evict hook
+  reports an explicit outcome: only `True` or a mapping with `released: True`
+  means a loaded engine was actually released. `Caretaker.unload()` returns
+  `False` for an already-unloaded backend (and the systemd `Unit ... not
+  loaded` race), `StrataServerProcess.stop()` returns `False` with no tracked
+  handle, and `strata.release_strata()` carries `released` in its reply;
+  `_evict_and_record` counts and tenures only the explicit release. A completed
+  no-op still counts as a successful gate pass (candidate ordering/retry
+  unchanged) but never increments `evict_count`, rolls
+  `_last_evict_monotonic` or spends that engine's anti-flap tenure. Fake hooks
+  in tests must return `True` (or `released: True`) when they model a real
+  release; pins live in `tests/test_comfy_evict_noop.py` and
+  `tests/test_comfy_evict_wiring.py` (llama/Strata no-op, loaded releases,
+  llama-no-op → Strata ordering).
+
 ## References
 
 - **Dit repo: gefaseerd plan** → `./PLAN.md` (canoniek voor caretaker-werk)

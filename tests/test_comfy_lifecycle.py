@@ -1258,6 +1258,7 @@ async def test_evict_policy_unloads_llm_after_nudge_fails(monkeypatch, proxy_lis
 
     async def fake_evict():
         evictions.append(1)
+        return True
 
     comfy_mod.set_llama_evict_hook(fake_evict)
     free_posts = []
@@ -1335,6 +1336,7 @@ async def test_evict_tenure_blocks_repeat_unloads(monkeypatch):
 
     async def ok_evict():
         evictions.append(1)
+        return True
 
     comfy_mod.set_llama_evict_hook(ok_evict)
     try:
@@ -1456,6 +1458,7 @@ async def test_failed_free_nudge_never_escalates_to_evict(monkeypatch):
 
     async def fake_evict():
         evictions.append(1)
+        return True
 
     comfy_mod.set_llama_evict_hook(fake_evict)
     try:
@@ -1507,6 +1510,7 @@ async def test_busy_job_rearms_the_nudge_before_evict(monkeypatch):
 
     async def fake_evict():
         events.append("evict")
+        return True
 
     comfy_mod.set_llama_evict_hook(fake_evict)
     try:
@@ -1658,6 +1662,7 @@ async def test_eviction_completing_after_the_budget_is_recorded_once(monkeypatch
     async def slow_evict():
         await asyncio.sleep(2.5)  # outlives the remaining gate budget
         unloaded.set()
+        return True
 
     comfy_mod.set_llama_evict_hook(slow_evict)
     try:
@@ -1778,6 +1783,7 @@ async def test_evict_prewake_releases_strata_then_starts_comfy(
     async def release():
         events.append("strata_release")
         strata_free.set()
+        return True
 
     comfy_mod.set_strata_evict_hook(release)
 
@@ -1890,6 +1896,7 @@ async def test_wait_policy_never_releases_strata(monkeypatch):
 
     async def release():
         releases.append(1)
+        return True
 
     comfy_mod.set_strata_evict_hook(release)
 
@@ -1939,9 +1946,11 @@ async def test_evict_releases_llama_before_strata(monkeypatch):
 
     async def llama():
         events.append("llama")
+        return True
 
     async def strata():
         events.append("strata")
+        return True
 
     comfy_mod.set_llama_evict_hook(llama)
     comfy_mod.set_strata_evict_hook(strata)
@@ -1974,9 +1983,11 @@ async def test_evict_llama_only_frees_enough_and_leaves_strata_alone(monkeypatch
 
     async def llama():
         events.append("llama")
+        return True
 
     async def strata():
         events.append("strata")
+        return True
 
     comfy_mod.set_llama_evict_hook(llama)
     comfy_mod.set_strata_evict_hook(strata)
@@ -2017,6 +2028,7 @@ async def test_evict_concurrent_wake_attempts_release_once(monkeypatch):
         release_started.set()
         await let_go.wait()
         free.set()
+        return True
 
     comfy_mod.set_strata_evict_hook(slow_release)
 
@@ -2055,6 +2067,7 @@ async def test_evict_strata_eviction_updates_the_status_counters(monkeypatch):
 
     async def release():
         freed.set()
+        return True
 
     comfy_mod.set_strata_evict_hook(release)
 
@@ -2130,6 +2143,7 @@ async def test_evict_concurrent_wake_rechecks_readiness_inside_the_gate(
         releases.append(1)
         state["freed"] = True
         freed.set()
+        return True
 
     comfy_mod.set_strata_evict_hook(release_strata)
 
@@ -5642,6 +5656,7 @@ async def test_outer_wait_for_cancellation_preserves_detached_evict_hook(monkeyp
         except asyncio.CancelledError:
             hook_cancelled.append(1)
             raise
+        return True
 
     comfy_mod.set_llama_evict_hook(slow_release)
     task: asyncio.Task | None = None
@@ -5915,6 +5930,7 @@ async def test_prepare_upstream_wake_timeout_keeps_detached_evict_hook_running(
         except asyncio.CancelledError:
             hook_cancelled.append(1)
             raise
+        return True
 
     starts: list[int] = []
 
