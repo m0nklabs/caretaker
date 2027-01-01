@@ -812,6 +812,18 @@ tests/
   imports `caretaker.strata` lazily inside that task because `strata` imports
   `manager_strata` at top level. Regression coverage: `tests/test_strata_adapter.py`.
 
+- **Journal the landed exit-VRAM measurement, not pending/failed/cancelled probes
+  (caretaker#118):** `_schedule_exit_vram_measurement` carries the dead pid into the
+  probe; only a measurement landed with `reason: null` emits one bounded WARNING
+  `strata: engine_exit pid=... at=... signal=/exit_code=... detail=... vram_at_exit={...}`
+  (measurement JSON with its own timestamp, cards/total/reason). Pending, cancelled,
+  raised and unmeasured results never emit that success-style line and keep the
+  existing `_unmeasured_vram` reason path. The `last_exit`/`exit_history` record shape
+  is unchanged (pid is log context, not a record field); no new endpoint or persisted
+  history; logging is wrapped so it cannot fail the probe. Regression coverage:
+  `tests/test_strata_adapter.py` (landed, unmeasured/raises, cancellation, gated stop,
+  pending).
+
 - **Bound the whole Comfy wake, not just its poll (caretaker#58):** one
   `asyncio.timeout(_wake_timeout_seconds())` in `start_comfy()` wraps the
   `_start_lock` wait, the start command and the readiness poll; check

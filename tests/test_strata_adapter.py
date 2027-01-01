@@ -428,6 +428,15 @@ async def _await_exit_vram(process: StrataServerProcess) -> None:
     raise AssertionError("the exit free-VRAM measurements never finished")
 
 
+def _exit_vram_completion_lines(records: list[logging.LogRecord]) -> list[logging.LogRecord]:
+    """The landed exit-VRAM evidence lines from a list of captured log records."""
+    return [
+        record
+        for record in records
+        if "engine_exit" in record.getMessage() and "vram_at_exit" in record.getMessage()
+    ]
+
+
 @asynccontextmanager
 async def _piped_stdout(total_bytes: int):
     """A real OS pipe as a child's stdout, plus a writer thread that must drain it.
@@ -3787,3 +3796,204 @@ def test_snapshot_reports_an_empty_exit_history_without_an_adapter(
     assert status["last_exit"] is None
     assert status["exit_history"] == []
     assert isinstance(status["exit_history"], list)
+
+
+# ── issue #118: journal the landed exit-VRAM measurement ──
+
+
+@pytest.mark.parametrize(
+    ("returncode", "outcome"),
+    [
+        (-signal.SIGKILL, "signal=9 returncode=-9"),
+        (1, "exit_code=1 returncode=1"),
+    ],
+)
+async def test_the_landed_exit_vram_measurement_is_journaled_once(
+    clean_strata_env, monkeypatch, caplog, returncode, outcome
+):
+    """The success evidence is one bounded line, and cleanup never repeats it."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    reading = {
+        "at": "2026-12-31T00:00:00Z",
+        "cards": [{"index": 0, "free_mb": 4567}, {"index": 1, "free_mb": 123}],
+        "total_free_mb": 4690,
+        "reason": None,
+    }
+    detail = "strata: CUDA error: out of memory"
+
+    async def probe() -> dict:
+        return dict(reading)
+
+    monkeypatch.setattr(strata, "_measure_free_vram", probe)
+    child = _ScriptedChild(stdout=f"{detail}\n", pid=4901, returncode=returncode)
+    process = StrataServerProcess()
+    with caplog.at_level(logging.INFO):
+        await _die_as_serving(process, clean_strata_env, child)
+
+    record = process.last_exit
+    assert record is not None
+    assert record["vram_at_exit"] == reading
+    lines = _exit_vram_completion_lines(caplog.records)
+    assert len(lines) == 1, "one landed probe must emit one evidence line"
+    line = lines[0]
+    assert line.name == "caretaker.manager_strata"
+    assert line.levelno == logging.WARNING
+    message = line.getMessage()
+    assert "engine_exit" in message
+    assert "pid=4901" in message
+    assert f"at={record['at']}" in message
+    assert outcome in message
+    assert record["detail"] in message
+    assert reading["at"] in message
+    assert '"free_mb":4567' in message
+    assert '"total_free_mb":4690' in message
+    assert '"reason":null' in message
+
+    # A second await/cleanup must not emit another line for the same measurement.
+    await _await_exit_vram(process)
+    await process._stop_exit_vram_tasks()
+    assert _exit_vram_completion_lines(caplog.records) == lines
+
+
+@pytest.mark.parametrize("mode", ["unmeasured", "raises"])
+async def test_a_failed_exit_vram_probe_never_emits_a_completion_line(
+    clean_strata_env, monkeypatch, caplog, mode
+):
+    """Failure keeps the existing reason path; it never looks like a reading."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    reason = "nvidia-smi did not answer within 2s"
+
+    if mode == "unmeasured":
+
+        async def probe() -> dict:
+            return strata._unmeasured_vram("2026-12-31T00:00:00Z", reason)
+
+    else:
+
+        async def probe() -> dict:
+            raise RuntimeError("nvidia-smi could not be run here")
+
+    monkeypatch.setattr(strata, "_measure_free_vram", probe)
+    child = _ScriptedChild(stdout="died\n", pid=4903, returncode=1)
+    process = StrataServerProcess()
+    with caplog.at_level(logging.INFO):
+        await _die_as_serving(process, clean_strata_env, child)
+
+    record = process.last_exit
+    assert record is not None
+    vram = record["vram_at_exit"]
+    assert vram is not None
+    assert vram["cards"] is None and vram["total_free_mb"] is None
+    expected_reason = (
+        reason if mode == "unmeasured" else "nvidia-smi could not be run here"
+    )
+    assert expected_reason in vram["reason"]
+    assert _exit_vram_completion_lines(caplog.records) == []
+    reason_logs = [r for r in caplog.records if expected_reason in r.getMessage()]
+    assert len(reason_logs) == 1, "the existing unmeasured reason path still logs once"
+
+
+async def test_cancelling_the_exit_vram_probe_before_it_starts_keeps_only_the_cancel_reason(
+    clean_strata_env, caplog
+):
+    """A probe cancelled before its first step never produces a success-style line."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    process = StrataServerProcess()
+    child = _ScriptedChild(pid=4904, returncode=1)
+    process._proc = child
+    process._ready_proc = child
+
+    with caplog.at_level(logging.INFO):
+        process._record_unexpected_exit()
+        assert process.last_exit is not None
+        assert process.last_exit["vram_at_exit"] is None
+        pending = list(process._exit_vram_tasks)
+        assert len(pending) == 1
+        pending[0].cancel()
+        await _await_exit_vram(process)
+
+    vram = process.last_exit["vram_at_exit"]
+    assert vram is not None
+    assert "cancel" in vram["reason"].lower()
+    assert process._exit_vram_tasks == set()
+    assert process._exit_vram_records == {}
+    assert _exit_vram_completion_lines(caplog.records) == []
+
+
+async def test_stopping_a_gated_exit_vram_probe_keeps_only_the_cancel_reason(
+    clean_strata_env, monkeypatch, caplog
+):
+    """A stop that cancels the gated probe records why; it never fakes a reading."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    monkeypatch.setattr(manager_strata, "EXIT_VRAM_STOP_GRACE", 0.05)
+    gate = asyncio.Event()
+    started = asyncio.Event()
+
+    async def probe() -> dict:
+        started.set()
+        await gate.wait()
+        return {
+            "at": "2026-12-31T00:00:00Z",
+            "cards": [{"index": 0, "free_mb": 8000}],
+            "total_free_mb": 8000,
+            "reason": None,
+        }
+
+    monkeypatch.setattr(strata, "_measure_free_vram", probe)
+    child = _ScriptedChild(stdout="died\n", pid=4905, returncode=1)
+    _capture_spawn(clean_strata_env, child)
+    process = StrataServerProcess()
+    await process.start()
+    process._ready_proc = process._proc
+    await _drain_capture(process)
+    await asyncio.wait_for(started.wait(), timeout=1)
+    _record_signals(clean_strata_env, child, release_on=set())
+
+    with caplog.at_level(logging.INFO):
+        await process.stop()
+
+    assert process.last_exit is not None
+    vram = process.last_exit["vram_at_exit"]
+    assert vram is not None and vram["cards"] is None
+    assert "cancel" in vram["reason"].lower()
+    assert process._exit_vram_tasks == set()
+    assert process._exit_vram_records == {}
+    assert _exit_vram_completion_lines(caplog.records) == []
+
+
+async def test_no_exit_vram_completion_line_is_emitted_while_the_probe_is_pending(
+    clean_strata_env, monkeypatch, caplog
+):
+    """Pending is not evidence: the line appears only once the probe lands."""
+    clean_strata_env.setenv("CARETAKER_STRATA_PROFILE", "/etc/strata/CONFIG.json")
+    gate = asyncio.Event()
+    started = asyncio.Event()
+    reading = {
+        "at": "2026-12-31T00:00:00Z",
+        "cards": [{"index": 0, "free_mb": 8000}],
+        "total_free_mb": 8000,
+        "reason": None,
+    }
+
+    async def probe() -> dict:
+        started.set()
+        await gate.wait()
+        return dict(reading)
+
+    monkeypatch.setattr(strata, "_measure_free_vram", probe)
+    process = StrataServerProcess()
+    with caplog.at_level(logging.INFO):
+        await _die_as_serving(
+            process,
+            clean_strata_env,
+            _ScriptedChild(pid=4902, returncode=1),
+            await_vram=False,
+        )
+        await asyncio.wait_for(started.wait(), timeout=1)
+        assert process.last_exit is not None
+        assert process.last_exit["vram_at_exit"] is None
+        assert _exit_vram_completion_lines(caplog.records) == []
+
+        gate.set()
+        await _await_exit_vram(process)
+        assert len(_exit_vram_completion_lines(caplog.records)) == 1

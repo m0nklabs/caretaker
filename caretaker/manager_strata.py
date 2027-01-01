@@ -555,6 +555,11 @@ class StrataServerProcess(ServerProcess):
         ``reason``) or ``None`` while the bounded async probe is still pending. A
         failed, timed-out or cancelled probe stores the unmeasured shape with a
         ``reason`` and null numbers, never a guessed number.
+
+        When the probe lands a measurement successfully, the adapter also journals
+        one bounded ``engine_exit`` evidence line (caretaker#118) because this stream
+        is in memory only and a caretaker restart clears it; the record shape here
+        is unchanged (the pid is carried into the probe's log context, not stored).
         """
         return list(self._exit_history)
 
@@ -924,7 +929,9 @@ class StrataServerProcess(ServerProcess):
         ``at``, raw ``returncode``, derived ``signal``/``exit_code``, ``detail`` and a
         ``vram_at_exit`` placeholder. The free-VRAM measurement is scheduled as a
         bounded task so this synchronous probe/finalizer path never waits on
-        nvidia-smi; the task updates the record in place when it lands.
+        nvidia-smi; the task updates the record in place when it lands, and journals
+        one bounded evidence line for a landed measurement (caretaker#118) so the
+        figure survives an in-memory record cleared by a caretaker restart.
         """
         proc = self._proc
         if proc is None or proc.returncode is None:
@@ -978,7 +985,7 @@ class StrataServerProcess(ServerProcess):
         }
         self.last_exit = record
         self._exit_history.append(record)
-        self._schedule_exit_vram_measurement(record)
+        self._schedule_exit_vram_measurement(record, proc.pid)
         logger.warning(
             "strata: pid %s was serving and exited with %s%s",
             proc.pid,
@@ -990,7 +997,7 @@ class StrataServerProcess(ServerProcess):
             f": {detail}" if detail else "",
         )
 
-    def _schedule_exit_vram_measurement(self, record: dict) -> None:
+    def _schedule_exit_vram_measurement(self, record: dict, pid: int) -> None:
         """Start the bounded free-VRAM probe for one death record, off the caller's path.
 
         ``_record_unexpected_exit`` runs synchronously inside ``health_ok()`` and the
@@ -998,6 +1005,10 @@ class StrataServerProcess(ServerProcess):
         ``_exit_vram_tasks`` until it finishes (a done callback discards it and
         consumes its result), so ``stop()`` can cancel and await what is still pending
         and no pending task can outlive the adapter unnoticed.
+
+        ``pid`` is the dead process the record belongs to; it is carried into the
+        landed-measurement evidence line (caretaker#118) without widening the record
+        shape.
         """
         try:
             loop = asyncio.get_running_loop()
@@ -1012,7 +1023,7 @@ class StrataServerProcess(ServerProcess):
             }
             return
         try:
-            task = loop.create_task(self._measure_exit_vram(record))
+            task = loop.create_task(self._measure_exit_vram(record, pid))
         except Exception as exc:  # noqa: BLE001 — evidence must not break the probe
             record["vram_at_exit"] = {
                 "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -1073,7 +1084,7 @@ class StrataServerProcess(ServerProcess):
         if record is not None and exc is not None:
             self._record_unmeasured_exit_vram(record, f"measurement failed ({exc})")
 
-    async def _measure_exit_vram(self, record: dict) -> None:
+    async def _measure_exit_vram(self, record: dict, pid: int) -> None:
         """Measure free VRAM for one death record without blocking the recorder.
 
         ``caretaker.strata._measure_free_vram`` is the existing bounded probe (its own
@@ -1084,6 +1095,14 @@ class StrataServerProcess(ServerProcess):
         unmeasured shape (null numbers plus a ``reason``), never a guessed number.
         Cancellation is re-raised after the reason is recorded so the task still ends
         cancelled.
+
+        A landed measurement (``reason`` is null) also emits exactly one bounded
+        ``engine_exit`` WARNING with the full record evidence and ``pid`` (caretaker
+        #118), so the journal keeps the figure after the in-memory record is cleared
+        by a restart. Pending, cancelled, failed and unmeasured results never take
+        that path: they keep the existing ``_unmeasured_vram`` reason logging and
+        must not look like a reading. Logging is wrapped so it can never fail the
+        probe or the lifecycle.
         """
         try:
             from . import strata as strata_module
@@ -1116,6 +1135,47 @@ class StrataServerProcess(ServerProcess):
             )
             return
         record["vram_at_exit"] = measurement
+        if measurement.get("reason") is None:
+            try:
+                self._log_exit_vram_evidence(record, pid)
+            except Exception:  # a log line must not fail the probe
+                logger.debug(
+                    "strata: could not journal the landed exit-VRAM evidence",
+                    exc_info=True,
+                )
+
+    def _log_exit_vram_evidence(self, record: dict, pid: int) -> None:
+        """Emit one bounded line with the landed ``engine_exit`` evidence (caretaker#118).
+
+        The in-memory ``last_exit``/``exit_history`` record is cleared by a restart,
+        so this line is the journal's copy: record timestamp, pid, derived signal or
+        exit code with the raw returncode, the already-bounded output ``detail``, and
+        the measurement's own timestamp/cards/total/reason as compact JSON. It is
+        called only for a landed measurement; other outcomes keep their existing
+        reason logging and never emit this success-style line.
+        """
+        vram = record.get("vram_at_exit")
+        try:
+            rendered_vram = json.dumps(
+                vram, sort_keys=True, separators=(",", ":"), default=str
+            )
+        except Exception:  # noqa: BLE001 — evidence must not break the probe
+            rendered_vram = str(vram)
+        if record.get("signal") is not None:
+            outcome = f"signal={record['signal']} returncode={record['returncode']}"
+        else:
+            outcome = (
+                f"exit_code={record.get('exit_code')} "
+                f"returncode={record.get('returncode')}"
+            )
+        logger.warning(
+            "strata: engine_exit pid=%s at=%s %s detail=%r vram_at_exit=%s",
+            pid,
+            record.get("at"),
+            outcome,
+            record.get("detail"),
+            rendered_vram,
+        )
 
     def _abandon_exit_vram_tasks(self, tasks: list[asyncio.Task[None]]) -> None:
         """Forget ended exit-VRAM tasks, filling any record that has no result yet.
