@@ -1787,6 +1787,10 @@ async def release_strata(*, wait_budget: float | None = None) -> dict:
     queueing. ``None`` (the release route, the idle watcher, the Comfy eviction
     hook) keeps the historical wait. A caller with its own destructive step to run
     first uses :func:`admit_release` directly.
+
+    The reply carries ``released`` (caretaker#119): True only when this call
+    actually stopped a tracked engine; an already-down engine is an idempotent
+    no-op with ``released: False``.
     """
     async with admit_release(wait_budget) as release:
         return await release()
@@ -1796,8 +1800,9 @@ async def _stop_locked() -> dict:
     """Stop the engine and report the truth; the caller holds the lifecycle lock."""
     global _launch_build, _owns_engine
     proc = _process_or_new()
+    released = False
     try:
-        await proc.stop()
+        released = bool(await proc.stop())
     except StrataConfigError as exc:
         # The adapter resolves its stop budget here; an unusable one is a
         # configuration error, not a stop that ran and failed.
@@ -1828,7 +1833,7 @@ async def _stop_locked() -> dict:
     _disarm_idle_timer()
     _owns_engine = False
     _launch_build = None
-    return {"ok": True, **_snapshot(up=False)}
+    return {"ok": True, "released": released, **_snapshot(up=False)}
 
 
 async def _release_if_idle() -> dict | None:

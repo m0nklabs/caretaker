@@ -72,12 +72,11 @@ def test_lifespan_still_arms_strata_when_the_manager_is_broken(
 
 
 @pytest.mark.asyncio
-async def test_wired_strata_release_satisfies_the_hook_contract(
+async def test_wired_strata_release_noop_does_not_record_an_eviction(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The surface function itself is a usable hook: a gate pass records one
-    Strata release through it (the engine double is never warm, so the release
-    is the surface's own idempotent no-op — no live engine, no process I/O)."""
+    """The surface function itself is a usable hook, and its idempotent no-op on
+    a cold surface is not counted as an eviction (caretaker#119)."""
     monkeypatch.setenv("CARETAKER_COMFY_VRAM_MIN_FREE_MB", "1000")
     monkeypatch.setenv("CARETAKER_COMFY_VRAM_POLICY", "evict")
     monkeypatch.setenv("CARETAKER_COMFY_VRAM_WAIT_SECONDS", "10")
@@ -89,6 +88,7 @@ async def test_wired_strata_release_satisfies_the_hook_contract(
     monkeypatch.setattr(comfy_mod, "_queue_snapshot", snap)
 
     freed = False
+    results: list[dict] = []
 
     async def fake_probe():
         return 5000 if freed else 500
@@ -96,12 +96,16 @@ async def test_wired_strata_release_satisfies_the_hook_contract(
     async def release():
         # Exercise the real wired callable, not a stand-in.
         nonlocal freed
-        await server_mod._strata.release_strata()
+        result = await server_mod._strata.release_strata()
+        results.append(result)
         freed = True
+        return result
 
     comfy_mod.set_strata_evict_hook(release)  # what the lifespan wires
     monkeypatch.setattr(comfy_mod, "_probe_free_vram_mb", fake_probe)
 
     assert await comfy_mod._vram_gate(comfy_running=False) is None
-    assert comfy_mod._evict_count == 1
-    assert comfy_mod._last_evict_by_engine.get("strata") is not None
+    assert results[-1]["released"] is False
+    assert comfy_mod._evict_count == 0
+    assert comfy_mod._last_evict_by_engine == {}
+    assert comfy_mod._last_evict_monotonic is None

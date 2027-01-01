@@ -80,6 +80,7 @@ class _FakeEngine:
         health_delay: float = 0.0,
         health_delay_after: int = 0,
         stop_is_noop: bool = False,
+        stop_released: bool = True,
         stop_gate: asyncio.Event | None = None,
         events: list[str] | None = None,
     ) -> None:
@@ -94,6 +95,7 @@ class _FakeEngine:
         self.health_delay = health_delay
         self.health_delay_after = health_delay_after
         self.stop_is_noop = stop_is_noop
+        self.stop_released = stop_released
         self.stop_gate = stop_gate
         self.events = events if events is not None else []
         self.health_calls = 0
@@ -137,7 +139,7 @@ class _FakeEngine:
         if self.start_error is not None:
             raise self.start_error
 
-    async def stop(self) -> None:
+    async def stop(self) -> bool:
         self.events.append("stop")
         self.stops += 1
         self.stop_started.set()
@@ -148,10 +150,11 @@ class _FakeEngine:
         if self.stop_is_noop:
             # An adopted engine: the adapter has no child handle to signal, so
             # the engine keeps serving (a real, un-stoppable state).
-            return
+            return False
         # A stopped engine is a gone engine: the probe must say so from here on.
         self._health = [False]
         self.drains += 1
+        return self.stop_released
 
 
 class _BareEngine:
@@ -169,8 +172,9 @@ class _BareEngine:
     async def start(self) -> None:
         self.starts += 1
 
-    async def stop(self) -> None:
+    async def stop(self) -> bool:
         self._health = [False]
+        return True
 
 
 # One strata-capable model, so a body-less ensure resolves without a fixture per
@@ -821,19 +825,21 @@ async def test_release_stops_the_engine_and_status_reports_down(monkeypatch):
 
     assert result["ok"] is True
     assert result["up"] is False
+    assert result["released"] is True
     assert fake_engine.stops == 1
     assert (await strata.status_strata())["up"] is False
 
 
 async def test_release_is_idempotent_when_the_engine_is_down(monkeypatch):
     """A release on a stopped engine is a clean no-op, not an error."""
-    fake_engine = _FakeEngine(health=(False,))
+    fake_engine = _FakeEngine(health=(False,), stop_released=False)
     monkeypatch.setattr(strata, "_process_factory", lambda profile=None: fake_engine)
 
     result = await strata.release_strata()
 
     assert result["ok"] is True
     assert result["up"] is False
+    assert result["released"] is False
 
 
 async def test_release_reports_an_adopted_engine_as_a_failed_stop(monkeypatch):
@@ -901,6 +907,7 @@ async def test_idle_release_stops_an_engine_that_is_still_idle(monkeypatch):
 
     assert result is not None
     assert result["ok"] is True
+    assert result["released"] is True
     assert fake_engine.stops == 1
 
 
@@ -1305,6 +1312,7 @@ def test_route_release_200(engine, api):
     body = resp.json()
     assert body["ok"] is True
     assert body["up"] is False
+    assert body["released"] is True
     assert engine.stops == 1
 
 

@@ -2006,10 +2006,11 @@ async def test_stop_sweeps_a_group_whose_leader_already_exited(
     process._proc = child
 
     with caplog.at_level(logging.INFO, logger="caretaker.manager_strata"):
-        await process.stop()
+        released = await process.stop()
 
     assert [sig for _, sig, _ in recorder.signals] == [signal.SIGTERM, signal.SIGKILL]
     assert process._proc is None
+    assert released is True
 
 
 @pytest.mark.parametrize(
@@ -2153,7 +2154,7 @@ async def test_stop_without_a_started_process_is_a_noop(clean_strata_env, monkey
         raise AssertionError("no signal may be sent without a child")
 
     monkeypatch.setattr(os, "killpg", killpg)
-    await StrataServerProcess().stop()
+    assert await StrataServerProcess().stop() is False
 
 
 async def test_default_drain_budget_outlives_stratas_thirty_second_drain(

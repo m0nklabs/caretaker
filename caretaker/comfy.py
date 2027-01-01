@@ -195,7 +195,7 @@ import logging
 import math
 import os
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
 from typing import Any
 from urllib.parse import urlparse
@@ -316,7 +316,8 @@ _EVICT_ORDER: tuple[str, ...] = ("llama", "strata")
 # Completion time of the latest eviction, for the status surface, plus the
 # per-engine tenure timestamps: evicting llama must not silence the Strata
 # release (different engines, different reload costs), and neither may a no-op
-# release of the engine that was already down block the engine that is warm.
+# release of the engine that was already down count as an eviction or block the
+# engine that is warm (a hook reports that explicitly, caretaker#119).
 _last_evict_monotonic: float | None = None
 _last_evict_by_engine: dict[str, float] = {}
 _evict_count = 0
@@ -1994,7 +1995,7 @@ def wake_timeout_body() -> dict[str, Any]:
 async def _evict_and_record(
     engine: str, hook: Callable[[], Awaitable[object]]
 ) -> bool:
-    """Await one candidate's release hook and record only a *completed* release.
+    """Await one candidate's release hook and record only a *real* release.
 
     Runs as its own task (``_evict_task``) so the gate can bound its **wait**
     without cancelling the release. Bookkeeping happens here, before the task
@@ -2004,10 +2005,17 @@ async def _evict_and_record(
     ``wait``), and a timeout leaves the counters untouched until the release
     really lands. ``engine`` is recorded per engine as well, so releasing one
     engine never spends the other's anti-flap tenure.
+
+    The hook contract is explicit (caretaker#119): returning ``True`` or a
+    mapping with ``released: True`` means a loaded engine was actually released
+    and is counted; ``False``, a mapping with ``released: False``, or ``None`` is
+    a completed no-op. A no-op still completes normally (so the gate keeps its
+    candidate order and can move on to the next engine) but records neither the
+    counter nor the tenure.
     """
     global _last_evict_monotonic, _evict_count
     try:
-        await hook()
+        result = await hook()
     except asyncio.CancelledError:
         logger.warning("⚠️ Comfy %s evict hook was cancelled — no eviction recorded", engine)
         raise
@@ -2016,10 +2024,20 @@ async def _evict_and_record(
             "⚠️ Comfy %s evict hook failed — no eviction recorded", engine, exc_info=True
         )
         return False
+    if not _release_was_real(result):
+        logger.info("Comfy %s release completed with nothing loaded — not counted", engine)
+        return True
     _last_evict_by_engine[engine] = time.monotonic()
     _last_evict_monotonic = _last_evict_by_engine[engine]
     _evict_count += 1
     return True
+
+
+def _release_was_real(result: object) -> bool:
+    """Whether a hook result explicitly reports a loaded engine release."""
+    if isinstance(result, Mapping):
+        return result.get("released") is True
+    return result is True
 
 
 def _harvest_evict() -> bool:

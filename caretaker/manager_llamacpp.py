@@ -4319,7 +4319,7 @@ class Caretaker:
     @asynccontextmanager
     async def admit_unload(
         self, *, wait_budget: float | None = None
-    ) -> AsyncIterator[Callable[[], Awaitable[None]]]:
+    ) -> AsyncIterator[Callable[[], Awaitable[bool]]]:
         """Reserve the unload, then hand back "unload now".
 
         Split out of :meth:`unload` for the cross-engine eviction (caretaker#65):
@@ -4335,16 +4335,20 @@ class Caretaker:
         """
         async with self._hold_lifecycle("unload", wait_budget=wait_budget):
 
-            async def _unload_now() -> None:
-                """Unload now; the lifecycle lock is held by ``admit_unload``."""
+            async def _unload_now() -> bool:
+                """Unload now; the lifecycle lock is held by ``admit_unload``.
+
+                Returns whether a running engine was actually stopped (caretaker#119);
+                False is the already-unloaded no-op.
+                """
                 self._maybe_reload_config()
                 self._lifecycle_generation += 1
                 self._watchdog_retry_model = None
-                await self._unload_locked()
+                return await self._unload_locked()
 
             yield _unload_now
 
-    async def unload(self, *, wait_budget: float | None = None) -> None:
+    async def unload(self, *, wait_budget: float | None = None) -> bool:
         """Stop llama-server to free all VRAM. Guard against double-unload.
 
         ``wait_budget`` bounds the wait for the lifecycle lock (caretaker#65):
@@ -4355,9 +4359,13 @@ class Caretaker:
         long as the in-flight operation takes.
         A caller that has its own destructive step to run first uses
         :meth:`admit_unload` directly.
+
+        Returns True when a running engine was actually stopped and False for
+        the already-unloaded no-op (caretaker#119): the Comfy evict gate counts
+        an eviction only from the True outcome.
         """
         async with self.admit_unload(wait_budget=wait_budget) as unload_now:
-            await unload_now()
+            return await unload_now()
 
     async def _settle_unloaded(self, previous_model: str | None) -> None:
         """Converge bookkeeping to "nothing loaded" (lifecycle lock held)."""
@@ -4386,8 +4394,13 @@ class Caretaker:
             return None
         return verdict if isinstance(verdict, bool) else None
 
-    async def _unload_locked(self) -> None:
-        """Execute unload with the lifecycle lock already held."""
+    async def _unload_locked(self) -> bool:
+        """Execute unload with the lifecycle lock already held.
+
+        Returns True when a running backend was stopped and False when the
+        backend was provably absent (already unloaded) or the service was
+        already not loaded (caretaker#119).
+        """
         previous_model = self.current_model
         # Health is not process liveness: a hung or still-loading backend can
         # fail /health while its process still holds GPU memory. Only a
@@ -4406,8 +4419,9 @@ class Caretaker:
             else:
                 logger.info("⚡ Backend is not running — converging to unloaded")
             await self._settle_unloaded(previous_model)
-            return
+            return False
         self._switch_in_progress = True
+        released = True
         try:
             logger.info(f"🔌 Unloading model '{previous_model}' to free VRAM...")
             try:
@@ -4417,12 +4431,14 @@ class Caretaker:
                     raise
                 # Race: the unit vanished between the state probe and the stop.
                 # A unit that is not loaded is already stopped, not a failure.
+                released = False
                 logger.info(
                     "⚡ systemctl reported the llama-server unit is not loaded — "
                     "treating it as already stopped"
                 )
             await self._settle_unloaded(previous_model)
             logger.info("✅ llama-server stopped — VRAM is free")
+            return released
         finally:
             self._switch_in_progress = False
 
