@@ -824,6 +824,17 @@ tests/
   `tests/test_strata_adapter.py` (landed, unmeasured/raises, cancellation, gated stop,
   pending).
 
+- **Label failed exit-VRAM probes with the exit context (caretaker#123):**
+  `_measure_free_vram()` resolves the report label from the `_vram_probe_context`
+  ContextVar (default `"before the unload"`) and passes it to every
+  `_unmeasured_vram(...)` failure; `_measure_exit_vram()` sets `"at exit"` around
+  its zero-argument probe call and resets it in `finally`. The unmeasured dict
+  shape and the #118 landed-measurement completion log stay unchanged. Keep the
+  probe call zero-argument: suite doubles replace `strata._measure_free_vram`
+  with no-arg async functions, so a new keyword argument would break them. Pin
+  both labels against the real probe with only the `nvidia-smi` child mocked;
+  a fake probe returning an unmeasured dict would make the log assertion vacuous.
+
 - **Bound the whole Comfy wake, not just its poll (caretaker#58):** one
   `asyncio.timeout(_wake_timeout_seconds())` in `start_comfy()` wraps the
   `_start_lock` wait, the start command and the readiness poll; check

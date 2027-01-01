@@ -1103,6 +1103,10 @@ class StrataServerProcess(ServerProcess):
         that path: they keep the existing ``_unmeasured_vram`` reason logging and
         must not look like a reading. Logging is wrapped so it can never fail the
         probe or the lifecycle.
+
+        The probe runs with ``_vram_probe_context`` set to ``"at exit"`` so its
+        own failure log names the exit instead of the pre-unload path
+        (caretaker#123); the call stays zero-argument for existing test doubles.
         """
         try:
             from . import strata as strata_module
@@ -1115,7 +1119,11 @@ class StrataServerProcess(ServerProcess):
             }
             return
         try:
-            measurement = await strata_module._measure_free_vram()
+            token = strata_module._vram_probe_context.set("at exit")
+            try:
+                measurement = await strata_module._measure_free_vram()
+            finally:
+                strata_module._vram_probe_context.reset(token)
             if not isinstance(measurement, dict):
                 raise TypeError(
                     f"measurement returned {type(measurement).__name__}, not a dict"
