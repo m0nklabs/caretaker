@@ -139,6 +139,7 @@ import os
 import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -295,6 +296,14 @@ _launch_build: dict | None = None
 # anything (see the module docstring). Every record carries its own timestamp, so
 # a stale number cannot be mistaken for the current one.
 _last_vram_measurement: dict | None = None
+
+# Which lifecycle moment a free-VRAM probe reports for. The default is the
+# pre-unload path; the exit probe sets "at exit" around its zero-argument call
+# so the probe's own failure log names the right moment without a keyword
+# argument that existing zero-argument test doubles would not accept (#123).
+_vram_probe_context: ContextVar[str] = ContextVar(
+    "caretaker_strata_vram_probe_context", default="before the unload"
+)
 
 # Serializes ensure and release. A release that waits for an in-flight start to
 # finish is honest ("stop it, then report the truth"); a release racing the
@@ -1238,8 +1247,13 @@ async def _measure_free_vram() -> dict:
     — it propagates, after the child is signalled (a cleanup that is itself
     cancelled leaves the exit to the child watcher), because a cancelled request
     must not finish as if it had succeeded.
+
+    Failure logging names the lifecycle moment from ``_vram_probe_context``
+    ("before the unload" by default, "at exit" when the exit probe calls it),
+    so an exit-probe failure does not claim it happened before an unload.
     """
     at = _vram_stamp()
+    context = _vram_probe_context.get()
     timeout_s = _vram_probe_timeout()
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -1248,18 +1262,28 @@ async def _measure_free_vram() -> dict:
             stderr=asyncio.subprocess.DEVNULL,
         )
     except Exception as exc:  # noqa: BLE001 — a host without nvidia-smi is a reason
-        return _unmeasured_vram(at, f"could not run nvidia-smi ({exc})")
+        return _unmeasured_vram(
+            at, f"could not run nvidia-smi ({exc})", context=context
+        )
     try:
         out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
     except TimeoutError:
         await _discard_probe_child(proc)
-        return _unmeasured_vram(at, f"nvidia-smi did not answer within {timeout_s:g}s")
+        return _unmeasured_vram(
+            at,
+            f"nvidia-smi did not answer within {timeout_s:g}s",
+            context=context,
+        )
     except BaseException:
         # Cancellation and interrupts included: the child must not outlive us.
         await _discard_probe_child(proc)
         raise
     if proc.returncode != 0:
-        return _unmeasured_vram(at, f"nvidia-smi exited with status {proc.returncode}")
+        return _unmeasured_vram(
+            at,
+            f"nvidia-smi exited with status {proc.returncode}",
+            context=context,
+        )
     free: list[int] = []
     for line in out.decode(errors="replace").splitlines():
         value = line.strip()
@@ -1269,15 +1293,19 @@ async def _measure_free_vram() -> dict:
             megabytes = int(value)
         except ValueError:
             return _unmeasured_vram(
-                at, f"nvidia-smi reported a non-numeric free value: {value!r}"
+                at,
+                f"nvidia-smi reported a non-numeric free value: {value!r}",
+                context=context,
             )
         if megabytes < 0:
             return _unmeasured_vram(
-                at, f"nvidia-smi reported a negative free value: {megabytes}"
+                at,
+                f"nvidia-smi reported a negative free value: {megabytes}",
+                context=context,
             )
         free.append(megabytes)
     if not free:
-        return _unmeasured_vram(at, "nvidia-smi reported no GPU")
+        return _unmeasured_vram(at, "nvidia-smi reported no GPU", context=context)
     return {
         "at": at,
         "cards": [

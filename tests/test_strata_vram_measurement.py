@@ -23,11 +23,13 @@ probe's own tests replace ``asyncio.create_subprocess_exec`` with a child double
 from __future__ import annotations
 
 import asyncio
+import logging
 import signal
 import time
 
 import pytest
 from caretaker import server, strata
+from caretaker.manager_strata import StrataServerProcess
 from fastapi.testclient import TestClient
 
 # The surface's own doubles, so this lane drives the same fake engine/manager the
@@ -284,6 +286,78 @@ async def test_a_host_without_nvidia_smi_reports_why(monkeypatch):
 
     assert measurement["cards"] is None
     assert "could not run nvidia-smi" in measurement["reason"]
+
+
+# --------------------------------------------------- failure context (#123)
+
+
+async def test_a_failed_pre_unload_probe_keeps_its_current_wording(spawner, caplog):
+    """The default probe failure still says "before the unload" (#123)."""
+    spawner(_ProbeChild(stdout=b"", returncode=9))
+
+    with caplog.at_level(logging.INFO, logger="caretaker.strata"):
+        await strata._record_vram_before_unload()
+
+    record = strata._last_vram_measurement
+    assert record is not None
+    assert record["cards"] is None
+    assert record["total_free_mb"] is None
+    assert "status 9" in record["reason"]
+    lines = [
+        r.getMessage() for r in caplog.records if "was not measured" in r.getMessage()
+    ]
+    assert len(lines) == 1
+    assert "free VRAM before the unload was not measured" in lines[0]
+    assert "at exit" not in lines[0]
+
+
+async def test_a_failed_exit_probe_logs_the_exit_context(spawner, caplog):
+    """A real probe failure at engine exit says "at exit" (#123).
+
+    ``_measure_exit_vram`` calls the real ``_measure_free_vram`` laid bare by
+    the ``_real_probe`` fixture; only the ``nvidia-smi`` child is mocked, so
+    the failure log comes from the real probe and the assertion is not vacuous.
+    """
+    spawner(_ProbeChild(stdout=b"", returncode=9))
+    process = StrataServerProcess()
+    record: dict = {}
+
+    with caplog.at_level(logging.INFO, logger="caretaker.strata"):
+        await process._measure_exit_vram(record, 4903)
+
+    vram = record["vram_at_exit"]
+    assert vram is not None
+    assert vram["cards"] is None
+    assert vram["total_free_mb"] is None
+    assert vram["reason"] == "nvidia-smi exited with status 9"
+    lines = [
+        r.getMessage() for r in caplog.records if "was not measured" in r.getMessage()
+    ]
+    assert len(lines) == 1
+    assert "free VRAM at exit was not measured" in lines[0]
+    assert "status 9" in lines[0]
+    assert "before the unload" not in lines[0]
+
+
+async def test_the_exit_probe_context_does_not_leak_after_the_probe(spawner, caplog):
+    """The exit context is scoped to the probe call, not the whole task."""
+    spawner(_ProbeChild(stdout=b"", returncode=9))
+    process = StrataServerProcess()
+    record: dict = {}
+    with caplog.at_level(logging.INFO, logger="caretaker.strata"):
+        await process._measure_exit_vram(record, 4903)
+    assert record["vram_at_exit"] is not None
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="caretaker.strata"):
+        await strata._record_vram_before_unload()
+
+    lines = [
+        r.getMessage() for r in caplog.records if "was not measured" in r.getMessage()
+    ]
+    assert len(lines) == 1
+    assert "free VRAM before the unload was not measured" in lines[0]
+    assert "at exit" not in lines[0]
 
 
 async def test_a_wedged_probe_times_out_and_is_reaped(spawner, monkeypatch):
