@@ -849,6 +849,19 @@ tests/
   explicitly); a cancelled VRAM probe kills and reaps its child. Scale
   wall-clock wake tests to >=0.2 s margins rather than sub-100 ms headroom.
 
+- **Wait for the observable stop, not a fixed sleep (caretaker#120):** a
+  Strata wake-timeout test slept 50 ms from task creation while the wake
+  budget only starts inside `_wait_until_ready` after profile generation, the
+  two eviction admissions and the launch identity (measured 39–52 ms of setup
+  on a loaded host; the stop landed at ~110–137 ms). Wait on
+  `_FakeEngine.stop_started` (set as `stop()` is entered, before `stop_gate`)
+  with a bounded `asyncio.wait_for` deadline, and put `gate.set()`, a
+  conditional `task.cancel()` and the suppressed `await task` in a `finally`
+  so a failed assertion cannot leave the shielded `_stop_unready_start` drain
+  blocked and hang the single-test run. Keep the intended order: stop called
+  by the timeout drain, cancellation delivered while it runs, `drains == 1`,
+  `_last_use_monotonic is None` (tests/test_strata_surface.py).
+
 ## References
 
 - **Dit repo: gefaseerd plan** → `./PLAN.md` (canoniek voor caretaker-werk)

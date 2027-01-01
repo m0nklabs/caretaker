@@ -99,6 +99,10 @@ class _FakeEngine:
         self.health_calls = 0
         self.starts = 0
         self.stops = 0
+        # Set as soon as ``stop()`` is entered, before any gate/error: a test
+        # that needs "the drain has started its stop" waits on this observable
+        # fact instead of a fixed wall-clock margin.
+        self.stop_started = asyncio.Event()
         # Reaching the end of ``stop()`` is what "the drain completed" means: a
         # cancellation or a failure can leave ``stops`` at 1 with the engine
         # still up, which is exactly the difference these tests pin.
@@ -136,6 +140,7 @@ class _FakeEngine:
     async def stop(self) -> None:
         self.events.append("stop")
         self.stops += 1
+        self.stop_started.set()
         if self.stop_gate is not None:
             await self.stop_gate.wait()
         if self.stop_error is not None:
@@ -620,13 +625,28 @@ async def test_cancellation_during_the_timeout_drain_still_stops_the_engine(monk
     monkeypatch.setenv("CARETAKER_STRATA_WAKE_TIMEOUT", "0.02")
 
     task = asyncio.create_task(strata.ensure_strata())
-    await asyncio.sleep(0.05)  # the budget expired; the timeout drain is in flight
-    assert fake_engine.stops == 1
-    task.cancel()
-    await asyncio.sleep(0)  # deliver the cancellation into the running drain
-    gate.set()  # the drain is allowed to finish now
-    with pytest.raises(asyncio.CancelledError):
-        await task
+    try:
+        # The wake budget only starts inside ``_wait_until_ready``: profile
+        # generation, the two eviction admissions and the launch identity run
+        # before it, and under load that setup alone can outlast a fixed sleep.
+        # Wait for the stop the timeout drain actually calls instead of a
+        # wall-clock margin; the gate then holds the drain in flight.
+        await asyncio.wait_for(fake_engine.stop_started.wait(), timeout=5.0)
+        assert fake_engine.stops == 1
+        task.cancel()
+        await asyncio.sleep(0)  # deliver the cancellation into the running drain
+        gate.set()  # the drain is allowed to finish now
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        # Every exit — an assertion failure included — must release the gate and
+        # reap the task: a stop blocked on the gate keeps its shielded drain
+        # alive forever, which used to hang a single-test run instead of failing.
+        gate.set()
+        if not task.done():
+            task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await task
 
     assert fake_engine.drains == 1
     assert strata._last_use_monotonic is None
