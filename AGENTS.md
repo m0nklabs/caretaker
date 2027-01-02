@@ -98,13 +98,16 @@ bepalen (`POST /ensure`, `POST /unload`, `GET /status`, allen Bearer).
   findings before accepting or refuting them. No self-approval. Failed/cancelled
   infrastructure is not a clean review; preserve issue #21 as unresolved until
   actual current-head review evidence proves otherwise.
-- This account's waiting window is **2 hours**. Record its anchor: the last
-  outstanding review answer, or for no findings the completed current-head review
-  plus green checks, whichever is later; never before the latest push. A closing
-  comment is normal, **not a prerequisite**. At merge time read all latest
-  comments/reviews/commits, handle new activity (restart the clock if it needs a
-  reply/fix/decision), refresh base/head/merge state and reverify checks. Silence
-  is not evidence of a completed review. Global rules govern merge authority.
+- The waiting window is the operator's live setting — read it from
+  `~/.dsh/AGENTS.md` and `~/.agents/AGENTS.md` at merge time (15 minutes
+  globally since 2026-12-08; a number written here never overrides it). Record
+  its anchor: the last outstanding review answer, or for no findings the completed
+  current-head review plus green checks, whichever is later; never before the
+  latest push. A closing comment is normal, **not a prerequisite**. At merge time
+  read all latest comments/reviews/commits, handle new activity (restart the clock
+  if it needs a reply/fix/decision), refresh base/head/merge state and reverify
+  checks. Silence is not evidence of a completed review. Global rules govern
+  merge authority.
 - Authentication, secrets, migrations, deployment and dependency majors retain
   explicit human gates regardless of the clock. Never change a deployment,
   restart a service or repair another repository merely to unblock review.
